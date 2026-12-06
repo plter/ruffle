@@ -19,8 +19,8 @@
     "test": "tests"
   },
   "scripts": {
-    "build": "asconfigc --debug=false&&cargo build --package ruffle_desktop --profile release",
-    "dev": "asconfigc --debug=true&&cargo run --package ruffle_desktop --profile dev"
+    "dev": "asconfigc --debug=true&&cargo run --package ruffle_desktop --profile dev",
+    "build": "asconfigc --debug=false&&cargo build --package ruffle_desktop --profile release"
   },
   "devDependencies": {
     "asconfigc": "^1.9.0"

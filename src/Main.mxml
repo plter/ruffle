@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<s:Application xmlns:fx="http://ns.adobe.com/mxml/2009"
-               xmlns:s="library://ns.adobe.com/flex/spark"
-               width="550" height="400"
-               backgroundColor="#FFFFFF"
-               creationComplete="onCreationComplete()">
+<mx:Application xmlns:fx="http://ns.adobe.com/mxml/2009"
+                xmlns:mx="library://ns.adobe.com/flex/mx"
+                width="100%" height="100%"
+                layout="absolute"
+                creationComplete="onCreationComplete()">
 
     <fx:Script>
         <![CDATA[
@@ -14,7 +14,7 @@
         ]]>
     </fx:Script>
 
-    <s:Label id="greetingLabel" text="Hello, World!"
-             horizontalCenter="0" verticalCenter="0"
-             fontSize="36" color="#333333"/>
-</s:Application>
+    <mx:Label id="greetingLabel" text="Hello, World!"
+              horizontalCenter="0" verticalCenter="0"
+              fontSize="36" color="#333333"/>
+</mx:Application>
