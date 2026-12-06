@@ -6,7 +6,8 @@
         ],
         "output": "desktop/src/embed/movie.swf",
         "static-link-runtime-shared-libraries": true,
-        "swf-version": 26
+        "swf-version": 26,
+        "theme": "${flexlib}/themes/Halo/halo.swc"
     },
     "mainClass": "Main"
 }
