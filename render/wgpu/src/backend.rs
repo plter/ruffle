@@ -1,17 +1,17 @@
 use crate::buffer_builder::BufferBuilder;
 use crate::buffer_pool::{BufferPool, TexturePool};
 use crate::context3d::WgpuContext3D;
-use crate::dynamic_transforms::DynamicTransforms;
 use crate::filters::FilterSource;
 use crate::mesh::{CommonGradient, Mesh, PendingDraw};
-use crate::pixel_bender::{run_pixelbender_shader_impl, ShaderMode};
+use crate::pixel_bender::{ShaderMode, run_pixelbender_shader_impl};
+use crate::surface::buffers::ChunkBuffers;
 use crate::surface::{LayerRef, Surface};
 use crate::target::{MaybeOwnedBuffer, TextureTarget};
 use crate::target::{RenderTargetFrame, TextureBufferInfo};
-use crate::utils::{run_copy_pipeline, BufferDimensions};
+use crate::utils::{BufferDimensions, run_copy_pipeline};
 use crate::{
-    as_texture, format_list, get_backend_names, Descriptors, Error, QueueSyncHandle, RenderTarget,
-    SwapChainTarget, Texture,
+    Descriptors, Error, QueueSyncHandle, RenderTarget, SwapChainTarget, Texture, as_texture,
+    format_list, get_backend_names,
 };
 use image::imageops::FilterType;
 use ruffle_render::backend::{
@@ -24,21 +24,49 @@ use ruffle_render::bitmap::{
 use ruffle_render::commands::CommandList;
 use ruffle_render::error::Error as BitmapError;
 use ruffle_render::filters::Filter;
-use ruffle_render::pixel_bender::{
-    PixelBenderParam, PixelBenderParamQualifier, PixelBenderShader, PixelBenderShaderArgument,
-    PixelBenderShaderHandle,
-};
+use ruffle_render::pixel_bender::{PixelBenderShader, PixelBenderShaderHandle};
+use ruffle_render::pixel_bender_support::PixelBenderShaderArgument;
 use ruffle_render::quality::StageQuality;
 use ruffle_render::shape_utils::DistilledShape;
 use ruffle_render::tessellator::ShapeTessellator;
 use std::any::Any;
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::path::Path;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use swf::Color;
 use tracing::instrument;
 use wgpu::SubmissionIndex;
+use wgpu_profiler::{GpuProfiler, GpuProfilerSettings};
+
+/// Creates a wgpu instance with Ruffle's required configuration.
+///
+/// This disables indirect call validation because wgpu's validation runs a compute
+/// shader that uses `array<u32>`, which requires the `DYNAMIC_ARRAY_SIZE` feature.
+/// However, wgpu runs this shader without first checking if the device supports
+/// that feature, causing device creation to fail on GPUs that lack it.
+/// Since Ruffle doesn't use indirect draws, disabling this validation has no
+/// functional impact.
+///
+/// See <https://github.com/gfx-rs/wgpu/issues/8799>
+pub fn create_wgpu_instance(
+    backends: wgpu::Backends,
+    backend_options: wgpu::BackendOptions,
+    display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>,
+) -> wgpu::Instance {
+    let descriptor = match display {
+        Some(display) => wgpu::InstanceDescriptor::new_with_display_handle(display),
+        None => wgpu::InstanceDescriptor::new_without_display_handle(),
+    };
+    wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends,
+        flags: wgpu::InstanceFlags::default()
+            .difference(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL)
+            .with_env(),
+        backend_options,
+        ..descriptor
+    })
+}
 
 pub struct WgpuRenderBackend<T: RenderTarget> {
     pub(crate) descriptors: Arc<Descriptors>,
@@ -52,8 +80,9 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
     texture_pool: TexturePool,
     offscreen_texture_pool: TexturePool,
     pub(crate) offscreen_buffer_pool: Arc<BufferPool<wgpu::Buffer, BufferDimensions>>,
-    dynamic_transforms: DynamicTransforms,
+    chunk_buffers: ChunkBuffers,
     active_frame: ActiveFrame,
+    profiler: GpuProfiler,
 }
 
 impl WgpuRenderBackend<SwapChainTarget> {
@@ -67,17 +96,24 @@ impl WgpuRenderBackend<SwapChainTarget> {
         } else {
             wgpu::Backends::GL
         };
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        let instance = create_wgpu_instance(
             backends,
-            ..Default::default()
-        });
+            wgpu::BackendOptions {
+                gl: wgpu::GlBackendOptions {
+                    // See <https://github.com/gfx-rs/wgpu/releases/tag/v25.0.0>
+                    fence_behavior: wgpu::GlFenceBehavior::AutoFinish,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            None,
+        );
         let surface = instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas))?;
         let (adapter, device, queue) = request_adapter_and_device(
             backends,
             &instance,
             Some(&surface),
             wgpu::PowerPreference::HighPerformance,
-            None,
         )
         .await?;
         let descriptors = Descriptors::new(instance, adapter, device, queue);
@@ -88,13 +124,20 @@ impl WgpuRenderBackend<SwapChainTarget> {
 
     /// # Safety
     ///  See [`wgpu::SurfaceTargetUnsafe`] variants for safety requirements.
+    ///
+    /// Since wgpu 29, a display handle is needed at instance creation time:
+    /// pass one via `display`, or make sure the `window` target carries a raw
+    /// display handle (note that `SurfaceTargetUnsafe::from_window` does not
+    /// provide one). Prefer passing `display` - some backends (e.g. GL via
+    /// EGL) select their platform when the instance is created, before the
+    /// target's display handle is seen.
     #[cfg(not(target_family = "wasm"))]
     pub unsafe fn for_window_unsafe(
         window: wgpu::SurfaceTargetUnsafe,
         size: (u32, u32),
         backend: wgpu::Backends,
         power_preference: wgpu::PowerPreference,
-        trace_path: Option<&Path>,
+        display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>,
     ) -> Result<Self, Error> {
         if wgpu::Backends::SECONDARY.contains(backend) {
             tracing::warn!(
@@ -102,17 +145,13 @@ impl WgpuRenderBackend<SwapChainTarget> {
                 format_list(&get_backend_names(backend), "and")
             );
         }
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: backend,
-            ..Default::default()
-        });
-        let surface = instance.create_surface_unsafe(window)?;
+        let instance = create_wgpu_instance(backend, wgpu::BackendOptions::default(), display);
+        let surface = unsafe { instance.create_surface_unsafe(window)? };
         let (adapter, device, queue) = futures::executor::block_on(request_adapter_and_device(
             backend,
             &instance,
             Some(&surface),
             power_preference,
-            trace_path,
         ))?;
         let descriptors = Descriptors::new(instance, adapter, device, queue);
         let target = SwapChainTarget::new(surface, &descriptors.adapter, size, &descriptors.device);
@@ -128,7 +167,7 @@ impl WgpuRenderBackend<SwapChainTarget> {
         size: (u32, u32),
     ) -> Result<(), Error> {
         let descriptors = &self.descriptors;
-        let surface = descriptors.wgpu_instance.create_surface_unsafe(window)?;
+        let surface = unsafe { descriptors.wgpu_instance.create_surface_unsafe(window)? };
         self.target =
             SwapChainTarget::new(surface, &descriptors.adapter, size, &descriptors.device);
         Ok(())
@@ -141,7 +180,6 @@ impl WgpuRenderBackend<crate::target::TextureTarget> {
         size: (u32, u32),
         backend: wgpu::Backends,
         power_preference: wgpu::PowerPreference,
-        trace_path: Option<&Path>,
     ) -> Result<Self, Error> {
         if wgpu::Backends::SECONDARY.contains(backend) {
             tracing::warn!(
@@ -149,16 +187,12 @@ impl WgpuRenderBackend<crate::target::TextureTarget> {
                 format_list(&get_backend_names(backend), "and")
             );
         }
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: backend,
-            ..Default::default()
-        });
+        let instance = create_wgpu_instance(backend, wgpu::BackendOptions::default(), None);
         let (adapter, device, queue) = futures::executor::block_on(request_adapter_and_device(
             backend,
             &instance,
             None,
             power_preference,
-            trace_path,
         ))?;
         let descriptors = Descriptors::new(instance, adapter, device, queue);
         let target = crate::target::TextureTarget::new(&descriptors.device, size)?;
@@ -215,8 +249,23 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             },
         ));
 
-        let transforms = DynamicTransforms::new(&descriptors);
+        let chunk_buffers = ChunkBuffers::new(&descriptors);
         let active_frame = ActiveFrame::new(&descriptors);
+
+        let profiler_settings = GpuProfilerSettings {
+            enable_timer_queries: cfg!(feature = "profile-with-tracy"),
+            enable_debug_groups: cfg!(feature = "render_debug_labels"),
+            ..Default::default()
+        };
+        #[cfg(feature = "profile-with-tracy")]
+        let profiler = GpuProfiler::new_with_tracy_client(
+            profiler_settings,
+            descriptors.backend,
+            &descriptors.device,
+            &descriptors.queue,
+        )?;
+        #[cfg(not(feature = "profile-with-tracy"))]
+        let profiler = GpuProfiler::new(&descriptors.device, profiler_settings)?;
 
         Ok(Self {
             descriptors,
@@ -228,8 +277,9 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             texture_pool: TexturePool::new(),
             offscreen_texture_pool: TexturePool::new(),
             offscreen_buffer_pool: Arc::new(offscreen_buffer_pool),
-            dynamic_transforms: transforms,
+            chunk_buffers,
             active_frame,
+            profiler,
         })
     }
 
@@ -237,16 +287,21 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         &mut self,
         shape: DistilledShape,
         bitmap_source: &dyn BitmapSource,
+        scale: f32,
     ) -> Mesh {
         let shape_id = shape.id;
-        let lyon_mesh = self
-            .shape_tessellator
-            .tessellate_shape(shape, bitmap_source);
+        let lyon_mesh =
+            self.shape_tessellator
+                .tessellate_shape_with_scale(shape, bitmap_source, scale);
 
         let mut draws = Vec::with_capacity(lyon_mesh.draws.len());
-        let mut uniform_buffer = BufferBuilder::new_for_uniform(&self.descriptors.limits);
-        let mut vertex_buffer = BufferBuilder::new_for_vertices(&self.descriptors.limits);
-        let mut index_buffer = BufferBuilder::new_for_vertices(&self.descriptors.limits);
+        let mut uniform_buffer = BufferBuilder::new(
+            &self.descriptors.limits,
+            self.descriptors.limits.min_uniform_buffer_offset_alignment,
+        );
+        let mut vertex_buffer = BufferBuilder::new(&self.descriptors.limits, 0);
+        let mut index_buffer = BufferBuilder::new(&self.descriptors.limits, 0);
+        let mut indices_so_far = 0;
         let mut gradients = Vec::with_capacity(lyon_mesh.gradients.len());
 
         for gradient in lyon_mesh.gradients {
@@ -265,9 +320,9 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 draw,
                 shape_id,
                 draw_id,
-                &mut uniform_buffer,
                 &mut vertex_buffer,
                 &mut index_buffer,
+                &mut indices_so_far,
             ) {
                 draws.push(draw);
             }
@@ -301,7 +356,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         }
     }
 
-    fn clamp_bitmap(&mut self, bitmap: &mut Bitmap) -> bool {
+    fn clamp_bitmap(&self, bitmap: &mut Bitmap) -> bool {
         let max_size = self.descriptors.limits.max_texture_dimension_2d;
         if bitmap.width() > max_size || bitmap.height() > max_size {
             let image =
@@ -405,18 +460,11 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
     fn create_context3d(
         &mut self,
         profile: Context3DProfile,
-    ) -> Result<Box<dyn ruffle_render::backend::Context3D>, BitmapError> {
+    ) -> Result<Box<dyn Context3D>, BitmapError> {
         Ok(Box::new(WgpuContext3D::new(
             self.descriptors.clone(),
             profile,
         )))
-    }
-
-    #[instrument(level = "debug", skip_all)]
-    fn context3d_present(&mut self, context: &mut dyn Context3D) -> Result<(), BitmapError> {
-        let context = <dyn Any>::downcast_mut::<WgpuContext3D>(context).unwrap();
-        context.present();
-        Ok(())
     }
 
     fn debug_info(&self) -> Cow<'static, str> {
@@ -481,7 +529,18 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         shape: DistilledShape,
         bitmap_source: &dyn BitmapSource,
     ) -> ShapeHandle {
-        let mesh = self.register_shape_internal(shape, bitmap_source);
+        let mesh = self.register_shape_internal(shape, bitmap_source, 1.0);
+        ShapeHandle(Arc::new(mesh))
+    }
+
+    #[instrument(level = "debug", skip_all)]
+    fn register_shape_with_scale(
+        &mut self,
+        shape: DistilledShape,
+        bitmap_source: &dyn BitmapSource,
+        scale: f32,
+    ) -> ShapeHandle {
+        let mesh = self.register_shape_internal(shape, bitmap_source, scale);
         ShapeHandle(Arc::new(mesh))
     }
 
@@ -492,23 +551,19 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         commands: CommandList,
         cache_entries: Vec<BitmapCacheEntry>,
     ) {
-        let frame_output = match self.target.get_next_texture() {
-            Ok(frame) => frame,
-            Err(e) => {
-                tracing::warn!("Couldn't begin new render frame: {}", e);
-                // Attempt to recreate the swap chain in this case.
-                self.target.resize(
-                    &self.descriptors.device,
-                    self.target.width(),
-                    self.target.height(),
-                );
-                return;
-            }
+        let Some(frame_output) = self.target.get_next_texture() else {
+            // Attempt to recreate the swap chain in this case.
+            self.target.resize(
+                &self.descriptors.device,
+                self.target.width(),
+                self.target.height(),
+            );
+            return;
         };
 
         for entry in cache_entries {
             let texture = as_texture(&entry.handle);
-            let mut surface = Surface::new(
+            let surface = Surface::new(
                 &self.descriptors,
                 self.surface.quality(),
                 texture.texture.width(),
@@ -530,12 +585,17 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                     &self.meshes,
                     entry.commands,
                     &mut self.active_frame.staging_belt,
-                    &self.dynamic_transforms,
-                    &mut self.active_frame.command_encoder,
+                    &mut self.chunk_buffers,
+                    &mut self
+                        .profiler
+                        .scope("Draw to CAB", &mut self.active_frame.command_encoder),
                     LayerRef::None,
                     &mut self.offscreen_texture_pool,
                 );
             } else {
+                let mut scope = self
+                    .profiler
+                    .scope("Filters", &mut self.active_frame.command_encoder);
                 // We're relying on there being no impotent filters here,
                 // so that we can safely start by using the actual CAB texture.
                 // It's guaranteed that at least one filter would have used it and moved the target to something else,
@@ -554,15 +614,15 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                     &self.meshes,
                     entry.commands,
                     &mut self.active_frame.staging_belt,
-                    &self.dynamic_transforms,
-                    &mut self.active_frame.command_encoder,
+                    &mut self.chunk_buffers,
+                    &mut scope.scope("Draw to CAB"),
                     LayerRef::None,
                     &mut self.offscreen_texture_pool,
                 );
                 for filter in entry.filters {
                     target = self.descriptors.filters.apply(
                         &self.descriptors,
-                        &mut self.active_frame.command_encoder,
+                        &mut scope.scope(filter.name()),
                         &mut self.offscreen_texture_pool,
                         &mut self.active_frame.staging_belt,
                         FilterSource::for_entire_texture(target.color_texture()),
@@ -571,16 +631,17 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                 }
                 run_copy_pipeline(
                     &self.descriptors,
-                    target.color_texture().format(),
                     texture.texture.format(),
                     &texture.texture.create_view(&Default::default()),
                     target.color_view(),
-                    target.whole_frame_bind_group(&self.descriptors),
-                    target.globals(),
                     target.color_texture().sample_count(),
-                    &mut self.active_frame.command_encoder,
+                    &mut scope.scope("Copy filtered to CAB"),
                 );
             }
+            // Periodically flush GPU work to prevent OOM when many cache entries
+            // accumulate (e.g. when a large container's cacheAsBitmap is skipped
+            // but its hundreds of children each have their own bitmap caches).
+            self.active_frame.maybe_flush(&self.descriptors);
         }
 
         self.surface.draw_commands_and_copy_to(
@@ -593,22 +654,31 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             }),
             &self.descriptors,
             &mut self.active_frame.staging_belt,
-            &self.dynamic_transforms,
-            &mut self.active_frame.command_encoder,
+            &mut self.chunk_buffers,
+            &mut self
+                .profiler
+                .scope("Frame commands", &mut self.active_frame.command_encoder),
             &self.meshes,
             commands,
             LayerRef::None,
             &mut self.texture_pool,
         );
+        self.profiler
+            .resolve_queries(&mut self.active_frame.command_encoder);
         self.active_frame.staging_belt.finish();
 
         self.active_frame
             .submit_for_target(&self.descriptors, &self.target, frame_output);
         self.offscreen_texture_pool = TexturePool::new();
+        self.profiler
+            .end_frame()
+            .expect("Frame should end successfully");
+        let timestamp_period = self.descriptors.queue.get_timestamp_period();
+        self.profiler.process_finished_frame(timestamp_period);
     }
 
     #[instrument(level = "debug", skip_all)]
-    fn register_bitmap(&mut self, bitmap: Bitmap) -> Result<BitmapHandle, BitmapError> {
+    fn register_bitmap(&mut self, bitmap: Bitmap<'_>) -> Result<BitmapHandle, BitmapError> {
         let mut bitmap = bitmap.to_rgba();
 
         self.clamp_bitmap(&mut bitmap);
@@ -654,9 +724,12 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         );
 
         let handle = BitmapHandle(Arc::new(Texture {
+            view: texture.create_view(&Default::default()),
             texture,
-            bind_linear: Default::default(),
-            bind_nearest: Default::default(),
+            repeating_linear: Default::default(),
+            repeating_nearest: Default::default(),
+            clamped_linear: Default::default(),
+            clamped_nearest: Default::default(),
             copy_count: Cell::new(0),
         }));
 
@@ -667,9 +740,15 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
     fn update_texture(
         &mut self,
         handle: &BitmapHandle,
-        bitmap: Bitmap,
+        bitmap: Bitmap<'_>,
         mut region: PixelRegion,
     ) -> Result<(), BitmapError> {
+        if region.width() == 0 || region.height() == 0 {
+            // Nothing to do. It's important to bail out now, as the
+            // write_texture call panics when the source buffer is of zero size.
+            return Ok(());
+        }
+
         let texture = as_texture(handle);
 
         let mut bitmap = bitmap.to_rgba();
@@ -737,7 +816,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             .get_next_texture()
             .expect("TextureTargetFrame.get_next_texture is infallible");
 
-        let mut surface = Surface::new(
+        let surface = Surface::new(
             &self.descriptors,
             quality,
             texture.texture.width(),
@@ -749,8 +828,10 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             RenderTargetMode::FreshWithTexture(target.get_texture()),
             &self.descriptors,
             &mut self.active_frame.staging_belt,
-            &self.dynamic_transforms,
-            &mut self.active_frame.command_encoder,
+            &mut self.chunk_buffers,
+            &mut self
+                .profiler
+                .scope("Offscreen commands", &mut self.active_frame.command_encoder),
             &self.meshes,
             commands,
             LayerRef::Current,
@@ -784,7 +865,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         source_point: (u32, u32),
         source_size: (u32, u32),
         destination: BitmapHandle,
-        dest_point: (u32, u32),
+        dest_point: (i32, i32),
         filter: Filter,
     ) -> Option<Box<dyn SyncHandle>> {
         let source_texture = as_texture(&source);
@@ -818,26 +899,51 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             },
             filter,
         );
+
+        let (dest_x, dest_y) = dest_point;
+
+        let src_offset_x = dest_x.min(0).unsigned_abs();
+        let src_offset_y = dest_y.min(0).unsigned_abs();
+
+        let final_dest_x = dest_x.max(0) as u32;
+        let final_dest_y = dest_y.max(0) as u32;
+
+        let available_width = applied_filter.width().saturating_sub(src_offset_x);
+        let available_height = applied_filter.height().saturating_sub(src_offset_y);
+        let dest_available_width = dest_texture.texture.width().saturating_sub(final_dest_x);
+        let dest_available_height = dest_texture.texture.height().saturating_sub(final_dest_y);
+
+        let copy_width = available_width.min(dest_available_width);
+        let copy_height = available_height.min(dest_available_height);
+
+        if copy_width == 0 || copy_height == 0 {
+            return None;
+        }
+
         self.active_frame.command_encoder.copy_texture_to_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: applied_filter.color_texture(),
                 mip_level: 0,
-                origin: wgpu::Origin3d { x: 0, y: 0, z: 0 },
+                origin: wgpu::Origin3d {
+                    x: src_offset_x,
+                    y: src_offset_y,
+                    z: 0,
+                },
                 aspect: Default::default(),
             },
             wgpu::TexelCopyTextureInfo {
                 texture: &dest_texture.texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d {
-                    x: dest_point.0,
-                    y: dest_point.1,
+                    x: final_dest_x,
+                    y: final_dest_y,
                     z: 0,
                 },
                 aspect: Default::default(),
             },
             wgpu::Extent3d {
-                width: (applied_filter.width()).min(dest_texture.texture.width() - dest_point.0),
-                height: (applied_filter.height()).min(dest_texture.texture.height() - dest_point.1),
+                width: copy_width,
+                height: copy_height,
                 depth_or_array_layers: 1,
             },
         );
@@ -859,28 +965,14 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         arguments: &[PixelBenderShaderArgument],
         target: &PixelBenderTarget,
     ) -> Result<PixelBenderOutput, BitmapError> {
-        let mut output_channels = None;
+        let output_channels = shader
+            .0
+            .parsed_shader()
+            .output_channels()
+            .expect("No output parameter");
 
-        for param in &shader.0.parsed_shader().params {
-            if let PixelBenderParam::Normal {
-                qualifier: PixelBenderParamQualifier::Output,
-                reg,
-                ..
-            } = param
-            {
-                if output_channels.is_some() {
-                    panic!("Multiple output parameters");
-                }
-                output_channels = Some(reg.channels.len());
-                break;
-            }
-        }
-
-        let output_channels = output_channels.expect("No output parameter");
-        let has_padding = output_channels == 3;
-
-        let texture_format =
-            crate::pixel_bender::temporary_texture_format_for_channels(output_channels as u32);
+        // Always render into an RGBA texture, unused channels are stripped on readback.
+        let texture_format = wgpu::TextureFormat::Rgba32Float;
 
         let target_handle = match target {
             PixelBenderTarget::Bitmap(handle) => handle.clone(),
@@ -910,9 +1002,12 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                             | wgpu::TextureUsages::COPY_SRC,
                     });
                 BitmapHandle(Arc::new(Texture {
+                    view: texture.create_view(&Default::default()),
                     texture,
-                    bind_linear: Default::default(),
-                    bind_nearest: Default::default(),
+                    repeating_linear: Default::default(),
+                    repeating_nearest: Default::default(),
+                    clamped_linear: Default::default(),
+                    clamped_nearest: Default::default(),
                     copy_count: Cell::new(0),
                 }))
             }
@@ -968,6 +1063,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                     load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                     store: wgpu::StoreOp::Store,
                 },
+                depth_slice: None,
             }),
             1,
             // When running a standalone shader, we always process the entire image
@@ -994,31 +1090,19 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                 self.resolve_sync_handle(
                     sync_handle,
                     Box::new(|raw_pixels, buffer_width| {
-                        if buffer_width as usize
-                            != *width as usize * output_channels * std::mem::size_of::<f32>()
-                        {
-                            let channels_in_raw_pixels = if has_padding { 4usize } else { 3usize };
+                        let width = *width as usize;
+                        let out_stride = output_channels * size_of::<f32>();
 
+                        if buffer_width as usize != width * out_stride {
                             let mut new_pixels = Vec::new();
                             for row in raw_pixels.chunks(buffer_width as usize) {
-                                // Ignore any wgpu-added padding (this is distinct from the alpha-channel padding
-                                // that we add for pixelbender)
-                                let actual_row = &row[0..(*width as usize
-                                    * channels_in_raw_pixels
-                                    * std::mem::size_of::<f32>())];
+                                let actual_row = &row[0..(width * std::mem::size_of::<[f32; 4]>())];
 
-                                for pixel in actual_row.chunks_exact(
-                                    channels_in_raw_pixels * std::mem::size_of::<f32>(),
-                                ) {
-                                    if has_padding {
-                                        // Take the first three channels
-                                        new_pixels.extend_from_slice(
-                                            &pixel[0..(3 * std::mem::size_of::<f32>())],
-                                        );
-                                    } else {
-                                        // Copy the pixel as-is
-                                        new_pixels.extend_from_slice(pixel);
-                                    }
+                                for pixel in actual_row
+                                    .as_chunks::<{ std::mem::size_of::<[f32; 4]>() }>()
+                                    .0
+                                {
+                                    new_pixels.extend_from_slice(&pixel[0..out_stride]);
                                 }
                             }
                             output = Some(new_pixels);
@@ -1034,12 +1118,12 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
 
     fn create_empty_texture(
         &mut self,
-        width: u32,
-        height: u32,
+        width: NonZeroU32,
+        height: NonZeroU32,
     ) -> Result<BitmapHandle, BitmapError> {
-        if width == 0 || height == 0 {
-            return Err(BitmapError::InvalidSize);
-        }
+        let width = width.get();
+        let height = height.get();
+
         if width > self.descriptors.limits.max_texture_dimension_2d
             || height > self.descriptors.limits.max_texture_dimension_2d
         {
@@ -1070,9 +1154,12 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                     | wgpu::TextureUsages::COPY_SRC,
             });
         Ok(BitmapHandle(Arc::new(Texture {
+            view: texture.create_view(&Default::default()),
             texture,
-            bind_linear: Default::default(),
-            bind_nearest: Default::default(),
+            repeating_linear: Default::default(),
+            repeating_nearest: Default::default(),
+            clamped_linear: Default::default(),
+            clamped_nearest: Default::default(),
             copy_count: Cell::new(0),
         })))
     }
@@ -1093,14 +1180,14 @@ pub async fn request_adapter_and_device(
     instance: &wgpu::Instance,
     surface: Option<&wgpu::Surface<'static>>,
     power_preference: wgpu::PowerPreference,
-    trace_path: Option<&Path>,
 ) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), Error> {
     let adapter = instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference,
         compatible_surface: surface,
         force_fallback_adapter: false,
+        apply_limit_buckets: false,
     }).await
-        .ok_or_else(|| {
+        .map_err(|_e| {
             let names = get_backend_names(backend);
             if names.is_empty() {
                 "Ruffle requires hardware acceleration, but no compatible graphics device was found (no backend provided?)".to_string()
@@ -1111,14 +1198,13 @@ pub async fn request_adapter_and_device(
             }
         })?;
 
-    let (device, queue) = request_device(&adapter, trace_path).await?;
+    let (device, queue) = request_device(&adapter).await?;
     Ok((adapter, device, queue))
 }
 
 // We try to request the highest limits we can get away with
 async fn request_device(
     adapter: &wgpu::Adapter,
-    trace_path: Option<&Path>,
 ) -> Result<(wgpu::Device, wgpu::Queue), wgpu::RequestDeviceError> {
     // We start off with the lowest limits we actually need - basically GL-ES 3.0
     let mut limits = wgpu::Limits::downlevel_webgl2_defaults();
@@ -1127,35 +1213,29 @@ async fn request_device(
     limits = limits.using_resolution(adapter.limits());
     limits = limits.using_alignment(adapter.limits());
     limits.max_uniform_buffer_binding_size = adapter.limits().max_uniform_buffer_binding_size;
-    limits.max_inter_stage_shader_components = adapter.limits().max_inter_stage_shader_components;
+    limits.max_inter_stage_shader_variables = adapter.limits().max_inter_stage_shader_variables;
     // This will be a default limit in a future wgpu version (down from 8).
     // It's required for some WebGL devices to be supported.
     limits.max_color_attachments = 4;
 
     let mut features = Default::default();
 
-    let try_features = [
-        wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
-        wgpu::Features::TEXTURE_COMPRESSION_BC,
-        wgpu::Features::FLOAT32_FILTERABLE,
-    ];
+    let optional_features = wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+        | wgpu::Features::TEXTURE_COMPRESSION_BC
+        | wgpu::Features::FLOAT32_FILTERABLE
+        | GpuProfiler::ALL_WGPU_TIMER_FEATURES;
 
-    for feature in try_features {
-        if adapter.features().contains(feature) {
-            features |= feature;
-        }
-    }
+    features |= optional_features & adapter.features();
 
     adapter
-        .request_device(
-            &wgpu::DeviceDescriptor {
-                label: None,
-                required_features: features,
-                required_limits: limits,
-                memory_hints: Default::default(),
-            },
-            trace_path,
-        )
+        .request_device(&wgpu::DeviceDescriptor {
+            label: None,
+            required_features: features,
+            required_limits: limits,
+            memory_hints: Default::default(),
+            trace: wgpu::Trace::Off,
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        })
         .await
 }
 
@@ -1200,7 +1280,7 @@ impl ActiveFrame {
             command_encoder: descriptors
                 .device
                 .create_command_encoder(&Default::default()),
-            staging_belt: wgpu::util::StagingBelt::new(65536),
+            staging_belt: wgpu::util::StagingBelt::new(descriptors.device.clone(), 65536),
             draws_since_flush: 0,
         }
     }

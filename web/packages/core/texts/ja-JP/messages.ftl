@@ -1,6 +1,9 @@
 message-cant-embed =
     Ruffleはこのページに埋め込まれた Flash を実行できませんでした。
     別のタブでファイルを開くことで、この問題を解決できるかもしれません。
+message-restored-from-bfcache =
+    ブラウザは、前回のセッションからFlashコンテンツを復元しました。
+    最初から開始するには、ページを再読み込みしてください。
 panic-title = エラーが発生しました :(
 more-info = 詳細情報
 run-anyway = とにかく実行する
@@ -81,6 +84,9 @@ error-csp-conflict =
     Ruffleの初期化時に重大な問題が発生しました。
     このWebサーバーのコンテンツセキュリティポリシーが実行に必要となる「.wasm」コンポーネントの実行を許可していません。
     サーバーの管理者は、Ruffleのwikiを参照してください。
+error-url-invalid =
+    RuffleはSWFファイルの読み込みに失敗しました。
+    Ruffleに渡されたURLが無効であることが原因かもしれません。
 error-unknown =
     Flashコンテンツを表示する際にRuffleで問題が発生しました。
     { $outdated ->

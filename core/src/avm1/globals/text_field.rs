@@ -1,14 +1,17 @@
 use crate::avm1::activation::Activation;
 use crate::avm1::error::Error;
-use crate::avm1::globals::bitmap_filter;
+use crate::avm1::globals::object::define_listeners;
+use crate::avm1::globals::{bitmap_filter, text_format};
 use crate::avm1::object::NativeObject;
-use crate::avm1::property_decl::{define_properties_on, Declaration};
-use crate::avm1::{globals, ArrayBuilder, Object, Value};
+use crate::avm1::property_decl::{
+    self, DeclContext, PropertyOrder, StaticDeclarations, SystemClass,
+};
+use crate::avm1::{ArrayBuilder, Attribute, Object, Value, globals};
 use crate::display_object::{
     AutoSizeMode, EditText, TDisplayObject, TInteractiveObject, TextSelection,
 };
 use crate::html::TextFormat;
-use crate::string::{AvmString, StringContext, WStr};
+use crate::string::{AvmString, WStr};
 use gc_arena::Gc;
 use ruffle_macros::istr;
 use swf::Color;
@@ -53,61 +56,93 @@ macro_rules! tf_setter {
     };
 }
 
-const PROTO_DECLS: &[Declaration] = declare_properties! {
-    "getNewTextFormat" => method(tf_method!(get_new_text_format); DONT_ENUM | DONT_DELETE);
-    "setNewTextFormat" => method(tf_method!(set_new_text_format); DONT_ENUM | DONT_DELETE);
-    "getTextFormat" => method(tf_method!(get_text_format); DONT_ENUM | DONT_DELETE);
-    "setTextFormat" => method(tf_method!(set_text_format); DONT_ENUM | DONT_DELETE);
-    "replaceSel" => method(tf_method!(replace_sel); DONT_ENUM | DONT_DELETE);
-    "replaceText" => method(tf_method!(replace_text); DONT_ENUM | DONT_DELETE);
-    "removeTextField" => method(tf_method!(remove_text_field); DONT_ENUM | DONT_DELETE);
-    "autoSize" => property(tf_getter!(auto_size), tf_setter!(set_auto_size));
-    "background" => property(tf_getter!(background), tf_setter!(set_background));
-    "backgroundColor" => property(tf_getter!(background_color), tf_setter!(set_background_color));
-    "border" => property(tf_getter!(border), tf_setter!(set_border));
-    "borderColor" => property(tf_getter!(border_color), tf_setter!(set_border_color));
-    "bottomScroll" => property(tf_getter!(bottom_scroll));
-    "embedFonts" => property(tf_getter!(embed_fonts), tf_setter!(set_embed_fonts));
-    "filters" => property(tf_getter!(filters), tf_setter!(set_filters); DONT_DELETE | DONT_ENUM | VERSION_8);
+const PROTO_DECLS: StaticDeclarations = declare_static_properties! {
+    "replaceSel" => method(tf_method!(replace_sel); DONT_ENUM | DONT_DELETE | VERSION_6);
+    "getTextFormat" => method(tf_method!(get_text_format); DONT_ENUM | DONT_DELETE | VERSION_6);
+    "setTextFormat" => method(tf_method!(set_text_format); DONT_ENUM | DONT_DELETE | VERSION_6);
+    "removeTextField" => method(tf_method!(remove_text_field); DONT_ENUM | DONT_DELETE | VERSION_6);
+    "getNewTextFormat" => method(tf_method!(get_new_text_format); DONT_ENUM | DONT_DELETE | VERSION_6);
+    "setNewTextFormat" => method(tf_method!(set_new_text_format); DONT_ENUM | DONT_DELETE | VERSION_6);
     "getDepth" => method(globals::get_depth; DONT_ENUM | DONT_DELETE | READ_ONLY | VERSION_6);
-    "hscroll" => property(tf_getter!(hscroll), tf_setter!(set_hscroll));
-    "html" => property(tf_getter!(html), tf_setter!(set_html));
-    "htmlText" => property(tf_getter!(html_text), tf_setter!(set_html_text));
-    "condenseWhite" => property(tf_getter!(condense_white), tf_setter!(set_condense_white));
-    "length" => property(tf_getter!(length));
-    "maxhscroll" => property(tf_getter!(maxhscroll));
-    "maxscroll" => property(tf_getter!(maxscroll));
-    "maxChars" => property(tf_getter!(max_chars), tf_setter!(set_max_chars));
-    "mouseWheelEnabled" => property(tf_getter!(mouse_wheel_enabled), tf_setter!(set_mouse_wheel_enabled));
-    "multiline" => property(tf_getter!(multiline), tf_setter!(set_multiline));
-    "password" => property(tf_getter!(password), tf_setter!(set_password));
-    "restrict" => property(tf_getter!(restrict), tf_setter!(set_restrict));
-    "scroll" => property(tf_getter!(scroll), tf_setter!(set_scroll));
-    "selectable" => property(tf_getter!(selectable), tf_setter!(set_selectable));
-    "text" => property(tf_getter!(text), tf_setter!(set_text));
-    "textColor" => property(tf_getter!(text_color), tf_setter!(set_text_color));
-    "textHeight" => property(tf_getter!(text_height));
-    "textWidth" => property(tf_getter!(text_width));
-    "type" => property(tf_getter!(get_type), tf_setter!(set_type));
-    "variable" => property(tf_getter!(variable), tf_setter!(set_variable));
-    "wordWrap" => property(tf_getter!(word_wrap), tf_setter!(set_word_wrap));
-    "antiAliasType" => property(tf_getter!(anti_alias_type), tf_setter!(set_anti_alias_type));
-    "gridFitType" => property(tf_getter!(grid_fit_type), tf_setter!(set_grid_fit_type));
-    "sharpness" => property(tf_getter!(sharpness), tf_setter!(set_sharpness));
-    "thickness" => property(tf_getter!(thickness), tf_setter!(set_thickness));
-    // NOTE: `tabEnabled` is not a built-in property of TextField.
-    "tabIndex" => property(tf_getter!(tab_index), tf_setter!(set_tab_index); VERSION_6);
-    "styleSheet" => property(tf_getter!(style_sheet), tf_setter!(set_style_sheet); VERSION_7);
+    "replaceText" => method(tf_method!(replace_text); DONT_ENUM | DONT_DELETE | VERSION_7);
+    "gridFitType" => property(tf_getter!(grid_fit_type), tf_setter!(set_grid_fit_type); VERSION_8);
+    "antiAliasType" => property(tf_getter!(anti_alias_type), tf_setter!(set_anti_alias_type); VERSION_8);
+    "thickness" => property(tf_getter!(thickness), tf_setter!(set_thickness); VERSION_8);
+    "sharpness" => property(tf_getter!(sharpness), tf_setter!(set_sharpness); VERSION_8);
+    "filters" => property(tf_getter!(filters), tf_setter!(set_filters); DONT_DELETE | VERSION_8);
 };
 
-pub fn create_proto<'gc>(
-    context: &mut StringContext<'gc>,
-    proto: Object<'gc>,
-    fn_proto: Object<'gc>,
-) -> Object<'gc> {
-    let object = Object::new(context, Some(proto));
-    define_properties_on(PROTO_DECLS, context, object, fn_proto);
-    object
+/// Defined lazily by the constructor, see
+/// [`property_decl::define_lazy_proto_properties`].
+const LAZY_PROTO_DECLS: StaticDeclarations = declare_static_properties! {
+    "scroll" => property(tf_getter!(scroll), tf_setter!(set_scroll));
+    "maxscroll" => property(tf_getter!(maxscroll));
+    "borderColor" => property(tf_getter!(border_color), tf_setter!(set_border_color));
+    "backgroundColor" => property(tf_getter!(background_color), tf_setter!(set_background_color));
+    "textColor" => property(tf_getter!(text_color), tf_setter!(set_text_color));
+    // NOTE: `tabEnabled` is not a built-in property of TextField.
+    "tabIndex" => property(tf_getter!(tab_index), tf_setter!(set_tab_index));
+    "autoSize" => property(tf_getter!(auto_size), tf_setter!(set_auto_size));
+    "text" => property(tf_getter!(text), tf_setter!(set_text));
+    "type" => property(tf_getter!(get_type), tf_setter!(set_type));
+    "htmlText" => property(tf_getter!(html_text), tf_setter!(set_html_text));
+    "variable" => property(tf_getter!(variable), tf_setter!(set_variable));
+    "hscroll" => property(tf_getter!(hscroll), tf_setter!(set_hscroll));
+    "maxhscroll" => property(tf_getter!(maxhscroll));
+    "maxChars" => property(tf_getter!(max_chars), tf_setter!(set_max_chars));
+    "embedFonts" => property(tf_getter!(embed_fonts), tf_setter!(set_embed_fonts));
+    "html" => property(tf_getter!(html), tf_setter!(set_html));
+    "border" => property(tf_getter!(border), tf_setter!(set_border));
+    "background" => property(tf_getter!(background), tf_setter!(set_background));
+    "wordWrap" => property(tf_getter!(word_wrap), tf_setter!(set_word_wrap));
+    "password" => property(tf_getter!(password), tf_setter!(set_password));
+    "multiline" => property(tf_getter!(multiline), tf_setter!(set_multiline));
+    "selectable" => property(tf_getter!(selectable), tf_setter!(set_selectable));
+    "length" => property(tf_getter!(length));
+    "bottomScroll" => property(tf_getter!(bottom_scroll));
+    "textWidth" => property(tf_getter!(text_width));
+    "textHeight" => property(tf_getter!(text_height));
+    "restrict" => property(tf_getter!(restrict), tf_setter!(set_restrict));
+    "condenseWhite" => property(tf_getter!(condense_white), tf_setter!(set_condense_white));
+    "mouseWheelEnabled" => property(tf_getter!(mouse_wheel_enabled), tf_setter!(set_mouse_wheel_enabled));
+    "styleSheet" => property(tf_getter!(style_sheet), tf_setter!(set_style_sheet));
+};
+
+pub fn create_class<'gc>(
+    context: &mut DeclContext<'_, 'gc>,
+    super_proto: Object<'gc>,
+) -> SystemClass<'gc> {
+    let class = context.native_class(
+        constructor,
+        None,
+        super_proto,
+        PropertyOrder::PrototypeFirst,
+    );
+    context.define_properties_on(class.proto, PROTO_DECLS(context));
+    class
+}
+
+/// The constructor, also called on the objects of TextField display objects.
+/// Besides defining the lazily defined prototype properties, which happens
+/// even for `new TextField()` without a display object, it gives the object
+/// its own listeners.
+fn constructor<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    this: Object<'gc>,
+    _args: &[Value<'gc>],
+) -> Result<Value<'gc>, Error<'gc>> {
+    property_decl::define_lazy_proto_properties_of(activation, this, LAZY_PROTO_DECLS);
+
+    // The object listens to itself, so its own handlers run before those of
+    // other listeners.
+    define_listeners(
+        activation,
+        this,
+        [this.into()],
+        Attribute::DONT_ENUM | Attribute::DONT_DELETE,
+    );
+
+    Ok(this.into())
 }
 
 pub fn password<'gc>(
@@ -130,12 +165,20 @@ fn new_text_format<'gc>(
     activation: &mut Activation<'_, 'gc>,
     text_format: TextFormat,
 ) -> Object<'gc> {
-    let proto = activation.context.avm1.prototypes().text_format;
-    let object = Object::new(&activation.context.strings, Some(proto));
+    // FIXME: this should return `undefined` when called on a `TextField` instantiated
+    // with a custom class; see the `avm1/globals_monkeypatch` test.
+    // Why? (and how exactly?)
+
+    let proto = activation.resolve_prototype([istr!("TextFormat")]);
+    let object = Object::new(&activation.context.strings, proto);
     object.set_native(
         activation.gc(),
         NativeObject::TextFormat(Gc::new(activation.gc(), text_format.into())),
     );
+    text_format::define_instance_properties(activation, object);
+    if let Some(Value::Object(proto)) = proto {
+        text_format::define_lazy_proto_properties(activation, proto);
+    }
     object
 }
 
@@ -150,13 +193,15 @@ fn get_new_text_format<'gc>(
 
 fn set_new_text_format<'gc>(
     text_field: EditText<'gc>,
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    if let [Value::Object(text_format), ..] = args {
-        if let NativeObject::TextFormat(text_format) = text_format.native() {
-            text_field.set_new_text_format(text_format.borrow().clone(), activation.context);
-        }
+    if let Some(text_format) = args.get(0).and_then(|v| v.as_object_ignoring_clip())
+        && let NativeObject::TextFormat(text_format) = text_format.native()
+    {
+        text_field.set_new_text_format(text_format.borrow().clone());
+        // The next text or HTML text assignment applies even when the text doesn't change.
+        text_field.force_next_text_update();
     }
 
     Ok(Value::Undefined)
@@ -169,23 +214,29 @@ fn get_text_format<'gc>(
 ) -> Result<Value<'gc>, Error<'gc>> {
     let (begin_index, end_index) = match args {
         [begin_index, end_index, ..] => {
-            let begin_index = begin_index.coerce_to_u32(activation)? as usize;
-            let end_index = end_index.coerce_to_u32(activation)? as usize;
+            let begin_index = begin_index.coerce_to_i32(activation)?;
+            let end_index = end_index.coerce_to_i32(activation)?;
             (begin_index, end_index)
         }
         [begin_index] => {
-            let begin_index = begin_index.coerce_to_u32(activation)? as usize;
-            let end_index = begin_index + 1;
-            (begin_index, end_index)
+            let begin_index = begin_index.coerce_to_i32(activation)?;
+            (begin_index, begin_index.wrapping_add(1))
         }
-        [] => {
-            let begin_index = 0;
-            let end_index = text_field.text_length();
-            (begin_index, end_index)
-        }
+        [] => (0, i32::MAX),
     };
 
-    let text_format = text_field.text_format(begin_index, end_index);
+    let text_length = text_field.text_length();
+    let clamp = |index: i32| (index.max(0) as usize).min(text_length);
+    let (begin_index, end_index) = (clamp(begin_index), clamp(end_index));
+
+    // Empty ranges have no format.
+    // TODO: Move this check to `EditText::text_format` once AVM2's
+    // `getTextFormat` is verified to handle reversed ranges the same way.
+    let text_format = if begin_index < end_index {
+        text_field.text_format(begin_index, end_index)
+    } else {
+        TextFormat::default()
+    };
     Ok(new_text_format(activation, text_format).into())
 }
 
@@ -194,16 +245,22 @@ fn set_text_format<'gc>(
     activation: &mut Activation<'_, 'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
+    let mut error = None;
     let (begin_index, end_index, text_format) = match args {
         [begin_index, end_index, text_format, ..] => {
-            let begin_index = begin_index.coerce_to_u32(activation)? as usize;
-            let end_index = end_index.coerce_to_u32(activation)? as usize;
+            let begin_index = begin_index.coerce_to_i32(activation)?.max(0) as usize;
+            let end_index = end_index.coerce_to_i32(activation)?.max(0) as usize;
             (begin_index, end_index, text_format)
         }
         [begin_index, text_format, ..] => {
-            let begin_index = begin_index.coerce_to_u32(activation)? as usize;
-            let end_index = begin_index + 1;
-            (begin_index, end_index, text_format)
+            // When coercing the index throws, Flash Player still applies
+            // the format at index 0, and throws afterwards.
+            let begin_index = begin_index.coerce_to_i32(activation).unwrap_or_else(|e| {
+                error = Some(e);
+                0
+            });
+            let end_index = begin_index.wrapping_add(1).max(0) as usize;
+            (begin_index.max(0) as usize, end_index, text_format)
         }
         [text_format] => {
             let begin_index = 0;
@@ -213,18 +270,18 @@ fn set_text_format<'gc>(
         _ => return Ok(Value::Undefined),
     };
 
-    if let Value::Object(text_format) = text_format {
-        if let NativeObject::TextFormat(text_format) = text_format.native() {
-            text_field.set_text_format(
-                begin_index,
-                end_index,
-                text_format.borrow().clone(),
-                activation.context,
-            );
-        }
+    if let Some(text_format) = text_format.as_object_ignoring_clip()
+        && let NativeObject::TextFormat(text_format) = text_format.native()
+    {
+        text_field.set_text_format(
+            begin_index,
+            end_index,
+            text_format.borrow().clone(),
+            activation.context,
+        );
     }
 
-    Ok(Value::Undefined)
+    error.map_or(Ok(Value::Undefined), Err)
 }
 
 fn replace_sel<'gc>(
@@ -249,10 +306,9 @@ fn replace_sel<'gc>(
         &text,
         activation.context,
     );
-    text_field.set_selection(
-        Some(TextSelection::for_position(selection.start() + text.len())),
-        activation.gc(),
-    );
+    text_field.set_selection(Some(TextSelection::for_position(
+        selection.start() + text.len(),
+    )));
 
     text_field.propagate_text_binding(activation);
 
@@ -355,7 +411,7 @@ pub fn set_text_color<'gc>(
         text_format.clone(),
         activation.context,
     );
-    this.set_new_text_format(text_format, activation.context);
+    this.set_new_text_format(text_format);
     Ok(())
 }
 
@@ -390,7 +446,7 @@ pub fn set_background<'gc>(
     value: Value<'gc>,
 ) -> Result<(), Error<'gc>> {
     let has_background = value.as_bool(activation.swf_version());
-    this.set_has_background(activation.gc(), has_background);
+    this.set_has_background(has_background);
     Ok(())
 }
 
@@ -408,7 +464,7 @@ pub fn set_background_color<'gc>(
 ) -> Result<(), Error<'gc>> {
     let rgb = value.coerce_to_u32(activation)?;
     let color = Color::from_rgb(rgb, 255);
-    this.set_background_color(activation.gc(), color);
+    this.set_background_color(color);
     Ok(())
 }
 
@@ -425,7 +481,7 @@ pub fn set_border<'gc>(
     value: Value<'gc>,
 ) -> Result<(), Error<'gc>> {
     let has_border = value.as_bool(activation.swf_version());
-    this.set_has_border(activation.gc(), has_border);
+    this.set_has_border(has_border);
     Ok(())
 }
 
@@ -443,7 +499,7 @@ pub fn set_border_color<'gc>(
 ) -> Result<(), Error<'gc>> {
     let rgb = value.coerce_to_u32(activation)?;
     let color = Color::from_rgb(rgb, 255);
-    this.set_border_color(activation.gc(), color);
+    this.set_border_color(color);
     Ok(())
 }
 
@@ -595,12 +651,23 @@ pub fn set_auto_size<'gc>(
     activation: &mut Activation<'_, 'gc>,
     value: Value<'gc>,
 ) -> Result<(), Error<'gc>> {
-    let mode = match value {
-        Value::String(s) if s.eq_ignore_case(WStr::from_units(b"left")) => AutoSizeMode::Left,
-        Value::String(s) if s.eq_ignore_case(WStr::from_units(b"center")) => AutoSizeMode::Center,
-        Value::String(s) if s.eq_ignore_case(WStr::from_units(b"right")) => AutoSizeMode::Right,
-        Value::Bool(true) => AutoSizeMode::Left,
-        _ => AutoSizeMode::None,
+    let mode = if let Value::Bool(value) = value {
+        if value {
+            AutoSizeMode::Left
+        } else {
+            AutoSizeMode::None
+        }
+    } else {
+        let mode = value.coerce_to_string(activation)?;
+        if mode.eq_ignore_case(WStr::from_units(b"left")) {
+            AutoSizeMode::Left
+        } else if mode.eq_ignore_case(WStr::from_units(b"center")) {
+            AutoSizeMode::Center
+        } else if mode.eq_ignore_case(WStr::from_units(b"right")) {
+            AutoSizeMode::Right
+        } else {
+            AutoSizeMode::None
+        }
     };
     this.set_autosize(mode, activation.context);
 
@@ -651,7 +718,7 @@ pub fn set_hscroll<'gc>(
     // SWF v8 and earlier has the simple clamping behaviour below. SWF v9+ is much more complicated. See #4634.
     let hscroll_pixels = value.coerce_to_i32(activation)? as f64;
     let clamped = hscroll_pixels.clamp(0.0, this.maxhscroll());
-    this.set_hscroll(clamped, activation.context);
+    this.set_hscroll(clamped);
     Ok(())
 }
 
@@ -666,7 +733,7 @@ pub fn scroll<'gc>(
     this: EditText<'gc>,
     _activation: &mut Activation<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    Ok(this.scroll().into())
+    Ok(Value::from_usize_lossy(this.scroll()))
 }
 
 pub fn set_scroll<'gc>(
@@ -675,7 +742,7 @@ pub fn set_scroll<'gc>(
     value: Value<'gc>,
 ) -> Result<(), Error<'gc>> {
     let input = value.coerce_to_f64(activation)?;
-    this.set_scroll(input, activation.context);
+    this.set_scroll(input, true, activation.context);
     Ok(())
 }
 
@@ -683,7 +750,7 @@ pub fn maxscroll<'gc>(
     this: EditText<'gc>,
     _activation: &mut Activation<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    Ok(this.maxscroll().into())
+    Ok(Value::from_usize_lossy(this.maxscroll()))
 }
 
 pub fn set_max_chars<'gc>(
@@ -712,7 +779,7 @@ pub fn bottom_scroll<'gc>(
     this: EditText<'gc>,
     _activation: &mut Activation<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    Ok(this.bottom_scroll().into())
+    Ok(Value::from_usize_lossy(this.bottom_scroll()))
 }
 
 pub fn anti_alias_type<'gc>(
@@ -822,8 +889,8 @@ fn filters<'gc>(
     Ok(ArrayBuilder::new(activation)
         .with(
             this.filters()
-                .into_iter()
-                .map(|filter| bitmap_filter::filter_to_avm1(activation, filter)),
+                .iter()
+                .map(|filter| bitmap_filter::filter_to_avm1(activation, filter.clone())),
         )
         .into())
 }
@@ -836,13 +903,15 @@ fn set_filters<'gc>(
     let mut filters = vec![];
     if let Value::Object(value) = value {
         for index in value.get_keys(activation, false).into_iter().rev() {
-            let filter_object = value.get(index, activation)?.coerce_to_object(activation);
+            let filter_object = value
+                .get(index, activation)?
+                .coerce_to_object_or_bare(activation)?;
             if let Some(filter) = bitmap_filter::avm1_to_filter(filter_object, activation.context) {
                 filters.push(filter);
             }
         }
     }
-    this.set_filters(activation.gc(), filters);
+    this.set_filters(filters.into_boxed_slice());
     Ok(())
 }
 
@@ -863,16 +932,16 @@ fn set_restrict<'gc>(
 ) -> Result<(), Error<'gc>> {
     match value {
         Value::Undefined | Value::Null => {
-            this.set_restrict(None, activation.context);
+            this.set_restrict(None);
         }
         _ => {
             let text = value.coerce_to_string(activation)?;
             if text.is_empty() {
                 // According to docs, an empty string means that you cannot enter any character,
                 // but according to reality, an empty string is equivalent to null in AVM1.
-                this.set_restrict(None, activation.context);
+                this.set_restrict(None);
             } else {
-                this.set_restrict(Some(&text), activation.context);
+                this.set_restrict(Some(&text));
             }
         }
     };
@@ -883,7 +952,7 @@ pub fn tab_index<'gc>(
     this: EditText<'gc>,
     _activation: &mut Activation<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    if let Some(index) = this.as_interactive().and_then(|this| this.tab_index()) {
+    if let Some(index) = this.tab_index() {
         Ok(Value::Number(index as u32 as f64))
     } else {
         Ok(Value::Undefined)
@@ -895,19 +964,17 @@ pub fn set_tab_index<'gc>(
     activation: &mut Activation<'_, 'gc>,
     value: Value<'gc>,
 ) -> Result<(), Error<'gc>> {
-    if let Some(this) = this.as_interactive() {
-        let value = match value {
-            Value::Undefined | Value::Null => None,
-            _ => {
-                // `tabIndex` is u32 in TextField, compared to i32 in Button and MovieClip,
-                // but that is only a data representation difference,
-                // as both are interpreted as i32.
-                let u32_value = value.coerce_to_u32(activation)?;
-                Some(u32_value as i32)
-            }
-        };
-        this.set_tab_index(activation.context, value);
-    }
+    let value = match value {
+        Value::Undefined | Value::Null => None,
+        _ => {
+            // `tabIndex` is u32 in TextField, compared to i32 in Button and MovieClip,
+            // but that is only a data representation difference,
+            // as both are interpreted as i32.
+            let u32_value = value.coerce_to_u32(activation)?;
+            Some(u32_value as i32)
+        }
+    };
+    this.set_tab_index(value);
     Ok(())
 }
 

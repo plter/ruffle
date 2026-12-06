@@ -1,29 +1,39 @@
+use crate::DEFAULT_PLAYER_VERSION;
+use crate::avm_rng::AvmRng;
 use crate::avm1::Attribute;
 use crate::avm1::Avm1;
 use crate::avm1::Object;
 use crate::avm1::Value;
-use crate::avm1::VariableDumper;
 use crate::avm1::{Activation, ActivationIdentifier};
-use crate::avm2::object::{EventObject as Avm2EventObject, Object as Avm2Object};
-use crate::avm2::{Activation as Avm2Activation, Avm2, CallStack};
+use crate::avm2::object::EventObject as Avm2EventObject;
+use crate::avm2::{
+    Activation as Avm2Activation, Avm2, CallStack, OptimizerSettings, SharedObjectObject,
+};
+use crate::backend::navigator::ErrorResponse;
+use crate::backend::navigator::FetchReason;
+use crate::backend::navigator::OwnedFuture;
+use crate::backend::navigator::SuccessResponse;
 use crate::backend::ui::FontDefinition;
 use crate::backend::{
     audio::{AudioBackend, AudioManager},
+    locale::LocaleBackend,
     log::LogBackend,
     navigator::{NavigatorBackend, Request},
     storage::StorageBackend,
     ui::{MouseCursor, UiBackend},
 };
 use crate::compatibility_rules::CompatibilityRules;
-use crate::config::Letterbox;
+use crate::compatibility_rules::UrlRewriteStage;
+use crate::config::{Letterbox, NetworkingAccessMode};
 use crate::context::{ActionQueue, ActionType, RenderContext, UpdateContext};
 use crate::context_menu::{
     BuiltInItemFlags, ContextMenuCallback, ContextMenuItem, ContextMenuState,
 };
 use crate::display_object::Avm2MousePick;
 use crate::display_object::{
-    EditText, InteractiveObject, Stage, StageAlign, StageDisplayState, StageScaleMode,
-    TInteractiveObject, WindowMode,
+    DisplayObject, EditText, GotoInfo, InteractiveObject, Stage, StageAlign, StageDisplayState,
+    StageScaleMode, StopOrPlay, TDisplayObject, TDisplayObjectContainer, TInteractiveObject,
+    WindowMode,
 };
 use crate::events::GamepadButton;
 use crate::events::PlayerNotification;
@@ -31,51 +41,51 @@ use crate::events::{ButtonKeyCode, ClipEvent, ClipEventResult, KeyCode, MouseBut
 use crate::external::{ExternalInterface, ExternalInterfaceProvider, NullFsCommandProvider};
 use crate::external::{FsCommandProvider, Value as ExternalValue};
 use crate::focus_tracker::NavigationDirection;
-use crate::frame_lifecycle::{run_all_phases_avm2, FramePhase};
+use crate::font::DefaultFont;
+use crate::frame_lifecycle::{FramePhase, run_all_phases_avm2};
 use crate::input::InputEvent;
 use crate::input::InputManager;
 use crate::library::Library;
 use crate::limits::ExecutionLimit;
 use crate::loader::{LoadBehavior, LoadManager};
 use crate::local_connection::LocalConnections;
-use crate::locale::get_current_date_time;
 use crate::net_connection::NetConnections;
-use crate::prelude::*;
+use crate::orphan_manager::OrphanManager;
 use crate::socket::Sockets;
 use crate::streams::StreamManager;
-use crate::string::{AvmStringInterner, StringContext};
+use crate::string::{AvmString, AvmStringInterner, StringContext};
 use crate::stub::StubCollection;
 use crate::system_properties::SystemProperties;
-use crate::tag_utils::SwfMovie;
+use crate::tag_utils::{SwfMovie, SwfMovieData};
 use crate::timer::Timers;
 use crate::vminterface::Instantiator;
-use crate::DefaultFont;
 use async_channel::Sender;
+use enumset::EnumSet;
+use fnv::FnvHashSet;
 use gc_arena::lock::GcRefLock;
 use gc_arena::{Collect, DynamicRootSet, Mutation, Rootable};
-use rand::{rngs::SmallRng, SeedableRng};
+use ruffle_common::duration::FloatDuration;
 use ruffle_macros::istr;
-use ruffle_render::backend::{null::NullRenderer, RenderBackend, ViewportDimensions};
+use ruffle_render::backend::{RenderBackend, ViewportDimensions, null::NullRenderer};
 use ruffle_render::commands::CommandList;
+use ruffle_render::matrix::Matrix;
 use ruffle_render::quality::StageQuality;
 use ruffle_render::transform::TransformStack;
 use ruffle_video::backend::VideoBackend;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::rc::{Rc, Weak as RcWeak};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
+use swf::{Color, Point, Rectangle, Twips};
 use tracing::instrument;
 use web_time::Instant;
 
-/// The newest known Flash Player version, serves as a default to
-/// `player_version`.
-pub const NEWEST_PLAYER_VERSION: u8 = 32;
-
 #[cfg(feature = "default_font")]
-pub const FALLBACK_DEVICE_FONT: &[u8] = include_bytes!("../assets/notosans-regular.subset.ttf.gz");
+pub const FALLBACK_DEVICE_FONT: &[u8] = include_bytes!("../assets/notosans.subset.ttf.gz");
 
 #[derive(Collect)]
 #[collect(no_drop)]
@@ -91,15 +101,15 @@ pub struct StaticCallstack {
 
 impl StaticCallstack {
     pub fn avm2(&self, f: impl for<'gc> FnOnce(&CallStack<'gc>)) {
-        if let Some(arena) = self.arena.upgrade() {
-            if let Ok(arena) = arena.try_borrow() {
-                arena.mutate(|_, root| {
-                    let callstack = root.avm2_callstack.borrow();
-                    if !callstack.is_empty() {
-                        f(&callstack);
-                    }
-                })
-            }
+        if let Some(arena) = self.arena.upgrade()
+            && let Ok(arena) = arena.try_borrow()
+        {
+            arena.mutate(|_, root| {
+                let callstack = root.avm2_callstack.borrow();
+                if !callstack.is_empty() {
+                    f(&callstack);
+                }
+            })
         }
     }
 }
@@ -107,6 +117,14 @@ impl StaticCallstack {
 #[derive(Collect)]
 #[collect(no_drop)]
 pub struct MouseData<'gc> {
+    /// A set of custom cursors registered via `flash.ui.Mouse.registerCursor()`.
+    pub custom_cursors: FnvHashSet<AvmString<'gc>>,
+
+    /// When setting `flash.ui.Mouse.cursor`, if the value exists
+    /// in `custom_cursors`, then it will be stored here for the
+    /// getter to return, but `forced_cursor` will still be `None`.
+    pub current_custom_cursor: Option<AvmString<'gc>>,
+
     /// The object that the mouse is currently hovering over.
     pub hovered: Option<InteractiveObject<'gc>>,
 
@@ -114,6 +132,21 @@ pub struct MouseData<'gc> {
     pub pressed: Option<InteractiveObject<'gc>>,
     pub right_pressed: Option<InteractiveObject<'gc>>,
     pub middle_pressed: Option<InteractiveObject<'gc>>,
+
+    /// The cursor forced through `flash.ui.Mouse.cursor`. `None` corresponds to
+    /// `MouseCursor.AUTO`: the cursor is chosen automatically from the object
+    /// under the pointer. Any other value overrides that automatic choice.
+    #[collect(require_static)]
+    pub forced_cursor: Option<MouseCursor>,
+
+    /// Whether `Player::update_drag` is currently inside its drop-target
+    /// mouse pick.
+    ///
+    /// That pick resolves AVM1 `hitArea` properties, which can run a user
+    /// getter that calls `stopDrag()` and thereby re-enter `update_drag`
+    /// while the drag is still active; this flag makes the nested call a
+    /// no-op instead of recursing until stack overflow.
+    pub updating_drop_target: bool,
 }
 
 impl<'gc> MouseData<'gc> {
@@ -139,6 +172,8 @@ impl<'gc> MouseData<'gc> {
 #[derive(Collect)]
 #[collect(no_drop)]
 struct GcRootData<'gc> {
+    root_swf: SwfMovie<'gc>,
+
     library: Library<'gc>,
 
     /// The root of the display object hierarchy.
@@ -167,7 +202,7 @@ struct GcRootData<'gc> {
 
     avm1_shared_objects: HashMap<String, Object<'gc>>,
 
-    avm2_shared_objects: HashMap<String, Avm2Object<'gc>>,
+    avm2_shared_objects: HashMap<String, SharedObjectObject<'gc>>,
 
     /// Text fields with unbound variable bindings.
     unbound_text_fields: Vec<EditText<'gc>>,
@@ -193,6 +228,8 @@ struct GcRootData<'gc> {
 
     local_connections: LocalConnections<'gc>,
 
+    orphan_manager: OrphanManager<'gc>,
+
     /// Dynamic root for allowing handles to GC objects to exist outside of the GC.
     dynamic_root: DynamicRootSet<'gc>,
 
@@ -203,7 +240,7 @@ struct GcRootData<'gc> {
 #[collect(no_drop)]
 pub struct PostFrameCallback<'gc> {
     #[collect(require_static)]
-    #[allow(clippy::type_complexity)]
+    #[expect(clippy::type_complexity)]
     pub callback: Box<dyn for<'b> FnOnce(&mut UpdateContext<'b>, DisplayObject<'b>) + 'static>,
     pub data: DisplayObject<'gc>,
 }
@@ -211,11 +248,12 @@ pub struct PostFrameCallback<'gc> {
 impl<'gc> GcRootData<'gc> {
     /// Splits out parameters for creating an `UpdateContext`
     /// (because we can borrow fields of `self` independently)
-    #[allow(clippy::type_complexity)]
+    #[expect(clippy::type_complexity)]
     fn update_context_params(
         &mut self,
     ) -> (
         Stage<'gc>,
+        &mut SwfMovie<'gc>,
         &mut Library<'gc>,
         &mut ActionQueue<'gc>,
         &mut AvmStringInterner<'gc>,
@@ -224,7 +262,7 @@ impl<'gc> GcRootData<'gc> {
         &mut Option<DragObject<'gc>>,
         &mut LoadManager<'gc>,
         &mut HashMap<String, Object<'gc>>,
-        &mut HashMap<String, Avm2Object<'gc>>,
+        &mut HashMap<String, SharedObjectObject<'gc>>,
         &mut Vec<EditText<'gc>>,
         &mut Timers<'gc>,
         &mut Option<ContextMenuState<'gc>>,
@@ -234,12 +272,14 @@ impl<'gc> GcRootData<'gc> {
         &mut Sockets<'gc>,
         &mut NetConnections<'gc>,
         &mut LocalConnections<'gc>,
+        &mut OrphanManager<'gc>,
         &mut Vec<PostFrameCallback<'gc>>,
         &mut MouseData<'gc>,
         DynamicRootSet<'gc>,
     ) {
         (
             self.stage,
+            &mut self.root_swf,
             &mut self.library,
             &mut self.action_queue,
             &mut self.interner,
@@ -258,6 +298,7 @@ impl<'gc> GcRootData<'gc> {
             &mut self.sockets,
             &mut self.net_connections,
             &mut self.local_connections,
+            &mut self.orphan_manager,
             &mut self.post_frame_callbacks,
             &mut self.mouse_data,
             self.dynamic_root,
@@ -289,10 +330,12 @@ pub struct Player {
 
     /// The runtime we're emulating (Flash Player or Adobe AIR).
     /// In Adobe AIR mode, additional classes are available
-    #[allow(unused)]
     player_runtime: PlayerRuntime,
 
-    swf: Arc<SwfMovie>,
+    /// Whether we're emulating the release or the debug build.
+    player_mode: PlayerMode,
+
+    tick_mode: TickMode,
 
     run_state: RunState,
     needs_render: bool,
@@ -304,10 +347,11 @@ pub struct Player {
     log: Box<dyn LogBackend>,
     ui: Box<dyn UiBackend>,
     video: Box<dyn VideoBackend>,
+    locale: Box<dyn LocaleBackend>,
 
     transform_stack: TransformStack,
 
-    rng: SmallRng,
+    rng: AvmRng,
 
     gc_arena: Rc<RefCell<GcArena>>,
 
@@ -323,7 +367,7 @@ pub struct Player {
     /// Gained by passage of time between host frames, spent by executing SWF frames.
     /// This is how we support custom SWF framerates
     /// and compensate for small lags by "catching up" (up to MAX_FRAMES_PER_TICK).
-    frame_accumulator: f64,
+    frame_accumulator: FloatDuration,
     recent_run_frame_timings: VecDeque<f64>,
 
     /// Faked time passage for fooling hand-written busy-loop FPS limiters.
@@ -372,6 +416,9 @@ pub struct Player {
     /// The root SWF URL provided to ActionScript. If None,
     /// the actual loaded url will be used
     spoofed_url: Option<String>,
+
+    /// The value of "allowNetworking" param
+    allow_networking: NetworkingAccessMode,
 
     /// Any compatibility rules to apply for this movie.
     compatibility_rules: CompatibilityRules,
@@ -450,8 +497,8 @@ impl Player {
         on_metadata: Box<dyn FnOnce(&swf::HeaderExt)>,
     ) {
         self.mutate_with_update_context(|context| {
-            let future = context.load_manager.load_root_movie(
-                context.player.clone(),
+            let future = crate::loader::load_root_movie(
+                context,
                 Request::get(movie_url),
                 parameters,
                 on_metadata,
@@ -502,32 +549,49 @@ impl Player {
         }
     }
 
-    pub fn tick(&mut self, dt: f64) {
+    /// Returns the duration of a single frame.
+    fn frame_duration(&self) -> FloatDuration {
+        FloatDuration::from_millis(self.frame_time(1000.0))
+    }
+
+    pub fn tick(&mut self, dt: FloatDuration) {
         if !self.is_playing() {
             return;
         }
 
         self.frame_accumulator += dt;
-        let frame_time = self.frame_time(1000.0);
+        let frame_duration = self.frame_duration();
+
+        // Display refresh timestamps jitter by fractions of a millisecond, which would leave the
+        // remainder at the frame boundary and alternate zero and two frames per refresh. Run a frame
+        // due within half a tick (at most half a frame) now, so frames advance steadily.
+        let early_frame_tolerance = match self.tick_mode {
+            TickMode::Scheduling => FloatDuration::ZERO,
+            TickMode::ConstantRate => {
+                FloatDuration::from_millis((dt.min(frame_duration).as_millis() / 2.0).max(0.0))
+            }
+        };
 
         let max_frames_per_tick = self.max_frames_per_tick();
         let mut frame = 0;
 
-        while frame < max_frames_per_tick && self.frame_accumulator >= frame_time {
+        while frame < max_frames_per_tick
+            && self.frame_accumulator + early_frame_tolerance >= frame_duration
+        {
             let timer = Instant::now();
             self.run_frame();
             let elapsed = timer.elapsed().as_millis() as f64;
 
             self.add_frame_timing(elapsed);
 
-            self.frame_accumulator -= frame_time;
+            self.frame_accumulator -= frame_duration;
             frame += 1;
             // The script probably tried implementing an FPS limiter with a busy loop.
             // We fooled the busy loop by pretending that more time has passed that actually did.
             // Then we need to actually pass this time, by decreasing frame_accumulator
             // to delay the future frame.
             if self.time_offset > 0 {
-                self.frame_accumulator -= self.time_offset as f64;
+                self.frame_accumulator -= FloatDuration::from_millis(self.time_offset as f64);
             }
 
             // If we are stepping a single frame, immediately suspend ourselves.
@@ -548,21 +612,22 @@ impl Player {
 
         // Sanity: If we had too many frames to tick, just reset the accumulator
         // to prevent running at turbo speed.
-        if self.frame_accumulator >= frame_time {
-            self.frame_accumulator = 0.0;
+        if self.frame_accumulator >= frame_duration {
+            self.frame_accumulator = FloatDuration::ZERO;
         }
 
         // Adjust playback speed for next frame to stay in sync with timeline audio tracks ("stream" sounds).
-        let cur_frame_offset = self.frame_accumulator;
-        self.frame_accumulator += self.mutate_with_update_context(|context| {
+        let cur_frame_offset = self.frame_accumulator.as_millis();
+        let audio_skew = self.mutate_with_update_context(|context| {
             context
                 .audio_manager
                 .audio_skew_time(context.audio, cur_frame_offset)
-                * 1000.0
         });
+        self.frame_accumulator += FloatDuration::from_secs(audio_skew);
 
         self.update_sockets();
         self.update_net_connections();
+        self.update_workers();
         self.update_timers(dt);
         self.update(|context| {
             StreamManager::tick(context, dt);
@@ -576,23 +641,22 @@ impl Player {
 
     /// Returns the approximate duration of time until the next frame is due to run.
     /// This is only an approximation to be used for sleep durations.
-    pub fn time_til_next_frame(&self) -> std::time::Duration {
-        let frame_time = self.frame_time(1000.0);
-        let mut dt = if self.frame_accumulator <= 0.0 {
-            frame_time
-        } else if self.frame_accumulator >= frame_time {
-            0.0
+    /// Its main use is scheduling the next tick when the tick mode is `TickMode::Scheduling`.
+    pub fn time_til_next_frame(&self) -> Duration {
+        let frame_duration = self.frame_duration();
+        let mut time_til_next = if self.frame_accumulator.as_millis() <= 0.0 {
+            frame_duration
+        } else if self.frame_accumulator >= frame_duration {
+            FloatDuration::ZERO
         } else {
-            frame_time - self.frame_accumulator
+            frame_duration - self.frame_accumulator
         };
 
         if let Some(time_til_next_timer) = self.time_til_next_timer {
-            dt = dt.min(time_til_next_timer)
+            time_til_next = time_til_next.min(FloatDuration::from_millis(time_til_next_timer));
         }
 
-        dt = dt.max(0.0);
-
-        std::time::Duration::from_micros(dt as u64 * 1000)
+        time_til_next.max(FloatDuration::ZERO).to_std()
     }
 
     pub fn is_playing(&self) -> bool {
@@ -608,6 +672,10 @@ impl Player {
 
     pub fn set_mouse_in_stage(&mut self, is_in: bool) {
         self.mouse_in_stage = is_in;
+    }
+
+    pub fn mouse_cursor(&self) -> MouseCursor {
+        self.mouse_cursor
     }
 
     /// Returns the master volume of the player. 1.0 is 100% volume.
@@ -632,7 +700,7 @@ impl Player {
 
             let display_obj = Player::get_context_menu_display_object(context);
 
-            let menu = if let Some(Value::Object(obj)) = display_obj.map(|obj| obj.object()) {
+            let menu = if let Some(obj) = display_obj.and_then(|obj| obj.object1()) {
                 let mut activation =
                     Activation::from_stub(context, ActivationIdentifier::root("[ContextMenu]"));
                 let menu_object = if let Ok(Value::Object(menu)) =
@@ -649,7 +717,7 @@ impl Player {
                 };
 
                 crate::avm1::make_context_menu_state(menu_object, display_obj, &mut activation)
-            } else if let Some(Avm2Value::Object(hit_obj)) = display_obj.map(|obj| obj.object2()) {
+            } else if let Some(hit_obj) = display_obj.and_then(|obj| obj.object2()) {
                 let mut activation = Avm2Activation::from_nothing(context);
 
                 let menu_object = display_obj
@@ -701,7 +769,7 @@ impl Player {
     pub fn run_context_menu_callback(&mut self, index: usize) {
         self.mutate_with_update_context(|context| {
             let menu = &context.current_context_menu;
-            if let Some(ref menu) = menu {
+            if let Some(menu) = menu {
                 match menu.callback(index) {
                     ContextMenuCallback::Avm1 { item, callback } => {
                         Self::run_context_menu_custom_callback(*item, *callback, context)
@@ -732,8 +800,8 @@ impl Player {
                                         menu_item_select_string.into(),
                                         false.into(),
                                         false.into(),
-                                        display_obj.object2(),
-                                        display_obj.object2(),
+                                        display_obj.object2_or_null(),
+                                        display_obj.object2_or_null(),
                                     ],
                                 );
 
@@ -765,23 +833,23 @@ impl Player {
         callback: Object<'gc>,
         context: &mut UpdateContext<'gc>,
     ) {
-        if let Some(menu_state) = context.current_context_menu {
-            if let Some(display_object) = menu_state.get_display_object() {
-                let mut activation = Activation::from_nothing(
-                    context,
-                    ActivationIdentifier::root("[Context Menu Callback]"),
-                    display_object,
-                );
+        if let Some(menu_state) = context.current_context_menu
+            && let Some(display_object) = menu_state.get_display_object()
+        {
+            let mut activation = Activation::from_nothing(
+                context,
+                ActivationIdentifier::root("[Context Menu Callback]"),
+                display_object,
+            );
 
-                let params = vec![display_object.object(), Value::Object(item)];
+            let params = [display_object.object1_or_undef(), Value::Object(item)];
 
-                let _ = callback.call(
-                    "[Context Menu Callback]",
-                    &mut activation,
-                    Value::Undefined,
-                    &params,
-                );
-            }
+            let _ = callback.call(
+                "[Context Menu Callback]",
+                &mut activation,
+                Value::Undefined,
+                &params,
+            );
         }
     }
 
@@ -793,7 +861,7 @@ impl Player {
             run_mouse_pick(context, false).map(|picked_obj| picked_obj.as_displayobject());
 
         while let Some(display_obj) = picked_obj {
-            if let Value::Object(obj) = display_obj.object() {
+            if let Some(obj) = display_obj.object1() {
                 let mut activation =
                     Activation::from_stub(context, ActivationIdentifier::root("[ContextMenu]"));
 
@@ -844,7 +912,12 @@ impl Player {
             .root_clip()
             .and_then(|root| root.as_movie_clip())
         {
-            mc.goto_frame(context, 1, true)
+            let goto_info = GotoInfo {
+                frame: 1,
+                stop_or_play: StopOrPlay::Stop,
+            };
+
+            mc.goto_frame(context, goto_info);
         }
     }
     fn forward_root_movie(context: &mut UpdateContext<'_>) {
@@ -933,7 +1006,11 @@ impl Player {
         self.mutate_with_update_context(|context| {
             context.renderer.set_viewport_dimensions(dimensions);
             context.stage.build_matrices(context);
-        })
+        });
+
+        // Flash Player renders right away when the viewport is resized,
+        // without waiting for the next frame.
+        self.needs_render = true;
     }
 
     pub fn set_show_menu(&mut self, show_menu: bool) {
@@ -1025,23 +1102,19 @@ impl Player {
     /// concerns that need to resolve with specific priority.
     ///
     /// 0. Transform gamepad button events into key events.
-    /// 1. (In `avm_debug` builds)
-    ///    If Ctrl-Alt-V is pressed, dump all AVM1 variables in the player.
-    ///    If Ctrl-Alt-D is pressed, toggle debug output for AVM1 and AVM2.
-    ///    If Ctrl-Alt-F is pressed, dump the display object tree.
-    /// 2. If the incoming event is text input or key input that could be
+    /// 1. If the incoming event is text input or key input that could be
     ///    related to text input (e.g. pressing a letter key), we dispatch a
     ///    key press event onto the stage.
-    /// 3. If the event from step 3 was not handled, we check if an `EditText`
+    /// 2. If the event from step 3 was not handled, we check if an `EditText`
     ///    object is in focus and dispatch a text-control event to said object.
-    /// 4. If the incoming event is text input, and neither step 3 nor step 4
+    /// 3. If the incoming event is text input, and neither step 3 nor step 4
     ///    resulted in an event being handled, we dispatch a text input event
     ///    to the currently focused `EditText` (if present).
-    /// 5. Regardless of all prior event handling, we dispatch the event
+    /// 4. Regardless of all prior event handling, we dispatch the event
     ///    through the stage normally.
-    /// 6. Then, we dispatch the event through AVM1 global listener objects.
-    /// 7. The AVM1 action queue is drained.
-    /// 8. Mouse state is updated. This triggers button rollovers, which are a
+    /// 5. Then, we dispatch the event through AVM1 global listener objects.
+    /// 6. The AVM1 action queue is drained.
+    /// 7. Mouse state is updated. This triggers button rollovers, which are a
     ///    second wave of event processing.
     fn handle_input_event(&mut self, event: PlayerEvent) -> bool {
         let mut player_event_handled = false;
@@ -1053,81 +1126,7 @@ impl Player {
         let changed_mouse_buttons = self
             .input
             .get_mouse_down_buttons()
-            .symmetric_difference(&prev_mouse_buttons)
-            .cloned()
-            .collect();
-
-        if cfg!(feature = "avm_debug") {
-            match event {
-                InputEvent::KeyDown {
-                    key_code: KeyCode::V,
-                    ..
-                } if self.input.is_key_down(KeyCode::CONTROL)
-                    && self.input.is_key_down(KeyCode::ALT) =>
-                {
-                    self.mutate_with_update_context(|context| {
-                        let mut dumper = VariableDumper::new("  ");
-
-                        let mut activation = Activation::from_stub(
-                            context,
-                            ActivationIdentifier::root("[Variable Dumper]"),
-                        );
-
-                        dumper.print_variables(
-                            "Global Variables:",
-                            "_global",
-                            &activation.context.avm1.global_object(),
-                            &mut activation,
-                        );
-
-                        for display_object in activation.context.stage.iter_render_list() {
-                            let level = display_object.depth();
-                            let object = display_object.object().coerce_to_object(&mut activation);
-                            dumper.print_variables(
-                                &format!("Level #{level}:"),
-                                &format!("_level{level}"),
-                                &object,
-                                &mut activation,
-                            );
-                        }
-                        tracing::info!("Variable dump:\n{}", dumper.output());
-                    });
-                }
-                InputEvent::KeyDown {
-                    key_code: KeyCode::D,
-                    ..
-                } if self.input.is_key_down(KeyCode::CONTROL)
-                    && self.input.is_key_down(KeyCode::ALT) =>
-                {
-                    self.mutate_with_update_context(|context| {
-                        if context.avm1.show_debug_output() {
-                            tracing::info!(
-                                "AVM Debugging turned off! Press CTRL+ALT+D to turn on again."
-                            );
-                            context.avm1.set_show_debug_output(false);
-                            context.avm2.set_show_debug_output(false);
-                        } else {
-                            tracing::info!(
-                                "AVM Debugging turned on! Press CTRL+ALT+D to turn off."
-                            );
-                            context.avm1.set_show_debug_output(true);
-                            context.avm2.set_show_debug_output(true);
-                        }
-                    });
-                }
-                InputEvent::KeyDown {
-                    key_code: KeyCode::F,
-                    ..
-                } if self.input.is_key_down(KeyCode::CONTROL)
-                    && self.input.is_key_down(KeyCode::ALT) =>
-                {
-                    self.mutate_with_update_context(|context| {
-                        context.stage.display_render_tree(0);
-                    });
-                }
-                _ => {}
-            }
-        }
+            .symmetric_difference(prev_mouse_buttons);
 
         self.mutate_with_update_context(|context| {
             let button_event = ButtonKeyCode::from_input_event(&event)
@@ -1187,10 +1186,9 @@ impl Player {
                 if target_object.movie().is_action_script_3() {
                     let target = target_object
                         .object2()
-                        .as_object()
-                        .expect("DisplayObject is not an object!");
+                        .expect("DisplayObject was not constructed!");
 
-                    Avm2::dispatch_event(activation.context, keyboard_event, target);
+                    Avm2::dispatch_event(activation.context, keyboard_event, target.into());
                 }
             }
 
@@ -1261,26 +1259,25 @@ impl Player {
             };
 
             // Fire clip event on all clips.
-            if let Some(clip_event) = clip_event {
-                if context.stage.handle_clip_event(context, clip_event) == ClipEventResult::Handled
-                {
-                    player_event_handled = true;
-                }
+            if let Some(clip_event) = clip_event
+                && context.stage.handle_clip_event(context, clip_event) == ClipEventResult::Handled
+            {
+                player_event_handled = true;
             }
 
             // Fire event listener on appropriate object
-            if let Some((listener_type, event_name, args)) = listener {
-                if let Some(root_clip) = context.stage.root_clip() {
-                    context.action_queue.queue_action(
-                        root_clip,
-                        ActionType::NotifyListeners {
-                            listener: listener_type,
-                            method: event_name,
-                            args,
-                        },
-                        false,
-                    );
-                }
+            if let Some((listener_type, event_name, args)) = listener
+                && let Some(root_clip) = context.stage.root_clip()
+            {
+                context.action_queue.queue_action(
+                    root_clip,
+                    ActionType::NotifyListeners {
+                        listener: listener_type,
+                        method: event_name,
+                        args,
+                    },
+                    false,
+                );
             }
 
             // Propagate button events.
@@ -1297,56 +1294,54 @@ impl Player {
             }
 
             // KeyPress events take precedence over text input.
-            if !key_press_handled {
-                if let Some(text) = context.focus_tracker.get_as_edit_text() {
-                    if let InputEvent::TextInput { codepoint } = &event {
-                        text.text_input((*codepoint).to_string(), context);
-                    }
-                    if let InputEvent::TextControl { code } = &event {
-                        text.text_control_input(*code, context);
-                    }
-                    if let InputEvent::Ime(ime) = &event {
-                        text.ime(ime.clone(), context);
-                    }
+            if !key_press_handled && let Some(text) = context.focus_tracker.get_as_edit_text() {
+                if let InputEvent::TextInput { codepoint } = &event {
+                    text.text_input((*codepoint).to_string(), context);
+                }
+                if let InputEvent::TextControl { code } = &event {
+                    text.text_control_input(*code, context);
+                }
+                if let InputEvent::Ime(ime) = &event {
+                    text.ime(ime.clone(), context);
                 }
             }
 
             // KeyPress events also take precedence over tabbing.
-            if !key_press_handled {
-                if let InputEvent::KeyDown {
+            if !key_press_handled
+                && let InputEvent::KeyDown {
                     key_code: KeyCode::TAB,
                     ..
                 } = &event
-                {
-                    let reversed = context.input.is_key_down(KeyCode::SHIFT);
-                    let tracker = context.focus_tracker;
-                    tracker.cycle(context, reversed);
-                }
+            {
+                let reversed = context.input.is_key_down(KeyCode::SHIFT);
+                let tracker = context.focus_tracker;
+                tracker.cycle(context, reversed);
             }
 
             // KeyPress events also take precedence over keyboard navigation.
             // Note that keyboard navigation works only when the highlight is visible.
-            if !key_press_handled && context.focus_tracker.highlight().is_visible() {
-                if let Some(focus) = context.focus_tracker.get() {
-                    if matches!(
-                        &event,
-                        InputEvent::KeyDown {
-                            key_code: KeyCode::ENTER,
-                            ..
-                        } | InputEvent::TextInput { codepoint: ' ' }
-                    ) {
-                        // The button/clip is pressed and then immediately released.
-                        // We do not have to wait for KeyUp.
-                        focus.handle_clip_event(context, ClipEvent::Press { index: 0 });
-                        focus.handle_clip_event(context, ClipEvent::Release { index: 0 });
-                    }
+            if !key_press_handled
+                && context.focus_tracker.highlight().is_visible()
+                && let Some(focus) = context.focus_tracker.get()
+            {
+                if matches!(
+                    &event,
+                    InputEvent::KeyDown {
+                        key_code: KeyCode::ENTER,
+                        ..
+                    } | InputEvent::TextInput { codepoint: ' ' }
+                ) {
+                    // The button/clip is pressed and then immediately released.
+                    // We do not have to wait for KeyUp.
+                    focus.handle_clip_event(context, ClipEvent::Press { index: 0 });
+                    focus.handle_clip_event(context, ClipEvent::Release { index: 0 });
+                }
 
-                    if let InputEvent::KeyDown { key_code, .. } = &event {
-                        if let Some(direction) = NavigationDirection::from_key_code(*key_code) {
-                            let tracker = context.focus_tracker;
-                            tracker.navigate(context, direction);
-                        }
-                    }
+                if let InputEvent::KeyDown { key_code, .. } = &event
+                    && let Some(direction) = NavigationDirection::from_key_code(*key_code)
+                {
+                    let tracker = context.focus_tracker;
+                    tracker.navigate(context, direction);
                 }
             }
 
@@ -1372,7 +1367,7 @@ impl Player {
 
             // This fires button rollover/press events, which should run after the above mouseMove events.
             if self.update_mouse_state(
-                &changed_mouse_buttons,
+                changed_mouse_buttons,
                 is_mouse_moved,
                 &mut player_event_handled,
             ) {
@@ -1391,32 +1386,36 @@ impl Player {
                         None
                     }
                 } else {
-                    context.stage.as_interactive()
+                    Some(context.stage.into())
                 };
                 if let Some(target) = target {
                     let event = ClipEvent::MouseWheel { delta: *delta };
-                    target.event_dispatch_to_avm2(context, event);
-                    target.handle_clip_event(context, event);
+                    if target.event_dispatch_to_avm2(context, event) == ClipEventResult::Handled {
+                        player_event_handled = true;
+                    }
+                    if target.handle_clip_event(context, event) == ClipEventResult::Handled {
+                        player_event_handled = true;
+                    }
                 }
             });
         }
 
-        if let InputEvent::MouseLeave = event {
-            if self.update_mouse_state(&changed_mouse_buttons, true, &mut player_event_handled) {
-                self.needs_render = true;
-            }
+        if let InputEvent::MouseLeave = event
+            && self.update_mouse_state(changed_mouse_buttons, true, &mut player_event_handled)
+        {
+            self.needs_render = true;
         }
 
-        if self.should_reset_highlight(event) {
-            self.mutate_with_update_context(|context| {
+        self.mutate_with_update_context(|context| {
+            if Self::should_reset_highlight(context, event) {
                 context.focus_tracker.reset_highlight();
-            });
-        }
+            }
+        });
 
         player_event_handled
     }
 
-    fn should_reset_highlight(&self, event: InputEvent) -> bool {
+    fn should_reset_highlight(context: &mut UpdateContext<'_>, event: InputEvent) -> bool {
         if matches!(
             event,
             InputEvent::MouseDown {
@@ -1428,7 +1427,7 @@ impl Player {
             return true;
         }
 
-        if self.swf.version() < 9
+        if context.root_swf.version() < 9
             && matches!(
                 event,
                 InputEvent::MouseDown {
@@ -1449,6 +1448,10 @@ impl Player {
 
     /// Update dragged object, if any.
     pub fn update_drag(context: &mut UpdateContext<'_>) {
+        if context.mouse_data.updating_drop_target {
+            // Prevent stack overflow.
+            return;
+        }
         let mouse_position = *context.mouse_position;
         if let Some(drag_object) = context.drag_object {
             let display_object = drag_object.display_object;
@@ -1481,8 +1484,8 @@ impl Player {
             };
 
             // TODO: Introduce `DisplayObject::set_position()`?
-            display_object.set_x(context.gc(), new_position.x);
-            display_object.set_y(context.gc(), new_position.y);
+            display_object.set_x(new_position.x);
+            display_object.set_y(new_position.y);
 
             // Update `_droptarget` property of dragged object.
             if let Some(movie_clip) = display_object.as_movie_clip() {
@@ -1491,7 +1494,9 @@ impl Player {
                 let was_visible = display_object.visible();
                 display_object.set_visible(context, false);
                 // Set `_droptarget` to the object the mouse is hovering over.
+                context.mouse_data.updating_drop_target = true;
                 let drop_target_object = run_mouse_pick(context, false);
+                context.mouse_data.updating_drop_target = false;
                 movie_clip.set_drop_target(
                     context.gc(),
                     drop_target_object.map(|d| d.as_displayobject()),
@@ -1504,7 +1509,7 @@ impl Player {
     /// Updates the hover state of buttons.
     fn update_mouse_state(
         &mut self,
-        changed_mouse_buttons: &HashSet<MouseButton>,
+        changed_mouse_buttons: EnumSet<MouseButton>,
         is_mouse_moved: bool,
         player_event_handled: &mut bool,
     ) -> bool {
@@ -1543,17 +1548,17 @@ impl Player {
                     && hovered.as_displayobject().avm1_removed()
                 {
                     context.mouse_data.hovered = None;
-                    if let Some(new_object) = new_over_object {
-                        if Self::check_display_object_equality(
+                    if let Some(new_object) = new_over_object
+                        && Self::check_display_object_equality(
                             new_object.as_displayobject(),
                             hovered.as_displayobject(),
-                        ) {
-                            if let Some(state) = hovered.as_displayobject().state() {
-                                new_object.as_displayobject().set_state(context, state);
-                            }
-                            context.mouse_data.hovered = Some(new_object);
-                            new_over_object_updated = true;
+                        )
+                    {
+                        if let Some(state) = hovered.as_displayobject().state() {
+                            new_object.as_displayobject().set_state(context, state);
                         }
+                        context.mouse_data.hovered = Some(new_object);
+                        new_over_object_updated = true;
                     }
                 }
 
@@ -1564,26 +1569,23 @@ impl Player {
                 }
             }
 
-            if let Some(pressed) = context.mouse_data.pressed {
-                if !pressed.as_displayobject().movie().is_action_script_3()
-                    && pressed.as_displayobject().avm1_removed()
-                {
-                    context.mouse_data.pressed = None;
-                    let mut display_object = None;
-                    if let Some(root_clip) = context.stage.root_clip() {
-                        display_object = Self::find_first_character_instance(
-                            root_clip,
-                            pressed.as_displayobject(),
-                        );
+            if let Some(pressed) = context.mouse_data.pressed
+                && !pressed.as_displayobject().movie().is_action_script_3()
+                && pressed.as_displayobject().avm1_removed()
+            {
+                context.mouse_data.pressed = None;
+                let mut display_object = None;
+                if let Some(root_clip) = context.stage.root_clip() {
+                    display_object =
+                        Self::find_first_character_instance(root_clip, pressed.as_displayobject());
+                }
+
+                if let Some(new_down_object) = display_object {
+                    if let Some(state) = pressed.as_displayobject().state() {
+                        new_down_object.set_state(context, state);
                     }
 
-                    if let Some(new_down_object) = display_object {
-                        if let Some(state) = pressed.as_displayobject().state() {
-                            new_down_object.set_state(context, state);
-                        }
-
-                        context.mouse_data.pressed = new_down_object.as_interactive();
-                    }
+                    context.mouse_data.pressed = new_down_object.as_interactive();
                 }
             }
 
@@ -1593,7 +1595,7 @@ impl Player {
                     context.mouse_data.hovered.is_none() && context.mouse_data.pressed.is_none();
                 if !object_removed {
                     mouse_cursor_needs_check = false;
-                    if changed_mouse_buttons.contains(&MouseButton::Left) {
+                    if changed_mouse_buttons.contains(MouseButton::Left) {
                         // The object is pressed/released and may be removed immediately, we need to check
                         // in the next frame if it still exists. If it doesn't, we'll update the cursor.
                         mouse_cursor_needs_check = true;
@@ -1602,7 +1604,7 @@ impl Player {
                     mouse_cursor_needs_check = false;
                     new_cursor = MouseCursor::Arrow;
                 } else if !context.input.is_mouse_down(MouseButton::Left)
-                    && (is_mouse_moved || changed_mouse_buttons.contains(&MouseButton::Left))
+                    && (is_mouse_moved || changed_mouse_buttons.contains(MouseButton::Left))
                 {
                     // In every other case, the cursor remains until the user interacts with the mouse again.
                     new_cursor = MouseCursor::Arrow;
@@ -1617,7 +1619,7 @@ impl Player {
                 && !InteractiveObject::option_ptr_eq(cur_over_object, new_over_object)
             {
                 // If the mouse button is down, the object the user clicked on grabs the focus
-                // and fires "drag" events. Other objects are ignored.
+                // and fires "drag" events.
                 if context.input.is_mouse_down(MouseButton::Left) {
                     context.mouse_data.hovered = new_over_object;
                     if let Some(down_object) = context.mouse_data.pressed {
@@ -1625,7 +1627,7 @@ impl Player {
                             context.mouse_data.pressed,
                             cur_over_object,
                         ) {
-                            // Dragged from outside the clicked object to the inside.
+                            // Dragged from inside the clicked object to the outside.
                             events.push((
                                 down_object,
                                 ClipEvent::DragOut {
@@ -1636,13 +1638,74 @@ impl Player {
                             context.mouse_data.pressed,
                             new_over_object,
                         ) {
-                            // Dragged from inside the clicked object to the outside.
+                            // Dragged from outside the clicked object to the inside.
                             events.push((
                                 down_object,
                                 ClipEvent::DragOver {
                                     from: cur_over_object,
                                 },
                             ));
+                        }
+                    }
+
+                    // While dragging, dispatch hover roll/drag events.
+                    // Suppress RollOver/RollOut and DragOver/DragOut events to hovered objects while AVM1 startDrag is active
+                    let suppress_hover_events = context.drag_object.is_some()
+                        && !context.stage.movie().is_action_script_3();
+
+                    if !suppress_hover_events {
+                        // For AVM1, avoid roll events while dragging; only drag events should be emitted.
+                        let allow_roll_while_dragging = context.stage.movie().is_action_script_3();
+
+                        if let Some(cur_over_object) = cur_over_object {
+                            if allow_roll_while_dragging {
+                                events.push((
+                                    cur_over_object,
+                                    ClipEvent::RollOut {
+                                        to: new_over_object,
+                                    },
+                                ));
+                            }
+                            if !InteractiveObject::option_ptr_eq(
+                                context.mouse_data.pressed,
+                                Some(cur_over_object),
+                            ) && !cur_over_object
+                                .as_displayobject()
+                                .movie()
+                                .is_action_script_3()
+                            {
+                                events.push((
+                                    cur_over_object,
+                                    ClipEvent::DragOut {
+                                        to: new_over_object,
+                                    },
+                                ));
+                            }
+                        }
+                        if let Some(new_over_object) = new_over_object {
+                            if allow_roll_while_dragging {
+                                events.push((
+                                    new_over_object,
+                                    ClipEvent::RollOver {
+                                        from: cur_over_object,
+                                    },
+                                ));
+                            }
+                            if !InteractiveObject::option_ptr_eq(
+                                context.mouse_data.pressed,
+                                Some(new_over_object),
+                            ) && !new_over_object
+                                .as_displayobject()
+                                .movie()
+                                .is_action_script_3()
+                            {
+                                events.push((
+                                    new_over_object,
+                                    ClipEvent::DragOver {
+                                        from: cur_over_object,
+                                    },
+                                ));
+                            }
                         }
                     }
                 } else {
@@ -1658,24 +1721,29 @@ impl Player {
                     }
                     // Rolled over the new object.
                     if let Some(new_over_object) = new_over_object {
-                        new_cursor = new_over_object.mouse_cursor(context);
                         events.push((
                             new_over_object,
                             ClipEvent::RollOver {
                                 from: cur_over_object,
                             },
                         ));
-                    } else {
-                        new_cursor = MouseCursor::Arrow;
                     }
                 }
             }
             if !skip_mouse_hover && !new_over_object_updated {
                 context.mouse_data.hovered = new_over_object;
             }
+
+            // This needs set even when the new_over_object hasn't changed,
+            // so that the forced cursor, if previously set, can reset properly.
+            if is_mouse_moved && context.mouse_data.forced_cursor.is_none() {
+                new_cursor =
+                    new_over_object.map_or(MouseCursor::Arrow, |o| o.mouse_cursor(context));
+            }
+
             // Handle presses and releases.
             for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
-                if !changed_mouse_buttons.contains(&button) {
+                if !changed_mouse_buttons.contains(button) {
                     continue;
                 }
 
@@ -1714,15 +1782,14 @@ impl Player {
                         context.mouse_data.pressed(button),
                         context.mouse_data.hovered,
                     );
-                    if let Some(down) = context.mouse_data.pressed(button) {
-                        if let Some(over) = context.mouse_data.hovered {
-                            if !released_inside {
-                                released_inside = Self::check_display_object_equality(
-                                    down.as_displayobject(),
-                                    over.as_displayobject(),
-                                );
-                            }
-                        }
+                    if let Some(down) = context.mouse_data.pressed(button)
+                        && let Some(over) = context.mouse_data.hovered
+                        && !released_inside
+                    {
+                        released_inside = Self::check_display_object_equality(
+                            down.as_displayobject(),
+                            over.as_displayobject(),
+                        );
                     }
                     if released_inside {
                         let event = match button {
@@ -1808,6 +1875,13 @@ impl Player {
                 }
                 refresh
             };
+
+            // A cursor forced through `flash.ui.Mouse.cursor`
+            // overrides the automatic cursor.
+            if let Some(forced) = context.mouse_data.forced_cursor {
+                new_cursor = forced;
+            }
+
             Self::run_actions(context);
             needs_render
         });
@@ -1828,7 +1902,7 @@ impl Player {
     ) {
         let tracker = context.focus_tracker;
         let mut pressed_object = pressed_object.as_interactive();
-        if InteractiveObject::option_ptr_eq(pressed_object, context.stage.as_interactive()) {
+        if InteractiveObject::option_ptr_eq(pressed_object, Some(context.stage.into())) {
             pressed_object = None;
         }
 
@@ -1849,10 +1923,13 @@ impl Player {
     }
 
     //Checks if two displayObjects have the same depth and id and accur in the same movie.s
-    fn check_display_object_equality(object1: DisplayObject, object2: DisplayObject) -> bool {
+    fn check_display_object_equality<'gc>(
+        object1: DisplayObject<'gc>,
+        object2: DisplayObject<'gc>,
+    ) -> bool {
         object1.depth() == object2.depth()
             && object1.id() == object2.id()
-            && Arc::ptr_eq(&object1.movie(), &object2.movie())
+            && SwfMovie::ptr_eq(&object1.movie(), &object2.movie())
     }
     ///This searches for a display object by it's id.
     ///When a button is being held down but the mouse stops hovering over the object
@@ -1899,8 +1976,14 @@ impl Player {
             {
                 let was_root_movie_loaded = root.loaded_bytes() as i32 == root.total_bytes();
                 did_finish = root.preload(context, limit);
+                let is_root_movie_loaded = root.loaded_bytes() as i32 == root.total_bytes();
 
-                if let Some(loader_info) = root.loader_info().filter(|_| !was_root_movie_loaded) {
+                // The final `progress` event is fired at the end of the frame, together with
+                // `init` and `complete` (see `LoaderInfoObject::fire_init_and_complete_events`).
+                if let Some(loader_info) = root
+                    .loader_info()
+                    .filter(|_| !was_root_movie_loaded && !is_root_movie_loaded)
+                {
                     let mut activation = Avm2Activation::from_nothing(context);
 
                     let progress_evt = Avm2EventObject::progress_event(
@@ -1910,7 +1993,7 @@ impl Player {
                         root.compressed_total_bytes() as usize,
                     );
 
-                    Avm2::dispatch_event(context, progress_evt, loader_info);
+                    Avm2::dispatch_event(context, progress_evt, loader_info.into());
                 }
             }
 
@@ -1962,8 +2045,21 @@ impl Player {
         self.needs_render = true;
     }
 
-    #[instrument(level = "debug", skip_all)]
     pub fn render(&mut self) {
+        self.render_impl::<true>();
+    }
+
+    /// Does everything `render` does, except drawing the frame itself.
+    ///
+    /// `Event.RENDER` is dispatched, the display list is updated (e.g. pending
+    /// `scrollRect` changes are applied) and bitmap caches are drawn, but the
+    /// frame isn't. This is for frames that nobody looks at, like in tests.
+    pub fn render_no_draw(&mut self) {
+        self.render_impl::<false>();
+    }
+
+    #[instrument(name = "render", level = "debug", skip_all)]
+    fn render_impl<const DRAW_FRAME: bool>(&mut self) {
         let invalidated = self.enter_arena(|_, gc_root, _| gc_root.stage.invalidated());
 
         if invalidated {
@@ -1984,14 +2080,16 @@ impl Player {
                 commands: CommandList::new(),
                 cache_draws: &mut cache_draws,
                 gc_context,
-                library: &gc_root.library,
+                library: &mut gc_root.library,
+                ui: this.ui.deref(),
                 transform_stack: &mut this.transform_stack,
                 is_offscreen: false,
                 use_bitmap_cache: true,
                 stage,
+                player_runtime: this.player_runtime,
             };
 
-            stage.render(&mut render_context);
+            stage.render_viewport(&mut render_context);
 
             #[cfg(feature = "egui")]
             {
@@ -2008,11 +2106,22 @@ impl Player {
                 };
 
             let commands = render_context.commands;
+
+            gc_root.library.sweep_font_caches();
+
             (cache_draws, commands)
         });
 
-        self.renderer
-            .submit_frame(background_color, commands, cache_draws);
+        if DRAW_FRAME {
+            self.renderer
+                .submit_frame(background_color, commands, cache_draws);
+        } else if !cache_draws.is_empty() {
+            // Even an empty frame gets cleared and copied to the target, which
+            // is expensive on software renderers, so only submit it when the
+            // bitmap caches need updating.
+            self.renderer
+                .submit_frame(background_color, CommandList::new(), cache_draws);
+        }
 
         self.needs_render = false;
     }
@@ -2087,8 +2196,9 @@ impl Player {
 
             match action.action_type {
                 // DoAction/clip event code.
-                ActionType::Normal { bytecode } | ActionType::Initialize { bytecode } => {
-                    Avm1::run_stack_frame_for_action(action.clip, "[Frame]", bytecode, context);
+                ActionType::Normal { bytecode, name }
+                | ActionType::Initialize { bytecode, name } => {
+                    Avm1::run_stack_frame_for_action(action.clip, name, bytecode, context);
                 }
                 // Change the prototype of a MovieClip and run constructor events.
                 ActionType::Construct {
@@ -2100,24 +2210,25 @@ impl Player {
                         ActivationIdentifier::root("[Construct]"),
                         action.clip,
                     );
-                    if let Ok(prototype) = constructor.get(istr!("prototype"), &mut activation) {
-                        if let Value::Object(object) = action.clip.object() {
-                            object.define_value(
-                                activation.gc(),
-                                istr!("__proto__"),
-                                prototype,
-                                Attribute::DONT_ENUM | Attribute::DONT_DELETE,
+                    // TODO(moulins): should this use `Object::prototype`?
+                    if let Ok(prototype) = constructor.get(istr!("prototype"), &mut activation)
+                        && let Some(object) = action.clip.object1()
+                    {
+                        object.define_value(
+                            activation.gc(),
+                            istr!("__proto__"),
+                            prototype,
+                            Attribute::DONT_ENUM | Attribute::DONT_DELETE,
+                        );
+                        for event in events {
+                            let _ = activation.run_child_frame_for_action(
+                                "[Actions]",
+                                action.clip,
+                                event,
                             );
-                            for event in events {
-                                let _ = activation.run_child_frame_for_action(
-                                    "[Actions]",
-                                    action.clip,
-                                    event,
-                                );
-                            }
-
-                            let _ = constructor.construct_on_existing(&mut activation, object, &[]);
                         }
+
+                        let _ = constructor.construct_on_existing(&mut activation, object, &[]);
                     }
                 }
                 // Run constructor events without changing the prototype.
@@ -2150,10 +2261,6 @@ impl Player {
                     Avm1::notify_system_listeners(action.clip, listener, method, &args, context);
                 }
             }
-
-            // AVM1 bytecode may leave the stack unbalanced, so do not let garbage values accumulate
-            // across multiple executions and/or frames.
-            context.avm1.clear_stack();
         }
     }
 
@@ -2161,12 +2268,13 @@ impl Player {
     /// This takes cares of populating the `UpdateContext` struct, avoiding borrow issues.
     pub fn mutate_with_update_context<F, R>(&mut self, f: F) -> R
     where
-        F: for<'a, 'gc> FnOnce(&mut UpdateContext<'gc>) -> R,
+        F: for<'gc> FnOnce(&mut UpdateContext<'gc>) -> R,
     {
         self.enter_arena_mut(|gc_context, gc_root, this| {
             #[allow(unused_variables)]
             let (
                 stage,
+                root_swf,
                 library,
                 action_queue,
                 interner,
@@ -2185,6 +2293,7 @@ impl Player {
                 sockets,
                 net_connections,
                 local_connections,
+                orphan_manager,
                 post_frame_callbacks,
                 mouse_data,
                 dynamic_root,
@@ -2192,7 +2301,9 @@ impl Player {
 
             let mut update_context = UpdateContext {
                 player_version: this.player_version,
-                swf: &mut this.swf,
+                player_mode: this.player_mode,
+                allow_networking: this.allow_networking,
+                root_swf,
                 library,
                 rng: &mut this.rng,
                 renderer: this.renderer.deref_mut(),
@@ -2215,6 +2326,7 @@ impl Player {
                 storage: this.storage.deref_mut(),
                 log: this.log.deref_mut(),
                 video: this.video.deref_mut(),
+                locale: this.locale.deref_mut(),
                 avm1_shared_objects,
                 avm2_shared_objects,
                 unbound_text_fields,
@@ -2240,9 +2352,11 @@ impl Player {
                 sockets,
                 net_connections,
                 local_connections,
+                orphan_manager,
                 dynamic_root,
                 post_frame_callbacks,
                 notification_sender: this.notification_sender.as_ref(),
+                frame_script_cleanup_queue: VecDeque::new(),
             };
 
             let prev_frame_rate = *update_context.frame_rate;
@@ -2250,7 +2364,6 @@ impl Player {
             let ret = f(&mut update_context);
 
             // If we changed the framerate, let the audio handler now.
-            #[allow(clippy::float_cmp)]
             if *update_context.frame_rate != prev_frame_rate {
                 update_context
                     .audio
@@ -2293,7 +2406,7 @@ impl Player {
     /// hover state up to date, and running garbage collection.
     pub fn update<F, R>(&mut self, func: F) -> R
     where
-        F: for<'a, 'gc> FnOnce(&mut UpdateContext<'gc>) -> R,
+        F: for<'gc> FnOnce(&mut UpdateContext<'gc>) -> R,
     {
         let rval = self.mutate_with_update_context(|context| {
             let rval = func(context);
@@ -2307,7 +2420,7 @@ impl Player {
         self.mutate_with_update_context(|context| {
             Self::update_drag(context);
         });
-        self.update_mouse_state(&HashSet::new(), false, &mut false);
+        self.update_mouse_state(EnumSet::empty(), false, &mut false);
 
         // GC
         self.gc_arena.borrow_mut().collect_debt();
@@ -2331,12 +2444,14 @@ impl Player {
 
             let mut avm2_activation = Avm2Activation::from_nothing(context);
             for so in avm2_activation.context.avm2_shared_objects.clone().values() {
-                if let Err(e) = crate::avm2::globals::flash::net::shared_object::flush(
+                if crate::avm2::globals::flash::net::shared_object::flush_impl(
                     &mut avm2_activation,
-                    Avm2Value::Object(*so),
-                    &[],
-                ) {
-                    tracing::error!("Error flushing AVM2 shared object `{:?}`: {:?}", so, e);
+                    *so,
+                    0,
+                )
+                .is_err()
+                {
+                    tracing::error!("Error flushing AVM2 shared object");
                 }
             }
         });
@@ -2344,7 +2459,7 @@ impl Player {
 
     /// Update all AVM-based timers (such as created via setInterval).
     /// Returns the approximate amount of time until the next timer tick.
-    pub fn update_timers(&mut self, dt: f64) {
+    pub fn update_timers(&mut self, dt: FloatDuration) {
         self.time_til_next_timer =
             self.mutate_with_update_context(|context| Timers::update_timers(context, dt));
     }
@@ -2354,6 +2469,13 @@ impl Player {
         self.mutate_with_update_context(|context| {
             Sockets::update_sockets(context);
         })
+    }
+
+    /// Apply worker state changes and dispatch their `workerState` events.
+    pub fn update_workers(&mut self) {
+        self.update(|context| {
+            Avm2::update_pending_workers(context);
+        });
     }
 
     /// Update connected NetConnections.
@@ -2387,6 +2509,7 @@ impl Player {
             if let Some(callback) = context.external_interface.get_callback(name) {
                 callback.call(context, name, args)
             } else {
+                tracing::warn!("Calling unknown internal interface: {}", name);
                 ExternalValue::Null
             }
         })
@@ -2434,6 +2557,51 @@ impl Player {
             context.library.set_default_font(font, names);
         });
     }
+
+    pub fn fetch(
+        &self,
+        mut request: Request,
+        fetch_reason: FetchReason,
+    ) -> OwnedFuture<Box<dyn SuccessResponse>, ErrorResponse> {
+        match self.compatibility_rules.block_or_rewrite_swf_url(
+            request.url().into(),
+            UrlRewriteStage::BeforeRequest,
+            fetch_reason,
+        ) {
+            Ok(Some(new_url)) => request.set_url(new_url),
+            Ok(None) => {}
+            Err(error) => return Box::pin(async move { Err(error) }),
+        }
+
+        let self_reference = self.self_reference.clone();
+        let fetch = self.navigator.fetch(request);
+        Box::pin(async move {
+            let response = fetch.await;
+
+            let Ok(mut response) = response else {
+                return response;
+            };
+
+            let Some(player) = self_reference.upgrade() else {
+                return Ok(response);
+            };
+
+            let new_url = player
+                .lock()
+                .unwrap()
+                .compatibility_rules
+                .block_or_rewrite_swf_url(
+                    response.url(),
+                    UrlRewriteStage::AfterResponse,
+                    fetch_reason,
+                )?;
+            if let Some(new_url) = new_url {
+                response.set_url(new_url);
+            }
+
+            Ok(response)
+        })
+    }
 }
 
 impl Drop for Player {
@@ -2444,7 +2612,7 @@ impl Drop for Player {
 
 /// Player factory, which can be used to configure the aspects of a Ruffle player.
 pub struct PlayerBuilder {
-    movie: Option<SwfMovie>,
+    movie: Option<SwfMovieData>,
 
     // Backends
     audio: Option<Box<dyn AudioBackend>>,
@@ -2454,6 +2622,7 @@ pub struct PlayerBuilder {
     storage: Option<Box<dyn StorageBackend>>,
     ui: Option<Box<dyn UiBackend>>,
     video: Option<Box<dyn VideoBackend>>,
+    locale: Option<Box<dyn LocaleBackend>>,
 
     // Notifications
     notification_sender: Option<Sender<PlayerNotification>>,
@@ -2473,10 +2642,13 @@ pub struct PlayerBuilder {
     viewport_scale_factor: f64,
     load_behavior: LoadBehavior,
     spoofed_url: Option<String>,
+    allow_networking: NetworkingAccessMode,
     compatibility_rules: CompatibilityRules,
     gamepad_button_mapping: HashMap<GamepadButton, KeyCode>,
     player_version: Option<u8>,
     player_runtime: PlayerRuntime,
+    player_mode: PlayerMode,
+    tick_mode: TickMode,
     quality: StageQuality,
     page_url: Option<String>,
     frame_rate: Option<f64>,
@@ -2484,7 +2656,10 @@ pub struct PlayerBuilder {
     fs_command_provider: Box<dyn FsCommandProvider>,
     #[cfg(feature = "known_stubs")]
     stub_report_output: Option<std::path::PathBuf>,
-    avm2_optimizer_enabled: bool,
+    avm2_early_binding_enabled: bool,
+    avm2_dse_enabled: bool,
+    #[cfg(feature = "default_font")]
+    default_font: bool,
 }
 
 impl PlayerBuilder {
@@ -2504,6 +2679,7 @@ impl PlayerBuilder {
             storage: None,
             ui: None,
             video: None,
+            locale: None,
 
             notification_sender: None,
 
@@ -2526,10 +2702,13 @@ impl PlayerBuilder {
             viewport_scale_factor: 1.0,
             load_behavior: LoadBehavior::Streaming,
             spoofed_url: None,
+            allow_networking: NetworkingAccessMode::All,
             compatibility_rules: CompatibilityRules::default(),
             gamepad_button_mapping: HashMap::new(),
             player_version: None,
             player_runtime: PlayerRuntime::default(),
+            player_mode: PlayerMode::default(),
+            tick_mode: TickMode::Scheduling,
             quality: StageQuality::High,
             page_url: None,
             frame_rate: None,
@@ -2537,13 +2716,16 @@ impl PlayerBuilder {
             fs_command_provider: Box::new(NullFsCommandProvider),
             #[cfg(feature = "known_stubs")]
             stub_report_output: None,
-            avm2_optimizer_enabled: true,
+            avm2_early_binding_enabled: true,
+            avm2_dse_enabled: true,
+            #[cfg(feature = "default_font")]
+            default_font: true,
         }
     }
 
     /// Configures the player to play an already-loaded movie.
     #[inline]
-    pub fn with_movie(mut self, movie: SwfMovie) -> Self {
+    pub fn with_movie(mut self, movie: SwfMovieData) -> Self {
         self.movie = Some(movie);
         self
     }
@@ -2608,6 +2790,13 @@ impl PlayerBuilder {
     #[inline]
     pub fn with_video(mut self, video: impl 'static + VideoBackend) -> Self {
         self.video = Some(Box::new(video));
+        self
+    }
+
+    /// Sets the locale backend of the player.
+    #[inline]
+    pub fn with_locale(mut self, locale: impl 'static + LocaleBackend) -> Self {
+        self.locale = Some(Box::new(locale));
         self
     }
 
@@ -2693,6 +2882,11 @@ impl PlayerBuilder {
         self
     }
 
+    pub fn with_allow_networking(mut self, allow_networking: NetworkingAccessMode) -> Self {
+        self.allow_networking = allow_networking;
+        self
+    }
+
     /// Sets the compatibility rules to use with this movie.
     pub fn with_compatibility_rules(mut self, compatibility_rules: CompatibilityRules) -> Self {
         self.compatibility_rules = compatibility_rules;
@@ -2708,6 +2902,18 @@ impl PlayerBuilder {
     /// Configures the player runtime (default is `PlayerRuntime::FlashPlayer`)
     pub fn with_player_runtime(mut self, runtime: PlayerRuntime) -> Self {
         self.player_runtime = runtime;
+        self
+    }
+
+    /// Configures the player mode (default is `PlayerMode::Release`)
+    pub fn with_player_mode(mut self, mode: PlayerMode) -> Self {
+        self.player_mode = mode;
+        self
+    }
+
+    /// Configures how the frontend ticks the player (default is `TickMode::Scheduling`)
+    pub fn with_tick_mode(mut self, mode: TickMode) -> Self {
+        self.tick_mode = mode;
         self
     }
 
@@ -2748,8 +2954,19 @@ impl PlayerBuilder {
         self
     }
 
-    pub fn with_avm2_optimizer_enabled(mut self, value: bool) -> Self {
-        self.avm2_optimizer_enabled = value;
+    pub fn with_avm2_early_binding_enabled(mut self, value: bool) -> Self {
+        self.avm2_early_binding_enabled = value;
+        self
+    }
+
+    pub fn with_avm2_dse_enabled(mut self, value: bool) -> Self {
+        self.avm2_dse_enabled = value;
+        self
+    }
+
+    #[cfg(feature = "default_font")]
+    pub fn with_default_font(mut self, value: bool) -> Self {
+        self.default_font = value;
         self
     }
 
@@ -2758,7 +2975,6 @@ impl PlayerBuilder {
         player_version: u8,
         player_runtime: PlayerRuntime,
         fullscreen: bool,
-        fake_movie: Arc<SwfMovie>,
         external_interface_provider: Option<Box<dyn ExternalInterfaceProvider>>,
         fs_command_provider: Box<dyn FsCommandProvider>,
     ) -> GcRoot<'gc> {
@@ -2773,6 +2989,8 @@ impl PlayerBuilder {
                 Avm2::new(&mut init, player_version, player_runtime),
             )
         };
+
+        let fake_movie = SwfMovie::new(gc_context, SwfMovieData::empty(player_version, None));
 
         let data = GcRootData {
             audio_manager: AudioManager::new(),
@@ -2789,20 +3007,26 @@ impl PlayerBuilder {
             library: Library::empty(),
             load_manager: LoadManager::new(),
             mouse_data: MouseData {
+                custom_cursors: FnvHashSet::default(),
+                current_custom_cursor: None,
                 hovered: None,
                 pressed: None,
                 right_pressed: None,
                 middle_pressed: None,
+                forced_cursor: None,
+                updating_drop_target: false,
             },
             avm1_shared_objects: HashMap::new(),
             avm2_shared_objects: HashMap::new(),
             stage: Stage::empty(gc_context, fullscreen, fake_movie),
+            root_swf: fake_movie,
             timers: Timers::new(),
             unbound_text_fields: Vec::new(),
             stream_manager: StreamManager::new(),
             sockets: Sockets::empty(),
             net_connections: NetConnections::default(),
             local_connections: LocalConnections::empty(),
+            orphan_manager: OrphanManager::default(),
             dynamic_root: DynamicRootSet::new(gc_context),
             post_frame_callbacks: Vec::new(),
         };
@@ -2842,12 +3066,14 @@ impl PlayerBuilder {
         let video = self
             .video
             .unwrap_or_else(|| Box::new(null::NullVideoBackend::new()));
+        let locale = self
+            .locale
+            .unwrap_or_else(|| Box::new(locale::DefaultLocaleBackend::new()));
 
-        let player_version = self.player_version.unwrap_or(NEWEST_PLAYER_VERSION);
+        let player_version = self.player_version.unwrap_or(DEFAULT_PLAYER_VERSION);
         let language = ui.language();
 
         // Instantiate the player.
-        let fake_movie = Arc::new(SwfMovie::empty(player_version));
         let frame_rate = self.frame_rate.unwrap_or(12.0);
         let forced_frame_rate = self.frame_rate.is_some();
         let player = Arc::new_cyclic(|self_ref| {
@@ -2860,16 +3086,16 @@ impl PlayerBuilder {
                 storage,
                 ui,
                 video,
+                locale,
 
                 // SWF info
-                swf: fake_movie.clone(),
                 current_frame: None,
 
                 // Timing
                 frame_rate,
                 forced_frame_rate,
                 frame_phase: Default::default(),
-                frame_accumulator: 0.0,
+                frame_accumulator: FloatDuration::ZERO,
                 recent_run_frame_timings: VecDeque::with_capacity(10),
                 start_time: Instant::now(),
                 time_offset: 0,
@@ -2885,13 +3111,17 @@ impl PlayerBuilder {
                 mouse_cursor_needs_check: false,
 
                 // Misc. state
-                rng: SmallRng::seed_from_u64(get_current_date_time().timestamp_millis() as u64),
+                // TODO: AVM1 and AVM2 use separate RNGs (though algorithm is same), so this is technically incorrect.
+                // See: https://github.com/ruffle-rs/ruffle/issues/20244
+                rng: AvmRng::default(),
                 system: SystemProperties::new(language),
                 page_url: self.page_url.clone(),
                 transform_stack: TransformStack::new(),
                 instance_counter: 0,
                 player_version,
                 player_runtime: self.player_runtime,
+                player_mode: self.player_mode,
+                tick_mode: self.tick_mode,
                 run_state: if self.autoplay {
                     RunState::Playing
                 } else {
@@ -2901,6 +3131,7 @@ impl PlayerBuilder {
                 self_reference: self_ref.clone(),
                 load_behavior: self.load_behavior,
                 spoofed_url: self.spoofed_url.clone(),
+                allow_networking: self.allow_networking,
                 compatibility_rules: self.compatibility_rules.clone(),
                 stub_tracker: StubCollection::new(),
                 notification_sender: self.notification_sender,
@@ -2914,7 +3145,6 @@ impl PlayerBuilder {
                         player_version,
                         self.player_runtime,
                         self.fullscreen,
-                        fake_movie.clone(),
                         self.external_interface_provider,
                         self.fs_command_provider,
                     )
@@ -2926,7 +3156,8 @@ impl PlayerBuilder {
         let mut player_lock = player.lock().unwrap();
 
         #[cfg(feature = "default_font")]
-        {
+        if self.default_font {
+            use crate::font::FontFileData;
             use flate2::read::DeflateDecoder;
             use std::io::Read;
 
@@ -2940,7 +3171,7 @@ impl PlayerBuilder {
                 name: "Noto Sans".into(),
                 is_bold: false,
                 is_italic: false,
-                data,
+                data: FontFileData::new(data),
                 index: 0,
             });
 
@@ -2958,16 +3189,21 @@ impl PlayerBuilder {
         }
 
         player_lock.mutate_with_update_context(|context| {
-            if !self.avm2_optimizer_enabled {
+            if !self.avm2_early_binding_enabled {
                 tracing::warn!(
-                    "AVM2 optimizer disabled, some bytecode verification will be missing"
+                    "AVM2 early binding optimizations disabled, some bytecode may behave incorrectly"
                 );
             }
 
             context
                 .avm2
-                .set_optimizer_enabled(self.avm2_optimizer_enabled);
-            Avm2::load_player_globals(context).expect("Unable to load AVM2 globals");
+                .set_optimizer_settings(OptimizerSettings {
+                    early_binding_enabled: self.avm2_early_binding_enabled,
+                    dse_enabled: self.avm2_dse_enabled,
+                });
+
+            Avm1::load_player_globals(context);
+            Avm2::load_player_globals(context);
 
             let stage = context.stage;
             stage.set_align(context, self.align);
@@ -3036,17 +3272,21 @@ fn run_mouse_pick<'gc>(
     context.stage.iter_render_list().rev().find_map(|level| {
         level.as_interactive().and_then(|l| {
             if l.as_displayobject().movie().is_action_script_3() {
-                let mut res = None;
-                if let Avm2MousePick::Hit(target) =
-                    l.mouse_pick_avm2(context, *context.mouse_position, require_button_mode)
-                {
-                    // Flash Player appears to never target events at the root object
-                    if !target.as_displayobject().is_root() {
-                        res = Some(target);
-                    }
-                }
+                let pick = l
+                    .mouse_pick_avm2(context, *context.mouse_position, require_button_mode)
+                    .combine_with_parent(context.stage.into());
 
-                res
+                if let Avm2MousePick::Hit(target) = pick {
+                    if target == context.stage.into() {
+                        // The caller does not expect the stage to be the target, instead return
+                        // None. We can end up here because the root objects of stages and
+                        // loaders do not accept hit events. (handled by combine_with_parent)
+                        return None;
+                    }
+                    Some(target)
+                } else {
+                    None
+                }
             } else {
                 l.mouse_pick_avm1(context, *context.mouse_position, require_button_mode)
             }
@@ -3063,6 +3303,15 @@ pub enum PlayerRuntime {
     AIR,
 }
 
+impl fmt::Display for PlayerRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            PlayerRuntime::AIR => "air",
+            PlayerRuntime::FlashPlayer => "flash_player",
+        })
+    }
+}
+
 pub struct ParseEnumError;
 
 impl FromStr for PlayerRuntime {
@@ -3075,5 +3324,59 @@ impl FromStr for PlayerRuntime {
             _ => return Err(ParseEnumError),
         };
         Ok(player_runtime)
+    }
+}
+
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+pub enum PlayerMode {
+    /// Represents the release version of Flash Player, i.e. flashplayer.
+    #[default]
+    Release,
+
+    /// Represents the debug version of Flash Player, i.e. flashplayerdebugger.
+    Debug,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TickMode {
+    /// The frontend ticks when `Player::time_til_next_frame` says to.
+    Scheduling,
+
+    /// The frontend ticks at a constant rate, e.g. on every display refresh.
+    ConstantRate,
+}
+
+#[cfg(test)]
+mod frame_pacing_tests {
+    use super::*;
+
+    /// Frames run on each display refresh, with timestamps rounded to 0.1ms as browsers report them.
+    fn frames_per_refresh(refresh_hz: f64) -> Vec<usize> {
+        let player = PlayerBuilder::new()
+            .with_movie(SwfMovieData::empty(10, None))
+            .with_frame_rate(Some(60.0))
+            .with_tick_mode(TickMode::ConstantRate)
+            .with_autoplay(true)
+            .build();
+        let mut player = player.lock().unwrap();
+        let stamp = |k: u32| (f64::from(k) * 10_000.0 / refresh_hz).round() / 10.0;
+        (1..=240)
+            .map(|k| {
+                player.recent_run_frame_timings.clear();
+                player.tick(FloatDuration::from_millis(stamp(k) - stamp(k - 1)));
+                player.recent_run_frame_timings.len()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn jittered_refreshes_run_steady_frames() {
+        assert_eq!(frames_per_refresh(60.0), vec![1; 240]);
+        assert!(
+            frames_per_refresh(120.0)
+                .chunks(2)
+                .all(|pair| pair == [0, 1])
+        );
     }
 }

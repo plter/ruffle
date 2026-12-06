@@ -1,8 +1,7 @@
-language-name = Svenska
+language-name = Svenska (Sverige)
 start = Starta
-browse = Bläddra
 save = Spara
 cancel = Avbryt
 remove = Ta bort
 enable = Aktivera
-disable = Avaktivera
+disable = Inaktivera

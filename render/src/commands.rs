@@ -1,5 +1,5 @@
 use crate::backend::ShapeHandle;
-use crate::bitmap::{BitmapHandle, PixelSnapping};
+use crate::bitmap::{BitmapHandle, PixelRegion, PixelSnapping};
 use crate::matrix::Matrix;
 use crate::pixel_bender::PixelBenderShaderHandle;
 use crate::transform::Transform;
@@ -12,9 +12,11 @@ pub trait CommandHandler {
         transform: Transform,
         smoothing: bool,
         pixel_snapping: PixelSnapping,
+        region: PixelRegion,
     );
     fn render_stage3d(&mut self, bitmap: BitmapHandle, transform: Transform);
     fn render_shape(&mut self, shape: ShapeHandle, transform: Transform);
+    fn render_alpha_mask(&mut self, maskee_commands: CommandList, mask_commands: CommandList);
     fn draw_rect(&mut self, color: Color, matrix: Matrix);
     fn draw_line(&mut self, color: Color, matrix: Matrix);
     fn draw_line_rect(&mut self, color: Color, matrix: Matrix);
@@ -65,7 +67,8 @@ impl CommandList {
                     transform,
                     smoothing,
                     pixel_snapping,
-                } => handler.render_bitmap(bitmap, transform, smoothing, pixel_snapping),
+                    region,
+                } => handler.render_bitmap(bitmap, transform, smoothing, pixel_snapping, region),
                 Command::RenderShape { shape, transform } => handler.render_shape(shape, transform),
                 Command::RenderStage3D { bitmap, transform } => {
                     handler.render_stage3d(bitmap, transform)
@@ -78,6 +81,10 @@ impl CommandList {
                 Command::DeactivateMask => handler.deactivate_mask(),
                 Command::PopMask => handler.pop_mask(),
                 Command::Blend(commands, blend_mode) => handler.blend(commands, blend_mode),
+                Command::RenderAlphaMask {
+                    maskee_commands,
+                    mask_commands,
+                } => handler.render_alpha_mask(maskee_commands, mask_commands),
             }
         }
     }
@@ -95,6 +102,7 @@ impl CommandHandler for CommandList {
         transform: Transform,
         smoothing: bool,
         pixel_snapping: PixelSnapping,
+        region: PixelRegion,
     ) {
         if self.maskers_in_progress <= 1 {
             self.commands.push(Command::RenderBitmap {
@@ -102,6 +110,7 @@ impl CommandHandler for CommandList {
                 transform,
                 smoothing,
                 pixel_snapping,
+                region,
             });
         }
     }
@@ -119,6 +128,15 @@ impl CommandHandler for CommandList {
         if self.maskers_in_progress <= 1 {
             self.commands
                 .push(Command::RenderShape { shape, transform });
+        }
+    }
+
+    fn render_alpha_mask(&mut self, maskee_commands: CommandList, mask_commands: CommandList) {
+        if self.maskers_in_progress <= 1 {
+            self.commands.push(Command::RenderAlphaMask {
+                maskee_commands,
+                mask_commands,
+            });
         }
     }
 
@@ -190,6 +208,7 @@ pub enum Command {
         transform: Transform,
         smoothing: bool,
         pixel_snapping: PixelSnapping,
+        region: PixelRegion,
     },
     RenderStage3D {
         bitmap: BitmapHandle,
@@ -198,6 +217,10 @@ pub enum Command {
     RenderShape {
         shape: ShapeHandle,
         transform: Transform,
+    },
+    RenderAlphaMask {
+        maskee_commands: CommandList,
+        mask_commands: CommandList,
     },
     DrawRect {
         color: Color,

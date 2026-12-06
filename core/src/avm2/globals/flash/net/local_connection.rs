@@ -1,10 +1,14 @@
 use crate::avm2::amf::serialize_value;
-use crate::avm2::error::{argument_error, make_error_2004, make_error_2085, Error2004Type};
-use crate::avm2::object::TObject;
+use crate::avm2::error::{
+    Error2004Type, make_error_2004, make_error_2082, make_error_2083, make_error_2085,
+    make_error_2146,
+};
+use crate::avm2::function::FunctionArgs;
 use crate::avm2::parameters::ParametersExt;
 use crate::avm2::{Activation, Error, Value};
+use crate::config::NetworkingAccessMode;
 use crate::string::AvmString;
-use flash_lso::types::{AMFVersion, Value as AmfValue};
+use flash_lso::types::AMFVersion;
 
 pub use crate::avm2::object::local_connection_allocator;
 use crate::local_connection::LocalConnections;
@@ -13,9 +17,9 @@ use crate::local_connection::LocalConnections;
 pub fn get_domain<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    let movie = &activation.context.swf;
+    let movie = &activation.context.root_swf;
     let domain = LocalConnections::get_domain(movie.url());
 
     Ok(Value::String(AvmString::new_utf8(activation.gc(), domain)))
@@ -25,9 +29,13 @@ pub fn get_domain<'gc>(
 pub fn send<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
+
+    if activation.context.allow_networking == NetworkingAccessMode::None {
+        return Err(make_error_2146(activation, "LocalConnection.send"));
+    }
 
     let connection_name = args.get_string_non_null(activation, 0, "connectionName")?;
     let method_name = args.get_string_non_null(activation, 1, "methodName")?;
@@ -49,16 +57,14 @@ pub fn send<'gc>(
     }
 
     let mut amf_arguments = Vec::with_capacity(args.len() - 2);
-    for arg in &args[2..] {
-        amf_arguments.push(
-            serialize_value(activation, *arg, AMFVersion::AMF0, &mut Default::default())
-                .unwrap_or(AmfValue::Undefined),
-        );
+    for arg in args.get_slice_from(2..) {
+        let value = serialize_value(activation, arg, AMFVersion::AMF0, &mut Default::default());
+        amf_arguments.push(value);
     }
 
     if let Some(local_connection) = this.as_local_connection_object() {
         activation.context.local_connections.send(
-            &LocalConnections::get_domain(activation.context.swf.url()),
+            &LocalConnections::get_domain(activation.context.root_swf.url()),
             (activation.domain(), local_connection),
             connection_name,
             method_name,
@@ -73,7 +79,7 @@ pub fn send<'gc>(
 pub fn connect<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -81,20 +87,19 @@ pub fn connect<'gc>(
     if connection_name.is_empty() {
         return Err(make_error_2085(activation, "connectionName"));
     }
+    if activation.context.allow_networking == NetworkingAccessMode::None {
+        return Err(make_error_2146(activation, "LocalConnection.connect"));
+    }
     if connection_name.contains(b':') {
         return Err(make_error_2004(activation, Error2004Type::ArgumentError));
     }
 
-    if let Some(local_connection) = this.as_local_connection_object() {
-        if !local_connection.connect(activation, connection_name) {
-            // This triggers both if this object is already connected, OR there's something else taking the name
-            // (The error message is misleading, in that case!)
-            return Err(Error::AvmError(argument_error(
-                activation,
-                "Error #2082: Connect failed because the object is already connected.",
-                2082,
-            )?));
-        }
+    if let Some(local_connection) = this.as_local_connection_object()
+        && !local_connection.connect(activation, connection_name)
+    {
+        // This triggers both if this object is already connected, OR there's something else taking the name
+        // (The error message is misleading, in that case!)
+        return Err(make_error_2082(activation));
     }
 
     Ok(Value::Undefined)
@@ -104,17 +109,13 @@ pub fn connect<'gc>(
 pub fn close<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(local_connection) = this.as_local_connection_object() {
         if !local_connection.is_connected() {
-            return Err(Error::AvmError(argument_error(
-                activation,
-                "Error #2083: Close failed because the object is not connected.",
-                2083,
-            )?));
+            return Err(make_error_2083(activation));
         }
 
         local_connection.disconnect(activation);
@@ -126,7 +127,7 @@ pub fn close<'gc>(
 pub fn get_client<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -140,12 +141,12 @@ pub fn get_client<'gc>(
 pub fn set_client<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(local_connection) = this.as_local_connection_object() {
-        let client_obj = args.try_get_object(activation, 0);
+        let client_obj = args.try_get_object(0);
 
         if let Some(client_obj) = client_obj {
             local_connection.set_client(activation.gc(), client_obj);

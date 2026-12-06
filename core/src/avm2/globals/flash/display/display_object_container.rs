@@ -1,20 +1,25 @@
 //! `flash.display.DisplayObjectContainer` builtin/prototype
 
+use crate::avm2::function::FunctionArgs;
 use swf::Point;
 use swf::Twips;
 
 use crate::avm2::activation::Activation;
-use crate::avm2::error::{argument_error, make_error_2025, range_error};
+use crate::avm2::error::{
+    Error2006Type, make_error_2006, make_error_2024, make_error_2025, make_error_2094,
+    make_error_2150, make_error_2180, make_error_3783,
+};
 use crate::avm2::globals::slots::flash_geom_point as point_slots;
-use crate::avm2::object::TObject;
+use crate::avm2::object::{Object, TObject as _};
 use crate::avm2::parameters::ParametersExt;
 use crate::avm2::value::Value;
 use crate::avm2::{ArrayObject, ArrayStorage, Error};
 use crate::avm2_stub_method;
 use crate::context::UpdateContext;
 use crate::display_object::HitTestOptions;
-use crate::display_object::{DisplayObject, TDisplayObject, TDisplayObjectContainer};
-use std::cmp::min;
+use crate::display_object::{
+    DisplayObject, DisplayObjectContainer, TDisplayObject, TDisplayObjectContainer,
+};
 
 /// Validate if we can add a child to a parent at a given index.
 ///
@@ -33,50 +38,29 @@ fn validate_add_operation<'gc>(
         .expect("Parent must be a DisplayObjectContainer");
 
     if let DisplayObject::Stage(_) = proposed_child {
-        return Err(Error::AvmError(argument_error(
-            activation,
-            "Error #3783: A Stage object cannot be added as the child of another object.",
-            3783,
-        )?));
+        return Err(make_error_3783(activation));
     }
 
-    if !proposed_child.movie().is_action_script_3() {
-        return Err(Error::AvmError(argument_error(
-            activation,
-            "Error #2180: It is illegal to move AVM1 content (AS1 or AS2) to a different part of the displayList when it has been loaded into AVM2 (AS3) content.",
-            2180,
-        )?));
+    if !proposed_child.movie().is_action_script_3() && activation.context.root_swf.version() > 9 {
+        return Err(make_error_2180(activation));
     }
 
     if DisplayObject::ptr_eq(proposed_child, new_parent) {
-        return Err(Error::AvmError(argument_error(
-            activation,
-            "Error #2024: An object cannot be added as a child of itself.",
-            2024,
-        )?));
+        return Err(make_error_2024(activation));
     }
 
     let mut checking_parent = Some(new_parent);
 
     while let Some(tp) = checking_parent {
         if DisplayObject::ptr_eq(tp, proposed_child) {
-            return Err(Error::AvmError(argument_error(
-                activation,
-                "Error #2150: An object cannot be added as a child to one of it's children (or children's children, etc.).",
-                2150,
-            )?));
+            return Err(make_error_2150(activation));
         }
 
         checking_parent = tp.parent();
     }
 
     if proposed_index > ctr.num_children() {
-        // Flash error message: The supplied index is out of bounds.
-        return Err(Error::AvmError(range_error(
-            activation,
-            "Index position does not exist in the child list",
-            2006,
-        )?));
+        return Err(make_error_2006(activation, Error2006Type::RangeError));
     }
 
     Ok(())
@@ -106,13 +90,26 @@ fn validate_remove_operation<'gc>(
 }
 
 /// Remove an element from it's parent display list.
-fn remove_child_from_displaylist<'gc>(context: &mut UpdateContext<'gc>, child: DisplayObject<'gc>) {
-    if let Some(parent) = child.parent() {
-        if let Some(mut ctr) = parent.as_container() {
-            child.set_placed_by_script(true);
-            ctr.remove_child(context, child);
-        }
+///
+/// Throws error #2094 if the element is already being removed.
+fn remove_child_from_displaylist<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    child: DisplayObject<'gc>,
+) -> Result<(), Error<'gc>> {
+    if child.being_removed_by_avm2() {
+        return Err(make_error_2094(activation));
     }
+
+    if let Some(parent) = child.parent()
+        && let Some(mut ctr) = parent.as_container()
+    {
+        child.set_placed_by_avm2_script(true);
+        child.set_being_removed_by_avm2(true);
+        ctr.remove_child(activation.context, child);
+        child.set_being_removed_by_avm2(false);
+    }
+
+    Ok(())
 }
 
 /// Add the `child` to `parent`'s display list.
@@ -123,7 +120,7 @@ pub(super) fn add_child_to_displaylist<'gc>(
     index: usize,
 ) {
     if let Some(mut ctr) = parent.as_container() {
-        child.set_placed_by_script(true);
+        child.set_placed_by_avm2_script(true);
         ctr.insert_at_index(context, child, index);
     }
 }
@@ -132,7 +129,7 @@ pub(super) fn add_child_to_displaylist<'gc>(
 pub fn get_child_at<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -140,27 +137,22 @@ pub fn get_child_at<'gc>(
         .as_display_object()
         .and_then(|this| this.as_container())
     {
-        let index = args.get_i32(activation, 0)?;
+        let index = args.get_i32(0);
         return if let Some(child) = dobj.child_by_index(index as usize) {
-            Ok(child.object2())
+            Ok(child.object2_or_null())
         } else {
-            // Flash error message: The supplied index is out of bounds.
-            Err(Error::AvmError(range_error(
-                activation,
-                &format!("Display object container has no child with id {index}"),
-                2006,
-            )?))
+            Err(make_error_2006(activation, Error2006Type::RangeError))
         };
     }
 
-    Ok(Value::Undefined)
+    Ok(Value::Null)
 }
 
 /// Implements `DisplayObjectContainer.getChildByName`
 pub fn get_child_by_name<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -168,49 +160,49 @@ pub fn get_child_by_name<'gc>(
         .as_display_object()
         .and_then(|this| this.as_container())
     {
-        let name = args.get_string(activation, 0)?;
+        let name = args.get_string(activation, 0);
         if let Some(child) = dobj.child_by_name(&name, true) {
-            return Ok(child.object2());
+            return Ok(child.object2_or_null());
         } else {
             return Ok(Value::Null);
         }
     }
 
-    Ok(Value::Undefined)
+    Ok(Value::Null)
 }
 
 /// Implements `DisplayObjectContainer.addChild`
 pub fn add_child<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    if let Some(parent) = this.as_display_object() {
-        if let Some(ctr) = parent.as_container() {
-            let child = args
-                .get_object(activation, 0, "child")?
-                .as_display_object()
-                .expect("Child must be a display object");
+    if let Some(parent) = this.as_display_object()
+        && let Some(ctr) = parent.as_container()
+    {
+        let child = args
+            .get_object(activation, 0, "child")?
+            .as_display_object()
+            .expect("Child must be a display object");
 
-            let target_index = ctr.num_children();
+        let target_index = ctr.num_children();
 
-            validate_add_operation(activation, parent, child, target_index)?;
-            add_child_to_displaylist(activation.context, parent, child, target_index);
+        validate_add_operation(activation, parent, child, target_index)?;
+        add_child_to_displaylist(activation.context, parent, child, target_index);
 
-            return Ok(child.object2());
-        }
+        return Ok(child.object2_or_null());
     }
 
-    Ok(Value::Undefined)
+    Ok(Value::Null)
 }
 
 /// Implements `DisplayObjectContainer.addChildAt`
 pub fn add_child_at<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -219,22 +211,22 @@ pub fn add_child_at<'gc>(
             .get_object(activation, 0, "child")?
             .as_display_object()
             .expect("Child must be a display object");
-        let target_index = args.get_u32(activation, 1)? as usize;
+        let target_index = args.get_u32(1) as usize;
 
         validate_add_operation(activation, parent, child, target_index)?;
         add_child_to_displaylist(activation.context, parent, child, target_index);
 
-        return Ok(child.object2());
+        return Ok(child.object2_or_null());
     }
 
-    Ok(Value::Undefined)
+    Ok(Value::Null)
 }
 
 /// Implements `DisplayObjectContainer.removeChild`
 pub fn remove_child<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -245,19 +237,19 @@ pub fn remove_child<'gc>(
             .expect("Child must be a display object");
 
         validate_remove_operation(activation, parent, child)?;
-        remove_child_from_displaylist(activation.context, child);
+        remove_child_from_displaylist(activation, child)?;
 
-        return Ok(child.object2());
+        return Ok(child.object2_or_null());
     }
 
-    Ok(Value::Undefined)
+    Ok(Value::Null)
 }
 
 /// Implements `DisplayObjectContainer.numChildren`
 pub fn get_num_children<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -265,32 +257,31 @@ pub fn get_num_children<'gc>(
         .as_display_object()
         .and_then(|this| this.as_container())
     {
-        return Ok(parent.num_children().into());
+        return Ok(Value::from_usize_lossy(parent.num_children()));
     }
 
-    Ok(Value::Undefined)
+    Ok(0.into())
 }
 
 /// Implements `DisplayObjectContainer.contains`
 pub fn contains<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    if let Some(parent) = this.as_display_object() {
-        if parent.as_container().is_some() {
-            if let Some(child) = args.get_object(activation, 0, "child")?.as_display_object() {
-                let mut maybe_child_parent = Some(child);
-                while let Some(child_parent) = maybe_child_parent {
-                    if DisplayObject::ptr_eq(child_parent, parent) {
-                        return Ok(true.into());
-                    }
-
-                    maybe_child_parent = child_parent.parent();
-                }
+    if let Some(parent) = this.as_display_object()
+        && parent.as_container().is_some()
+        && let Some(child) = args.get_object(activation, 0, "child")?.as_display_object()
+    {
+        let mut maybe_child_parent = Some(child);
+        while let Some(child_parent) = maybe_child_parent {
+            if DisplayObject::ptr_eq(child_parent, parent) {
+                return Ok(true.into());
             }
+
+            maybe_child_parent = child_parent.parent();
         }
     }
 
@@ -301,19 +292,19 @@ pub fn contains<'gc>(
 pub fn get_child_index<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    if let Some(parent) = this.as_display_object() {
-        if let Some(ctr) = parent.as_container() {
-            let target_child = args.get_object(activation, 0, "child")?.as_display_object();
+    if let Some(parent) = this.as_display_object()
+        && let Some(ctr) = parent.as_container()
+    {
+        let target_child = args.get_object(activation, 0, "child")?.as_display_object();
 
-            if let Some(target_child) = target_child {
-                for (i, child) in ctr.iter_render_list().enumerate() {
-                    if DisplayObject::ptr_eq(child, target_child) {
-                        return Ok(i.into());
-                    }
+        if let Some(target_child) = target_child {
+            for (i, child) in ctr.iter_render_list().enumerate() {
+                if DisplayObject::ptr_eq(child, target_child) {
+                    return Ok(Value::from_usize_lossy(i));
                 }
             }
         }
@@ -326,95 +317,71 @@ pub fn get_child_index<'gc>(
 pub fn remove_child_at<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    if let Some(parent) = this.as_display_object() {
-        if let Some(mut ctr) = parent.as_container() {
-            let target_child = args.get_i32(activation, 0)?;
+    if let Some(parent) = this.as_display_object()
+        && let Some(ctr) = parent.as_container()
+    {
+        let target_child = args.get_i32(0);
 
-            if target_child >= ctr.num_children() as i32 || target_child < 0 {
-                // Flash error message: The supplied index is out of bounds.
-                return Err(Error::AvmError(range_error(
-                    activation,
-                    &format!(
-                        "{} does not exist in the child list (valid range is 0 to {})",
-                        target_child,
-                        ctr.num_children()
-                    ),
-                    2006,
-                )?));
-            }
-
-            let child = ctr.child_by_index(target_child as usize).unwrap();
-            child.set_placed_by_script(true);
-
-            ctr.remove_child(activation.context, child);
-
-            return Ok(child.object2());
+        if target_child >= ctr.num_children() as i32 || target_child < 0 {
+            return Err(make_error_2006(activation, Error2006Type::RangeError));
         }
+
+        let child = ctr.child_by_index(target_child as usize).unwrap();
+        remove_child_from_displaylist(activation, child)?;
+
+        return Ok(child.object2_or_null());
     }
 
-    Ok(Value::Undefined)
+    Ok(Value::Null)
 }
 
 /// Implements `DisplayObjectContainer.removeChildren`
 pub fn remove_children<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    if let Some(parent) = this.as_display_object() {
-        if let Some(mut ctr) = parent.as_container() {
-            let from = args.get_i32(activation, 0)?;
-            let to = args.get_i32(activation, 1)?;
+    if let Some(parent) = this.as_display_object()
+        && let Some(ctr) = parent.as_container()
+    {
+        let from = args.get_i32(0);
+        let to = args.get_i32(1);
 
-            // Flash special-cases `to==i32::MAX` to not throw an error,
-            // even if `from` is not in range
-            // https://github.com/ruffle-rs/ruffle/issues/11382
+        // Flash special-cases `to==i32::MAX` to not throw an error,
+        // even if `from` is not in range
+        // https://github.com/ruffle-rs/ruffle/issues/11382
 
-            if (from >= ctr.num_children() as i32 || from < 0) && to != i32::MAX {
-                // Flash error message: The supplied index is out of bounds.
-                return Err(Error::AvmError(range_error(
-                    activation,
-                    &format!(
-                        "Starting position {} does not exist in the child list (valid range is 0 to {})",
-                        from,
-                        ctr.num_children()
-                    ),
-                    2006,
-                )?));
-            }
+        if (from >= ctr.num_children() as i32 || from < 0) && to != i32::MAX {
+            return Err(make_error_2006(activation, Error2006Type::RangeError));
+        }
 
-            if (to >= ctr.num_children() as i32 || to < 0) && to != i32::MAX {
-                // Flash error message: The supplied index is out of bounds.
-                return Err(Error::AvmError(range_error(
-                    activation,
-                    &format!(
-                        "Ending position {} does not exist in the child list (valid range is 0 to {})",
-                        to,
-                        ctr.num_children()
-                    ),
-                    2006,
-                )?));
-            }
+        if (to >= ctr.num_children() as i32 || to < 0) && to != i32::MAX {
+            return Err(make_error_2006(activation, Error2006Type::RangeError));
+        }
 
-            if from > to {
-                // Flash error message: The supplied index is out of bounds.
-                return Err(Error::AvmError(range_error(
-                    activation,
-                    &format!("Range {from} to {to} is invalid"),
-                    2006,
-                )?));
-            }
+        if from > to {
+            return Err(make_error_2006(activation, Error2006Type::RangeError));
+        }
 
-            ctr.remove_range(
-                activation.context,
-                from as usize..min(ctr.num_children(), to as usize + 1),
-            );
+        // Children are removed one at a time, each with its events dispatched
+        // before the next one is removed. Listeners can change the display
+        // list in the meantime, so the children to remove are decided up
+        // front. Each is removed from its current parent, which can be a
+        // different container by then.
+        let children: Vec<_> = ctr
+            .iter_render_list()
+            .take(to as usize + 1)
+            .skip(from as usize)
+            .collect();
+
+        for child in children {
+            remove_child_from_displaylist(activation, child)?;
         }
     }
 
@@ -425,7 +392,7 @@ pub fn remove_children<'gc>(
 pub fn set_child_index<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -434,7 +401,7 @@ pub fn set_child_index<'gc>(
             .get_object(activation, 0, "child")?
             .as_display_object()
             .expect("Child must be a display object");
-        let target_index = args.get_u32(activation, 1)? as usize;
+        let target_index = args.get_u32(1) as usize;
 
         let child_parent = child.parent();
         if child_parent.is_none() || !DisplayObject::ptr_eq(child_parent.unwrap(), parent) {
@@ -443,8 +410,6 @@ pub fn set_child_index<'gc>(
 
         validate_add_operation(activation, parent, child, target_index)?;
         add_child_to_displaylist(activation.context, parent, child, target_index);
-
-        return Ok(child.object2());
     }
 
     Ok(Value::Undefined)
@@ -454,42 +419,32 @@ pub fn set_child_index<'gc>(
 pub fn swap_children_at<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    if let Some(parent) = this.as_display_object() {
-        if let Some(mut ctr) = parent.as_container() {
-            let index0 = args.get_i32(activation, 0)?;
-            let index1 = args.get_i32(activation, 1)?;
-            let bounds = ctr.num_children();
+    if let Some(parent) = this.as_display_object()
+        && let Some(mut ctr) = parent.as_container()
+    {
+        let index0 = args.get_i32(0);
+        let index1 = args.get_i32(1);
+        let bounds = ctr.num_children();
 
-            if index0 < 0 || index0 as usize >= bounds {
-                // Flash error message: The supplied index is out of bounds.
-                return Err(Error::AvmError(range_error(
-                    activation,
-                    &format!("Index {index0} is out of bounds",),
-                    2006,
-                )?));
-            }
-
-            if index1 < 0 || index1 as usize >= bounds {
-                // Flash error message: The supplied index is out of bounds.
-                return Err(Error::AvmError(range_error(
-                    activation,
-                    &format!("Index {index1} is out of bounds",),
-                    2006,
-                )?));
-            }
-
-            let child0 = ctr.child_by_index(index0 as usize).unwrap();
-            let child1 = ctr.child_by_index(index1 as usize).unwrap();
-
-            child0.set_placed_by_script(true);
-            child1.set_placed_by_script(true);
-
-            ctr.swap_at_index(activation.context, index0 as usize, index1 as usize);
+        if index0 < 0 || index0 as usize >= bounds {
+            return Err(make_error_2006(activation, Error2006Type::RangeError));
         }
+
+        if index1 < 0 || index1 as usize >= bounds {
+            return Err(make_error_2006(activation, Error2006Type::RangeError));
+        }
+
+        let child0 = ctr.child_by_index(index0 as usize).unwrap();
+        let child1 = ctr.child_by_index(index1 as usize).unwrap();
+
+        child0.set_placed_by_avm2_script(true);
+        child1.set_placed_by_avm2_script(true);
+
+        ctr.swap_at_index(activation.context, index0 as usize, index1 as usize);
     }
 
     Ok(Value::Undefined)
@@ -499,35 +454,37 @@ pub fn swap_children_at<'gc>(
 pub fn swap_children<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    if let Some(parent) = this.as_display_object() {
-        if let Some(mut ctr) = parent.as_container() {
-            let child0 = args
-                .get_object(activation, 0, "child")?
-                .as_display_object()
-                .expect("Child must be a display object");
-            let child1 = args
-                .get_object(activation, 1, "child")?
-                .as_display_object()
-                .expect("Child must be a display object");
+    if let Some(parent) = this.as_display_object()
+        && let Some(mut ctr) = parent.as_container()
+    {
+        let child0 = args
+            .get_object(activation, 0, "child")?
+            .as_display_object()
+            .expect("Child must be a display object");
 
-            let index0 = ctr
-                .iter_render_list()
-                .position(|a| DisplayObject::ptr_eq(a, child0))
-                .ok_or(make_error_2025(activation))?;
-            let index1 = ctr
-                .iter_render_list()
-                .position(|a| DisplayObject::ptr_eq(a, child1))
-                .ok_or(make_error_2025(activation))?;
+        let index0 = ctr
+            .iter_render_list()
+            .position(|a| DisplayObject::ptr_eq(a, child0))
+            .ok_or(make_error_2025(activation))?;
 
-            child0.set_placed_by_script(true);
-            child1.set_placed_by_script(true);
+        let child1 = args
+            .get_object(activation, 1, "child")?
+            .as_display_object()
+            .expect("Child must be a display object");
 
-            ctr.swap_at_index(activation.context, index0, index1);
-        }
+        let index1 = ctr
+            .iter_render_list()
+            .position(|a| DisplayObject::ptr_eq(a, child1))
+            .ok_or(make_error_2025(activation))?;
+
+        child0.set_placed_by_avm2_script(true);
+        child1.set_placed_by_avm2_script(true);
+
+        ctr.swap_at_index(activation.context, index0, index1);
     }
 
     Ok(Value::Undefined)
@@ -537,26 +494,34 @@ pub fn swap_children<'gc>(
 pub fn stop_all_movie_clips<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    if let Some(parent) = this.as_display_object() {
-        if let Some(mc) = parent.as_movie_clip() {
-            mc.stop(activation.context);
-        }
+    if let Some(parent) = this.as_display_object()
+        && let Some(container) = parent.as_container()
+    {
+        fn stop_recursive<'gc>(
+            context: &mut UpdateContext<'gc>,
+            container: DisplayObjectContainer<'gc>,
+        ) {
+            if let Some(mc) = DisplayObject::from(container).as_movie_clip() {
+                mc.stop(context);
+            }
 
-        if let Some(ctr) = parent.as_container() {
-            for child in ctr.iter_render_list() {
-                if child.as_container().is_some() {
-                    let child_this = child.object2().as_object();
+            for child in container.iter_render_list() {
+                // NOTE: FP segfaults here if `child.object2().is_none()` (i.e.
+                // a descendant of the object that `stopAllMovieClips` was
+                // initially called on does not yet have its AVM2 object
+                // constructed)
 
-                    if let Some(child_this) = child_this {
-                        stop_all_movie_clips(activation, Value::Object(child_this), &[])?;
-                    }
+                if let Some(child_container) = child.as_container() {
+                    stop_recursive(context, child_container);
                 }
             }
         }
+
+        stop_recursive(activation.context, container);
     }
 
     Ok(Value::Undefined)
@@ -565,7 +530,7 @@ pub fn stop_all_movie_clips<'gc>(
 pub fn get_objects_under_point<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let thisobj = this.as_object().unwrap();
 
@@ -578,12 +543,8 @@ pub fn get_objects_under_point<'gc>(
     // FIXME: different result at from_shumway/hittesting/hittesting "two-layer button".
 
     let point = args.get_object(activation, 0, "point")?;
-    let x = point
-        .get_slot(point_slots::X)
-        .coerce_to_number(activation)?;
-    let y = point
-        .get_slot(point_slots::Y)
-        .coerce_to_number(activation)?;
+    let x = point.get_slot(point_slots::X).as_f64();
+    let y = point.get_slot(point_slots::Y).as_f64();
 
     let point = Point {
         x: Twips::from_pixels(x),
@@ -597,8 +558,12 @@ pub fn get_objects_under_point<'gc>(
 
     while let Some(child) = children.pop() {
         let obj = child.object2();
-        if obj != this && child.hit_test_shape(activation.context, point, options) {
-            under_point.push(Some(obj));
+        if let Some(obj) = obj {
+            let obj: Object<'gc> = obj.into();
+
+            if obj != thisobj && child.hit_test_shape(activation.context, point, options) {
+                under_point.push(Some(obj.into()));
+            }
         }
         if let Some(container) = child.as_container() {
             for child in container.iter_render_list().rev() {
@@ -607,13 +572,16 @@ pub fn get_objects_under_point<'gc>(
         }
     }
 
-    Ok(ArrayObject::from_storage(activation, ArrayStorage::from_storage(under_point)).into())
+    Ok(
+        ArrayObject::from_storage(activation.context, ArrayStorage::from_storage(under_point))
+            .into(),
+    )
 }
 
 pub fn are_inaccessible_objects_under_point<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     avm2_stub_method!(
         activation,
@@ -626,7 +594,7 @@ pub fn are_inaccessible_objects_under_point<'gc>(
 pub fn get_mouse_children<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -636,13 +604,13 @@ pub fn get_mouse_children<'gc>(
     {
         return Ok(dobj.raw_container().mouse_children().into());
     }
-    Ok(Value::Undefined)
+    Ok(false.into())
 }
 
 pub fn set_mouse_children<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -661,7 +629,7 @@ pub fn set_mouse_children<'gc>(
 pub fn get_tab_children<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -671,14 +639,14 @@ pub fn get_tab_children<'gc>(
     {
         Ok(Value::Bool(obj.is_tab_children(activation.context)))
     } else {
-        Ok(Value::Undefined)
+        Ok(false.into())
     }
 }
 
 pub fn set_tab_children<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 

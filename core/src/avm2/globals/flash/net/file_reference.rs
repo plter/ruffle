@@ -1,8 +1,10 @@
 use crate::avm2::bytearray::ByteArrayStorage;
-use crate::avm2::error::{argument_error, error, make_error_2037, make_error_2097};
+use crate::avm2::error::{make_error_2037, make_error_2097, make_error_2174};
+use crate::avm2::function::FunctionArgs;
 use crate::avm2::globals::slots::flash_net_file_filter as file_filter_slots;
 use crate::avm2::object::{ByteArrayObject, DateObject, FileReference};
-use crate::avm2::{Activation, Avm2, Error, EventObject, TObject, Value};
+use crate::avm2::parameters::ParametersExt;
+use crate::avm2::{Activation, Avm2, Error, EventObject, TObject as _, Value};
 use crate::backend::ui::FileFilter;
 use crate::string::AvmString;
 
@@ -11,7 +13,7 @@ pub use crate::avm2::object::file_reference_allocator;
 pub fn get_creation_date<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -19,9 +21,9 @@ pub fn get_creation_date<'gc>(
 
     let creation_date = match *this.file_reference() {
         FileReference::None => return Err(make_error_2037(activation)),
-        FileReference::FileDialogResult(ref dialog_result) => {
-            if let Some(time) = dialog_result.creation_time() {
-                DateObject::from_date_time(activation, time)?.into()
+        FileReference::FileDialogSelection(ref selection) => {
+            if let Some(time) = selection.creation_time() {
+                DateObject::from_date_time(activation.context, time).into()
             } else {
                 Value::Null
             }
@@ -34,17 +36,17 @@ pub fn get_creation_date<'gc>(
 pub fn get_data<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     let this = this.as_file_reference().unwrap();
 
     let bytearray = match *this.file_reference() {
-        FileReference::FileDialogResult(ref dialog_result) if this.loaded() => {
-            let bytes = dialog_result.contents();
-            let storage = ByteArrayStorage::from_vec(bytes.to_vec());
-            ByteArrayObject::from_storage(activation, storage)?
+        FileReference::FileDialogSelection(ref selection) if this.loaded() => {
+            let bytes = selection.contents();
+            let storage = ByteArrayStorage::from_vec(activation.context, bytes.to_vec());
+            ByteArrayObject::from_storage(activation.context, storage)
         }
         // Contrary to other getters `data` will return null instead of throwing.
         _ => return Ok(Value::Null),
@@ -56,7 +58,7 @@ pub fn get_data<'gc>(
 pub fn get_modification_date<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -64,9 +66,9 @@ pub fn get_modification_date<'gc>(
 
     let modification_date = match *this.file_reference() {
         FileReference::None => return Err(make_error_2037(activation)),
-        FileReference::FileDialogResult(ref dialog_result) => {
-            if let Some(time) = dialog_result.modification_time() {
-                DateObject::from_date_time(activation, time)?.into()
+        FileReference::FileDialogSelection(ref selection) => {
+            if let Some(time) = selection.modification_time() {
+                DateObject::from_date_time(activation.context, time).into()
             } else {
                 Value::Null
             }
@@ -79,7 +81,7 @@ pub fn get_modification_date<'gc>(
 pub fn get_name<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -87,8 +89,8 @@ pub fn get_name<'gc>(
 
     let name = match *this.file_reference() {
         FileReference::None => return Err(make_error_2037(activation)),
-        FileReference::FileDialogResult(ref dialog_result) => {
-            let name = dialog_result.file_name().unwrap_or_default();
+        FileReference::FileDialogSelection(ref selection) => {
+            let name = selection.file_name();
             AvmString::new_utf8(activation.gc(), name).into()
         }
     };
@@ -99,7 +101,7 @@ pub fn get_name<'gc>(
 pub fn get_size<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -107,7 +109,7 @@ pub fn get_size<'gc>(
 
     let size = match *this.file_reference() {
         FileReference::None => return Err(make_error_2037(activation)),
-        FileReference::FileDialogResult(ref dialog_result) => dialog_result.size().unwrap_or(0),
+        FileReference::FileDialogSelection(ref selection) => selection.size().unwrap_or(0),
     };
 
     Ok(Value::Number(size as f64))
@@ -116,7 +118,7 @@ pub fn get_size<'gc>(
 pub fn get_type<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -124,8 +126,8 @@ pub fn get_type<'gc>(
 
     let type_ = match *this.file_reference() {
         FileReference::None => return Err(make_error_2037(activation)),
-        FileReference::FileDialogResult(ref dialog_result) => {
-            let type_ = dialog_result.file_type().unwrap_or_default();
+        FileReference::FileDialogSelection(ref selection) => {
+            let type_ = selection.file_type().unwrap_or_default();
             AvmString::new_utf8(activation.gc(), type_).into()
         }
     };
@@ -136,53 +138,53 @@ pub fn get_type<'gc>(
 pub fn browse<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     let this = this.as_file_reference().unwrap();
 
     let mut filters = Vec::new();
-    if let Value::Object(obj) = args[0] {
-        if let Some(array_storage) = obj.as_array_storage() {
-            for filter in array_storage.iter() {
-                if let Some(Value::Object(obj)) = filter {
-                    let filefilter = activation
-                        .avm2()
-                        .classes()
-                        .filefilter
-                        .inner_class_definition();
-                    if !obj.is_of_type(filefilter) {
-                        return Err(make_error_2097(activation));
-                    }
-
-                    let description = obj.get_slot(file_filter_slots::_DESCRIPTION);
-                    let extension = obj.get_slot(file_filter_slots::_EXTENSION);
-                    let mac_type = obj.get_slot(file_filter_slots::_MAC_TYPE);
-
-                    // The description and extension must be non-empty strings.
-                    match (description, extension) {
-                        (Value::String(description), Value::String(extension))
-                            if !description.is_empty() && !extension.is_empty() =>
-                        {
-                            let mac_type = match mac_type {
-                                Value::String(mac_type) if !mac_type.is_empty() => {
-                                    Some(mac_type.to_string())
-                                }
-                                _ => None,
-                            };
-
-                            filters.push(FileFilter {
-                                description: description.to_string(),
-                                extensions: extension.to_string(),
-                                mac_type,
-                            });
-                        }
-                        _ => return Err(make_error_2097(activation)),
-                    }
-                } else {
+    if let Some(obj) = args.try_get_object(0)
+        && let Some(array_storage) = obj.as_array_storage()
+    {
+        for filter in array_storage.iter() {
+            if let Some(Value::Object(obj)) = filter {
+                let filefilter = activation
+                    .avm2()
+                    .classes()
+                    .filefilter
+                    .inner_class_definition();
+                if !obj.is_of_type(filefilter) {
                     return Err(make_error_2097(activation));
                 }
+
+                let description = obj.get_slot(file_filter_slots::_DESCRIPTION);
+                let extension = obj.get_slot(file_filter_slots::_EXTENSION);
+                let mac_type = obj.get_slot(file_filter_slots::_MAC_TYPE);
+
+                // The description and extension must be non-empty strings.
+                match (description, extension) {
+                    (Value::String(description), Value::String(extension))
+                        if !description.is_empty() && !extension.is_empty() =>
+                    {
+                        let mac_type = match mac_type {
+                            Value::String(mac_type) if !mac_type.is_empty() => {
+                                Some(mac_type.to_string())
+                            }
+                            _ => None,
+                        };
+
+                        filters.push(FileFilter {
+                            description: description.to_string(),
+                            extensions: extension.to_string(),
+                            mac_type,
+                        });
+                    }
+                    _ => return Err(make_error_2097(activation)),
+                }
+            } else {
+                return Err(make_error_2097(activation));
             }
         }
     }
@@ -190,11 +192,7 @@ pub fn browse<'gc>(
     let dialog = activation.context.ui.display_file_open_dialog(filters);
     let result = match dialog {
         Some(dialog) => {
-            let process = activation.context.load_manager.select_file_dialog_avm2(
-                activation.context.player.clone(),
-                this,
-                dialog,
-            );
+            let process = crate::loader::select_file_dialog_avm2(activation.context, this, dialog);
 
             activation.context.navigator.spawn_future(process);
             true
@@ -208,7 +206,7 @@ pub fn browse<'gc>(
 pub fn load<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -219,7 +217,7 @@ pub fn load<'gc>(
 
     let size = match *this.file_reference() {
         FileReference::None => return Err(make_error_2037(activation)),
-        FileReference::FileDialogResult(ref dialog_result) => dialog_result.size().unwrap_or(0),
+        FileReference::FileDialogSelection(ref selection) => selection.size().unwrap_or(0),
     };
 
     let size = size as usize;
@@ -244,57 +242,42 @@ pub fn load<'gc>(
     Ok(Value::Undefined)
 }
 
-pub fn save<'gc>(
+pub fn save_internal<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     let this = this.as_file_reference().unwrap();
-    let data = args[0];
+    let byte_array = args
+        .try_get_object(0)
+        .expect("AS code ensures data is non-null");
 
-    let data = match data {
-        Value::Null | Value::Undefined => {
-            // For some reason this isn't a proper error.
-            return Err(Error::AvmError(argument_error(activation, "data", 0)?));
-        }
-        Value::Object(obj) => {
-            if let Some(bytearray) = obj.as_bytearray() {
-                bytearray.bytes().to_vec()
-            } else if let Some(xml) = obj.as_xml_object() {
-                xml.as_xml_string(activation).to_string().into_bytes()
-            } else {
-                data.coerce_to_string(activation)?.to_string().into_bytes()
-            }
-        }
-        _ => data.coerce_to_string(activation)?.to_string().into_bytes(),
-    };
+    let mut byte_array = byte_array.as_bytearray_mut().unwrap();
 
-    let file_name = if let Value::String(name) = args[1] {
-        name.to_string()
-    } else {
-        "".into()
-    };
+    let mut data = Vec::new();
+    byte_array.swap_storage_with(&mut data);
+    // The ByteArray is now empty, and `data` stores the data previously
+    // contained in it
+
+    let file_name = args
+        .try_get_string(1)
+        .expect("AS code ensures defaultFileName is non-null");
 
     // Create and spawn dialog
     let dialog = activation.context.ui.display_file_save_dialog(
-        file_name.to_owned(),
-        format!("Select location to save the file {}", file_name),
+        file_name.to_string(),
+        format!("Select location to save the file {file_name}"),
     );
 
     match dialog {
         Some(dialog) => {
-            let process = activation.context.load_manager.save_file_dialog(
-                activation.context.player.clone(),
-                this,
-                dialog,
-                data,
-            );
+            let process = crate::loader::save_file_dialog(activation.context, this, dialog, data);
 
             activation.context.navigator.spawn_future(process);
         }
-        None => return Err(Error::AvmError(error(activation, "Error #2174: Only one download, upload, load or save operation can be active at a time on each FileReference.", 2174)?)),
+        None => return Err(make_error_2174(activation)),
     }
 
     Ok(Value::Undefined)

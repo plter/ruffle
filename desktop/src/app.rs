@@ -1,20 +1,21 @@
-use crate::custom_event::RuffleEvent;
+use crate::custom_event::{OpenType, RuffleEvent};
 use crate::gui::{GuiController, MENU_HEIGHT};
 use crate::player::{LaunchOptions, PlayerController};
 use crate::preferences::GlobalPreferences;
 use crate::util::{
-    get_screen_size, gilrs_button_to_gamepad_button, parse_url, plot_stats_in_tracy,
-    winit_input_to_ruffle_key_descriptor, winit_to_ruffle_text_control,
+    get_screen_size, gilrs_button_to_gamepad_button, winit_input_to_ruffle_key_descriptor,
+    winit_to_ruffle_text_control,
 };
 use anyhow::Error;
 use gilrs::{Event, EventType, Gilrs};
+use ruffle_core::FloatDuration;
+use ruffle_core::PlayerEvent;
 use ruffle_core::events::{ImeEvent, ImeNotification, PlayerNotification};
 use ruffle_core::swf::HeaderExt;
-use ruffle_core::PlayerEvent;
+use ruffle_frontend_utils::content::ContentDescriptor;
 use ruffle_render::backend::ViewportDimensions;
 use std::sync::Arc;
 use std::time::Instant;
-use url::Url;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize, Size};
 use winit::event::{ElementState, Ime, KeyEvent, Modifiers, StartCause, WindowEvent};
@@ -27,7 +28,16 @@ struct MainWindow {
     gui: GuiController,
     player: PlayerController,
     minimized: bool,
+    /// Set from `WindowEvent::Occluded`, which winit only reports on macOS and X11
+    /// (and on X11 only without a compositor). Always false elsewhere.
+    occluded: bool,
     mouse_pos: PhysicalPosition<f64>,
+
+    /// Whether `mouse_pos` changed since the last `MouseMove` sent to the player.
+    /// Moves are coalesced, so that a movie with slow mouse handlers sees only
+    /// the latest position instead of every move queued while it was busy.
+    mouse_move_pending: bool,
+
     modifiers: Modifiers,
     min_window_size: LogicalSize<u32>,
     max_window_size: PhysicalSize<u32>,
@@ -44,16 +54,11 @@ struct MainWindow {
 impl MainWindow {
     pub fn window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
         if matches!(event, WindowEvent::RedrawRequested) {
-            // Don't render when minimized to avoid potential swap chain errors in `wgpu`.
-            if !self.minimized {
-                if let Some(mut player) = self.player.get() {
-                    // Even if the movie is paused, user interaction with debug tools can change the render output
-                    player.render();
-                    self.gui.render(Some(player));
-                } else {
-                    self.gui.render(None);
-                }
-                plot_stats_in_tracy(&self.gui.descriptors().wgpu_instance);
+            // Don't render when nobody can see the result: while minimized, the
+            // surface also keeps the size it had before, as `GuiController::resize`
+            // refuses to reconfigure it to a zero size.
+            if !self.minimized && !self.occluded {
+                self.gui.render(self.player.get());
             }
 
             // Important that we return here, or we'll get a feedback loop with egui
@@ -70,7 +75,11 @@ impl MainWindow {
                 event_loop.exit();
             }
             WindowEvent::Resized(size) => {
-                // TODO: Change this when winit adds a `Window::minimized` or `WindowEvent::Minimize`.
+                // How minimizing shows up on Windows; winit still has no
+                // `WindowEvent::Minimize`. (`Window::is_minimized` does exist by
+                // now, but it has to be polled, and it wouldn't tell us anything
+                // new: macOS reports minimized windows as occluded instead, and
+                // on Wayland it always returns `None`.)
                 self.minimized = size.width == 0 && size.height == 0;
 
                 if let Some(mut player) = self.player.get() {
@@ -86,31 +95,47 @@ impl MainWindow {
                     self.loaded = LoadingState::Loaded;
                 }
             }
+            WindowEvent::Occluded(occluded) => {
+                self.occluded = occluded;
+                if !occluded {
+                    // Nothing repaints us on its own if the movie is paused.
+                    self.gui.window().request_redraw();
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 if self.gui.is_context_menu_visible() {
                     return;
                 }
 
+                // This is needed because some platforms (like macOS)
+                // will fire this event at the same time as WindowEvent::MouseInput,
+                // which may cause inaccurate behavior in the movie
+                if position == self.mouse_pos {
+                    return;
+                }
+
                 self.mouse_pos = position;
-                let (x, y) = self.gui.window_to_movie_position(position);
-                let event = PlayerEvent::MouseMove { x, y };
-                self.player.handle_event(event);
-                self.check_redraw();
+
+                // We can't handle mouse move here, doing so would put Ruffle in
+                // a busy loop processing every queued CursorMoved event. Flash
+                // Player does not queue mouse moves and instead skips them
+                // if they happen when the movie is busy.
+                self.mouse_move_pending = true;
             }
             WindowEvent::DroppedFile(file) => {
-                if let Ok(url) = parse_url(&file) {
+                if let Some(content_descriptor) = ContentDescriptor::new_local(&file, None) {
                     self.gui.create_movie(
                         &mut self.player,
                         LaunchOptions::from(&self.preferences),
-                        url,
+                        content_descriptor,
                     );
                 }
             }
             WindowEvent::Focused(true) => {
-                self.player.handle_event(PlayerEvent::FocusGained);
+                self.handle_player_event(PlayerEvent::FocusGained);
             }
             WindowEvent::Focused(false) => {
-                self.player.handle_event(PlayerEvent::FocusLost);
+                self.handle_player_event(PlayerEvent::FocusLost);
             }
             WindowEvent::MouseInput { button, state, .. } => {
                 if self.gui.is_context_menu_visible() {
@@ -137,7 +162,7 @@ impl MainWindow {
                     },
                     ElementState::Released => PlayerEvent::MouseUp { x, y, button },
                 };
-                let handled = self.player.handle_event(event);
+                let handled = self.handle_player_event(event);
                 if !handled && state == ElementState::Pressed && button == RuffleMouseButton::Right
                 {
                     // Show context menu.
@@ -154,7 +179,6 @@ impl MainWindow {
                         self.gui.show_context_menu(context_menu, close_event);
                     }
                 }
-                self.check_redraw();
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 if self.gui.is_context_menu_visible() {
@@ -168,23 +192,21 @@ impl MainWindow {
                     MouseScrollDelta::PixelDelta(pos) => MouseWheelDelta::Pixels(pos.y),
                 };
                 let event = PlayerEvent::MouseWheel { delta };
-                self.player.handle_event(event);
-                self.check_redraw();
+                self.handle_player_event(event);
             }
             WindowEvent::CursorEntered { .. } => {
                 if let Some(mut player) = self.player.get() {
                     player.set_mouse_in_stage(true);
-                    if player.needs_render() {
-                        self.gui.window().request_redraw();
-                    }
                 }
             }
             WindowEvent::CursorLeft { .. } => {
+                // The movie has to see the latest position while the mouse
+                // is still in the stage.
+                self.flush_mouse_move();
                 if let Some(mut player) = self.player.get() {
                     player.set_mouse_in_stage(false);
                 }
-                self.player.handle_event(PlayerEvent::MouseLeave);
-                self.check_redraw();
+                self.handle_player_event(PlayerEvent::MouseLeave);
             }
             WindowEvent::ModifiersChanged(new_modifiers) => {
                 self.modifiers = new_modifiers;
@@ -209,34 +231,31 @@ impl MainWindow {
                 let key = winit_input_to_ruffle_key_descriptor(&event);
                 match event.state {
                     ElementState::Pressed => {
-                        self.player.handle_event(PlayerEvent::KeyDown { key });
+                        self.handle_player_event(PlayerEvent::KeyDown { key });
                         if let Some(control_code) =
-                            winit_to_ruffle_text_control(&event, &self.modifiers)
+                            winit_to_ruffle_text_control(&event, self.modifiers)
                         {
-                            self.player
-                                .handle_event(PlayerEvent::TextControl { code: control_code });
+                            self.handle_player_event(PlayerEvent::TextControl {
+                                code: control_code,
+                            });
                         } else if let Some(text) = event.text {
                             for codepoint in text.chars() {
-                                self.player
-                                    .handle_event(PlayerEvent::TextInput { codepoint });
+                                self.handle_player_event(PlayerEvent::TextInput { codepoint });
                             }
                         }
                     }
                     ElementState::Released => {
-                        self.player.handle_event(PlayerEvent::KeyUp { key });
+                        self.handle_player_event(PlayerEvent::KeyUp { key });
                     }
                 };
-                self.check_redraw();
             }
             WindowEvent::Ime(ime) => match ime {
                 Ime::Enabled => {}
                 Ime::Preedit(text, cursor) => {
-                    self.player
-                        .handle_event(PlayerEvent::Ime(ImeEvent::Preedit(text, cursor)));
+                    self.handle_player_event(PlayerEvent::Ime(ImeEvent::Preedit(text, cursor)));
                 }
                 Ime::Commit(text) => {
-                    self.player
-                        .handle_event(PlayerEvent::Ime(ImeEvent::Commit(text)));
+                    self.handle_player_event(PlayerEvent::Ime(ImeEvent::Commit(text)));
                 }
                 Ime::Disabled => {}
             },
@@ -334,27 +353,27 @@ impl MainWindow {
         if let Some(mut player) = self.player.get() {
             player.set_viewport_dimensions(ViewportDimensions {
                 width: viewport_size.width,
-                height: viewport_size.height - height_offset as u32,
+                height: viewport_size.height - (height_offset * viewport_scale_factor) as u32,
                 scale_factor: viewport_scale_factor,
             });
         }
     }
 
     fn about_to_wait(&mut self, gilrs: Option<&mut Gilrs>) {
+        // When we don't have any more pending events, flush any pending mouse
+        // moves, so that they can get coalesced properly.
+        self.flush_mouse_move();
+
         if let Some(Event { event, .. }) = gilrs.and_then(|gilrs| gilrs.next_event()) {
             match event {
                 EventType::ButtonPressed(button, _) => {
                     if let Some(button) = gilrs_button_to_gamepad_button(button) {
-                        self.player
-                            .handle_event(PlayerEvent::GamepadButtonDown { button });
-                        self.check_redraw();
+                        self.handle_player_event(PlayerEvent::GamepadButtonDown { button });
                     }
                 }
                 EventType::ButtonReleased(button, _) => {
                     if let Some(button) = gilrs_button_to_gamepad_button(button) {
-                        self.player
-                            .handle_event(PlayerEvent::GamepadButtonUp { button });
-                        self.check_redraw();
+                        self.handle_player_event(PlayerEvent::GamepadButtonUp { button });
                     }
                 }
                 _ => {}
@@ -366,23 +385,51 @@ impl MainWindow {
         // We should look at changing our tick to happen somewhere else if we see any behavioural problems.
         if matches!(self.loaded, LoadingState::Loaded) {
             let new_time = Instant::now();
-            let dt = new_time.duration_since(self.time).as_nanos();
-            if dt > 0 {
+            let dt = FloatDuration::from_std(new_time.duration_since(self.time));
+            if dt.as_millis() > 0.0 {
                 self.time = new_time;
-                if let Some(mut player) = self.player.get() {
-                    player.tick(dt as f64 / 1_000_000.0);
-                    self.next_frame_time = Some(new_time + player.time_til_next_frame());
-                } else {
-                    self.next_frame_time = None;
-                }
-                self.check_redraw();
+                self.next_frame_time = self.player.get().map(|mut player| {
+                    player.tick(dt);
+                    new_time + player.time_til_next_frame()
+                });
             }
         }
+
+        self.render_movie_if_needed();
     }
 
-    fn check_redraw(&self) {
-        let player = self.player.get();
-        if player.map(|p| p.needs_render()).unwrap_or_default() || self.gui.needs_render() {
+    fn handle_player_event(&mut self, event: PlayerEvent) -> bool {
+        // Apply any pending mouse moves, so that the movie sees the latest
+        // position before e.g. a click.
+        self.flush_mouse_move();
+        let handled = self.player.handle_event(event);
+
+        // Handling an event may have made the movie need rendering (on demand).
+        self.render_movie_if_needed();
+        handled
+    }
+
+    fn flush_mouse_move(&mut self) {
+        if !std::mem::take(&mut self.mouse_move_pending) {
+            return;
+        }
+
+        let (x, y) = self.gui.window_to_movie_position(self.mouse_pos);
+        self.player.handle_event(PlayerEvent::MouseMove { x, y });
+        self.render_movie_if_needed();
+    }
+
+    fn render_movie_if_needed(&self) {
+        let mut player = self.player.get();
+        let player_needs_render = player.as_ref().is_some_and(|p| p.needs_render());
+        if player_needs_render
+            && !self.minimized
+            && !self.occluded
+            && let Some(player) = player.as_deref_mut()
+        {
+            player.render();
+        }
+        if player_needs_render || self.gui.needs_render() {
             self.gui.window().request_redraw();
         }
     }
@@ -390,16 +437,23 @@ impl MainWindow {
 
 pub struct App {
     main_window: Option<MainWindow>,
+    runtime: Option<tokio::runtime::Runtime>,
     gilrs: Option<Gilrs>,
     event_loop_proxy: EventLoopProxy<RuffleEvent>,
     preferences: GlobalPreferences,
     font_database: fontdb::Database,
 }
 
+/// Enters the tokio runtime context.
+/// This cannot be a method, as the borrow-checker would complain.
+macro_rules! enter_runtime {
+    ($this:expr) => {
+        let _guard = $this.runtime.as_ref().map(|runtime| runtime.enter());
+    };
+}
+
 impl App {
-    pub async fn new(
-        preferences: GlobalPreferences,
-    ) -> Result<(Self, EventLoop<RuffleEvent>), Error> {
+    pub fn new(preferences: GlobalPreferences) -> Result<(Self, EventLoop<RuffleEvent>), Error> {
         let event_loop = EventLoop::with_user_event().build()?;
 
         let mut font_database = fontdb::Database::default();
@@ -411,10 +465,12 @@ impl App {
             })
             .ok();
         let event_loop_proxy = event_loop.create_proxy();
+        let runtime = tokio::runtime::Runtime::new()?;
 
         Ok((
             Self {
                 main_window: None,
+                runtime: Some(runtime),
                 gilrs,
                 event_loop_proxy,
                 font_database,
@@ -427,6 +483,8 @@ impl App {
 
 impl ApplicationHandler<RuffleEvent> for App {
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
+        enter_runtime!(self);
+
         if cause == StartCause::Init {
             let movie_url = self.preferences.cli.movie_url.clone();
             let icon_bytes = include_bytes!("../assets/favicon-32.rgba");
@@ -497,7 +555,10 @@ impl ApplicationHandler<RuffleEvent> for App {
                 gui.create_movie(
                     &mut player,
                     LaunchOptions::from(&preferences),
-                    movie_url.clone(),
+                    ContentDescriptor {
+                        url: movie_url.clone(),
+                        root_content_path: None,
+                    },
                 );
             } else {
                 gui.show_open_dialog();
@@ -523,7 +584,9 @@ impl ApplicationHandler<RuffleEvent> for App {
                 start_fullscreen,
                 loaded,
                 minimized: false,
+                occluded: false,
                 mouse_pos: PhysicalPosition::new(0.0, 0.0),
+                mouse_move_pending: false,
                 modifiers: Modifiers::default(),
                 time: Instant::now(),
                 next_frame_time: None,
@@ -535,8 +598,10 @@ impl ApplicationHandler<RuffleEvent> for App {
     fn resumed(&mut self, _event_loop: &ActiveEventLoop) {}
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: RuffleEvent) {
+        enter_runtime!(self);
+
         match (&mut self.main_window, event) {
-            (Some(main_window), RuffleEvent::TaskPoll) => main_window.player.poll(),
+            (Some(main_window), RuffleEvent::TaskPoll(task)) => main_window.player.poll(task),
 
             (Some(main_window), RuffleEvent::OnMetadata(swf_header)) => {
                 main_window.on_metadata(swf_header)
@@ -548,24 +613,32 @@ impl ApplicationHandler<RuffleEvent> for App {
                 }
             }
 
-            (Some(main_window), RuffleEvent::BrowseAndOpen(options)) => {
+            (Some(main_window), RuffleEvent::BrowseAndOpen(options, open_type)) => {
                 let event_loop = main_window.event_loop_proxy.clone();
                 let picker = main_window.gui.file_picker();
                 tokio::spawn(async move {
-                    if let Some(url) = picker
-                        .pick_ruffle_file(None)
-                        .await
-                        .and_then(|p| Url::from_file_path(p).ok())
+                    let picked = match open_type {
+                        OpenType::File => {
+                            picker.pick_ruffle_file(None).await.map(|file| (file, None))
+                        }
+                        OpenType::Directory => picker
+                            .pick_ruffle_directory_and_content(None)
+                            .await
+                            .map(|(dir, file)| (file, Some(dir))),
+                    };
+
+                    if let Some(desc) =
+                        picked.and_then(|(file, dir)| ContentDescriptor::new_local(&file, dir))
                     {
-                        let _ = event_loop.send_event(RuffleEvent::Open(url, options));
+                        let _ = event_loop.send_event(RuffleEvent::Open(desc, options));
                     }
                 });
             }
 
-            (Some(main_window), RuffleEvent::Open(url, options)) => {
+            (Some(main_window), RuffleEvent::Open(desc, options)) => {
                 main_window
                     .gui
-                    .create_movie(&mut main_window.player, *options, url);
+                    .create_movie(&mut main_window.player, *options, desc);
             }
 
             (Some(main_window), RuffleEvent::OpenDialog(descriptor)) => {
@@ -577,19 +650,23 @@ impl ApplicationHandler<RuffleEvent> for App {
                 main_window.gui.close_movie(&mut main_window.player);
             }
 
+            (Some(main_window), RuffleEvent::ExportBundle) => {
+                main_window.gui.export_bundle();
+            }
+
             (Some(main_window), RuffleEvent::EnterFullScreen) => {
-                if let Some(mut player) = main_window.player.get() {
-                    if player.is_playing() {
-                        player.set_fullscreen(true);
-                    }
+                if let Some(mut player) = main_window.player.get()
+                    && player.is_playing()
+                {
+                    player.set_fullscreen(true);
                 }
             }
 
             (Some(main_window), RuffleEvent::ExitFullScreen) => {
-                if let Some(mut player) = main_window.player.get() {
-                    if player.is_playing() {
-                        player.set_fullscreen(false);
-                    }
+                if let Some(mut player) = main_window.player.get()
+                    && player.is_playing()
+                {
+                    player.set_fullscreen(false);
                 }
             }
 
@@ -634,12 +711,16 @@ impl ApplicationHandler<RuffleEvent> for App {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        enter_runtime!(self);
+
         if let Some(main_window) = &mut self.main_window {
             main_window.window_event(event_loop, event);
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        enter_runtime!(self);
+
         if let Some(main_window) = &mut self.main_window {
             main_window.about_to_wait(self.gilrs.as_mut());
 
@@ -651,6 +732,21 @@ impl ApplicationHandler<RuffleEvent> for App {
             if let Some(next_frame_time) = main_window.next_frame_time {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(next_frame_time));
             }
+        }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // `MainWindow` needs a tokio context to properly drop.
+        {
+            enter_runtime!(self);
+            let _ = self.main_window.take();
+        }
+
+        // Manually stop the tokio runtime: this makes sure that any pending Player-bound futures
+        // are properly cancelled and put back on the winit event loop before it closes, preventing
+        // them from being dropped on the wrong thread and causing a panic.
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_timeout(std::time::Duration::from_secs(1));
         }
     }
 }

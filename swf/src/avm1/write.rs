@@ -2,71 +2,22 @@ use crate::avm1::opcode::OpCode;
 use crate::avm1::types::*;
 use crate::string::SwfStr;
 use crate::write::SwfWriteExt;
-use byteorder::{LittleEndian, WriteBytesExt};
-use std::io::{Result, Write};
+use std::io::{self, Result, Write};
 
 pub struct Writer<W: Write> {
     output: W,
-    #[allow(dead_code)]
-    version: u8,
 }
 
 impl<W: Write> SwfWriteExt for Writer<W> {
     #[inline]
-    fn write_u8(&mut self, n: u8) -> Result<()> {
-        self.output.write_u8(n)
-    }
-
-    #[inline]
-    fn write_u16(&mut self, n: u16) -> Result<()> {
-        self.output.write_u16::<LittleEndian>(n)
-    }
-
-    #[inline]
-    fn write_u32(&mut self, n: u32) -> Result<()> {
-        self.output.write_u32::<LittleEndian>(n)
-    }
-
-    #[inline]
-    fn write_u64(&mut self, n: u64) -> Result<()> {
-        self.output.write_u64::<LittleEndian>(n)
-    }
-
-    #[inline]
-    fn write_i8(&mut self, n: i8) -> Result<()> {
-        self.output.write_i8(n)
-    }
-
-    #[inline]
-    fn write_i16(&mut self, n: i16) -> Result<()> {
-        self.output.write_i16::<LittleEndian>(n)
-    }
-
-    #[inline]
-    fn write_i32(&mut self, n: i32) -> Result<()> {
-        self.output.write_i32::<LittleEndian>(n)
-    }
-
-    #[inline]
-    fn write_f32(&mut self, n: f32) -> Result<()> {
-        self.output.write_f32::<LittleEndian>(n)
-    }
-
-    #[inline]
-    fn write_f64(&mut self, n: f64) -> Result<()> {
-        self.output.write_f64::<LittleEndian>(n)
-    }
-
-    #[inline]
-    fn write_string(&mut self, s: &'_ SwfStr) -> Result<()> {
-        self.output.write_all(s.as_bytes())?;
-        self.write_u8(0)
+    fn as_writer(&mut self) -> &mut impl Write {
+        &mut self.output
     }
 }
 
 impl<W: Write> Writer<W> {
-    pub fn new(output: W, version: u8) -> Self {
-        Self { output, version }
+    pub fn new(output: W) -> Self {
+        Self { output }
     }
 
     #[inline]
@@ -94,7 +45,7 @@ impl<W: Write> Writer<W> {
             Action::CastOp => self.write_small_action(OpCode::CastOp),
             Action::CharToAscii => self.write_small_action(OpCode::CharToAscii),
             Action::CloneSprite => self.write_small_action(OpCode::CloneSprite),
-            Action::ConstantPool(action) => self.write_constant_pool(action),
+            Action::ConstantPool(action) => self.write_constant_pool_raw(action),
             Action::Decrement => self.write_small_action(OpCode::Decrement),
             Action::DefineFunction(action) => self.write_define_function(action),
             Action::DefineFunction2(action) => self.write_define_function_2(action),
@@ -114,19 +65,19 @@ impl<W: Write> Writer<W> {
             Action::GetProperty => self.write_small_action(OpCode::GetProperty),
             Action::GetTime => self.write_small_action(OpCode::GetTime),
             Action::GetUrl(action) => self.write_get_url(action),
-            Action::GetUrl2(action) => self.write_get_url_2(action),
+            Action::GetUrl2(action) => self.write_get_url_2(*action),
             Action::GetVariable => self.write_small_action(OpCode::GetVariable),
-            Action::GotoFrame(action) => self.write_goto_frame(action),
-            Action::GotoFrame2(action) => self.write_goto_frame_2(action),
+            Action::GotoFrame(action) => self.write_goto_frame(*action),
+            Action::GotoFrame2(action) => self.write_goto_frame_2(*action),
             Action::GotoLabel(action) => self.write_goto_label(action),
             Action::Greater => self.write_small_action(OpCode::Greater),
-            Action::If(action) => self.write_if(action),
+            Action::If(action) => self.write_if(*action),
             Action::ImplementsOp => self.write_small_action(OpCode::ImplementsOp),
             Action::Increment => self.write_small_action(OpCode::Increment),
             Action::InitArray => self.write_small_action(OpCode::InitArray),
             Action::InitObject => self.write_small_action(OpCode::InitObject),
             Action::InstanceOf => self.write_small_action(OpCode::InstanceOf),
-            Action::Jump(action) => self.write_jump(action),
+            Action::Jump(action) => self.write_jump(*action),
             Action::Less => self.write_small_action(OpCode::Less),
             Action::Less2 => self.write_small_action(OpCode::Less2),
             Action::MBAsciiToChar => self.write_small_action(OpCode::MBAsciiToChar),
@@ -143,7 +94,7 @@ impl<W: Write> Writer<W> {
             Action::Play => self.write_small_action(OpCode::Play),
             Action::Pop => self.write_small_action(OpCode::Pop),
             Action::PreviousFrame => self.write_small_action(OpCode::PreviousFrame),
-            Action::Push(action) => self.write_push(action),
+            Action::Push(action) => self.write_push_raw(action),
             Action::PushDuplicate => self.write_small_action(OpCode::PushDuplicate),
             Action::RandomNumber => self.write_small_action(OpCode::RandomNumber),
             Action::RemoveSprite => self.write_small_action(OpCode::RemoveSprite),
@@ -157,7 +108,7 @@ impl<W: Write> Writer<W> {
             Action::StartDrag => self.write_small_action(OpCode::StartDrag),
             Action::Stop => self.write_small_action(OpCode::Stop),
             Action::StopSounds => self.write_small_action(OpCode::StopSounds),
-            Action::StoreRegister(action) => self.write_store_register(action),
+            Action::StoreRegister(action) => self.write_store_register(*action),
             Action::StrictEquals => self.write_small_action(OpCode::StrictEquals),
             Action::StringAdd => self.write_small_action(OpCode::StringAdd),
             Action::StringEquals => self.write_small_action(OpCode::StringEquals),
@@ -175,8 +126,8 @@ impl<W: Write> Writer<W> {
             Action::Trace => self.write_small_action(OpCode::Trace),
             Action::Try(action) => self.write_try(action),
             Action::TypeOf => self.write_small_action(OpCode::TypeOf),
-            Action::WaitForFrame(action) => self.write_wait_for_frame(action),
-            Action::WaitForFrame2(action) => self.write_wait_for_frame_2(action),
+            Action::WaitForFrame(action) => self.write_wait_for_frame(*action),
+            Action::WaitForFrame2(action) => self.write_wait_for_frame_2(*action),
             Action::With(action) => self.write_with(action),
             Action::Unknown(action) => self.write_unknown(action),
         }
@@ -193,9 +144,22 @@ impl<W: Write> Writer<W> {
             "Opcodes less than 0x80 must have length 0"
         );
         if opcode >= 0x80 {
-            self.write_u16(length as u16)?;
+            self.write_u16_len(length, "action length")?;
         }
         Ok(())
+    }
+
+    /// Writes a length or count field, failing if it does not fit in 16 bits.
+    ///
+    /// `what` describes the field in the error message.
+    fn write_u16_len(&mut self, len: usize, what: &str) -> Result<()> {
+        let len = u16::try_from(len).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{what} {len} does not fit in 16 bits"),
+            )
+        })?;
+        self.write_u16(len)
     }
 
     /// Writes an action that has no payload.
@@ -203,11 +167,21 @@ impl<W: Write> Writer<W> {
         self.write_action_header(opcode, 0)
     }
 
-    fn write_constant_pool(&mut self, action: &ConstantPool) -> Result<()> {
-        let len = 2 + action.strings.iter().map(|c| c.len() + 1).sum::<usize>();
+    fn write_constant_pool_raw(&mut self, action: &ConstantPoolStrings) -> Result<()> {
+        use crate::extensions::ReadSwfExt;
+
+        let raw = action.inner.as_slice();
+        self.write_action_header(OpCode::ConstantPool, raw.len() + 2)?;
+        self.write_u16(action.count)?;
+        self.output.write_all(raw)?;
+        Ok(())
+    }
+
+    pub fn write_constant_pool(&mut self, strings: &[&SwfStr]) -> Result<()> {
+        let len = 2 + strings.iter().map(|c| c.len() + 1).sum::<usize>();
         self.write_action_header(OpCode::ConstantPool, len)?;
-        self.write_u16(action.strings.len() as u16)?;
-        for string in &action.strings {
+        self.write_u16_len(strings.len(), "constant pool size")?;
+        for string in strings {
             self.write_string(string)?;
         }
         Ok(())
@@ -223,11 +197,11 @@ impl<W: Write> Writer<W> {
             + 2;
         self.write_action_header(OpCode::DefineFunction, len)?;
         self.write_string(action.name)?;
-        self.write_u16(action.params.len() as u16)?;
+        self.write_u16_len(action.params.len(), "function parameter count")?;
         for param in &action.params {
             self.write_string(param)?;
         }
-        self.write_u16(action.actions.len() as u16)?;
+        self.write_u16_len(action.actions.len(), "function body length")?;
         self.output.write_all(action.actions)?;
         Ok(())
     }
@@ -244,14 +218,14 @@ impl<W: Write> Writer<W> {
             + 4;
         self.write_action_header(OpCode::DefineFunction2, len)?;
         self.write_string(action.name)?;
-        self.write_u16(action.params.len() as u16)?;
+        self.write_u16_len(action.params.len(), "function parameter count")?;
         self.write_u8(action.register_count)?;
         self.write_u16(action.flags.bits())?;
         for param in &action.params {
             self.write_u8(param.register_index.map(|n| n.get()).unwrap_or_default())?;
             self.write_string(param.name)?;
         }
-        self.write_u16(action.actions.len() as u16)?;
+        self.write_u16_len(action.actions.len(), "function body length")?;
         self.output.write_all(action.actions)?;
         Ok(())
     }
@@ -263,26 +237,26 @@ impl<W: Write> Writer<W> {
         Ok(())
     }
 
-    fn write_get_url_2(&mut self, action: &GetUrl2) -> Result<()> {
+    fn write_get_url_2(&mut self, action: GetUrl2) -> Result<()> {
         self.write_action_header(OpCode::GetUrl2, 1)?;
         self.write_u8(action.0.bits())?;
         Ok(())
     }
 
-    fn write_goto_frame(&mut self, action: &GotoFrame) -> Result<()> {
+    fn write_goto_frame(&mut self, action: GotoFrame) -> Result<()> {
         self.write_action_header(OpCode::GotoFrame, 2)?;
         self.write_u16(action.frame)?;
         Ok(())
     }
 
-    fn write_goto_frame_2(&mut self, action: &GotoFrame2) -> Result<()> {
+    fn write_goto_frame_2(&mut self, action: GotoFrame2) -> Result<()> {
         if action.scene_offset != 0 {
             self.write_action_header(OpCode::GotoFrame2, 3)?;
-            self.write_u8(if action.set_playing { 0b11 } else { 0b01 })?;
+            self.write_u8(if action.set_playing { 0b11 } else { 0b10 })?;
             self.write_u16(action.scene_offset)?;
         } else {
             self.write_action_header(OpCode::GotoFrame2, 1)?;
-            self.write_u8(if action.set_playing { 0b10 } else { 0b00 })?;
+            self.write_u8(if action.set_playing { 0b01 } else { 0b00 })?;
         }
         Ok(())
     }
@@ -293,21 +267,27 @@ impl<W: Write> Writer<W> {
         Ok(())
     }
 
-    fn write_if(&mut self, action: &If) -> Result<()> {
+    fn write_if(&mut self, action: If) -> Result<()> {
         self.write_action_header(OpCode::If, 2)?;
         self.write_i16(action.offset)?;
         Ok(())
     }
 
-    fn write_jump(&mut self, action: &Jump) -> Result<()> {
+    fn write_jump(&mut self, action: Jump) -> Result<()> {
         self.write_action_header(OpCode::Jump, 2)?;
         self.write_i16(action.offset)?;
         Ok(())
     }
 
-    fn write_push(&mut self, action: &Push) -> Result<()> {
-        let len = action
-            .values
+    fn write_push_raw(&mut self, action: &PushValues) -> Result<()> {
+        let raw = action.as_strict_slice();
+        self.write_action_header(OpCode::Push, raw.len())?;
+        self.output.write_all(raw)?;
+        Ok(())
+    }
+
+    pub fn write_push(&mut self, values: &[Value]) -> Result<()> {
+        let len = values
             .iter()
             .map(|v| match *v {
                 Value::Str(string) => string.len() + 2,
@@ -315,17 +295,14 @@ impl<W: Write> Writer<W> {
                 Value::Register(_) | Value::Bool(_) => 2,
                 Value::Double(_) => 9,
                 Value::Float(_) | Value::Int(_) => 5,
-                Value::ConstantPool(v) => {
-                    if v < 256 {
-                        2
-                    } else {
-                        3
-                    }
-                }
+                Value::ConstantPool(v) if v < 256 => 2,
+                Value::ConstantPool(_) => 3,
+                Value::Invalid { .. } => 1,
             })
             .sum();
+
         self.write_action_header(OpCode::Push, len)?;
-        for value in &action.values {
+        for value in values {
             self.write_push_value(value)?;
         }
         Ok(())
@@ -363,15 +340,15 @@ impl<W: Write> Writer<W> {
                 self.write_u8(7)?;
                 self.write_i32(v)?;
             }
-            Value::ConstantPool(v) => {
-                if v < 256 {
-                    self.write_u8(8)?;
-                    self.write_u8(v as u8)?;
-                } else {
-                    self.write_u8(9)?;
-                    self.write_u16(v)?;
-                }
+            Value::ConstantPool(v) if v < 256 => {
+                self.write_u8(8)?;
+                self.write_u8(v as u8)?;
             }
+            Value::ConstantPool(v) => {
+                self.write_u8(9)?;
+                self.write_u16(v)?;
+            }
+            Value::Invalid { kind } => self.write_u8(kind)?,
         };
         Ok(())
     }
@@ -382,7 +359,7 @@ impl<W: Write> Writer<W> {
         Ok(())
     }
 
-    fn write_store_register(&mut self, action: &StoreRegister) -> Result<()> {
+    fn write_store_register(&mut self, action: StoreRegister) -> Result<()> {
         self.write_action_header(OpCode::StoreRegister, 1)?;
         self.write_u8(action.register)?;
         Ok(())
@@ -406,18 +383,18 @@ impl<W: Write> Writer<W> {
         self.write_u8(flags.bits())?;
 
         let try_size = action.try_body.len();
-        self.write_u16(try_size as u16)?;
+        self.write_u16_len(try_size, "try body length")?;
 
         let catch_size = action
             .catch_body
             .as_ref()
             .map_or(0, |(_, catch_body)| catch_body.len());
-        self.write_u16(catch_size as u16)?;
+        self.write_u16_len(catch_size, "catch body length")?;
 
         let finally_size = action
             .finally_body
             .map_or(0, |finally_body| finally_body.len());
-        self.write_u16(finally_size as u16)?;
+        self.write_u16_len(finally_size, "finally body length")?;
 
         match action.catch_body {
             Some((CatchVar::Var(name), _)) => self.write_string(name)?,
@@ -437,14 +414,14 @@ impl<W: Write> Writer<W> {
         Ok(())
     }
 
-    fn write_wait_for_frame(&mut self, action: &WaitForFrame) -> Result<()> {
+    fn write_wait_for_frame(&mut self, action: WaitForFrame) -> Result<()> {
         self.write_action_header(OpCode::WaitForFrame, 3)?;
         self.write_u16(action.frame)?;
         self.write_u8(action.num_actions_to_skip)?;
         Ok(())
     }
 
-    fn write_wait_for_frame_2(&mut self, action: &WaitForFrame2) -> Result<()> {
+    fn write_wait_for_frame_2(&mut self, action: WaitForFrame2) -> Result<()> {
         self.write_action_header(OpCode::WaitForFrame2, 1)?;
         self.write_u8(action.num_actions_to_skip)?;
         Ok(())
@@ -452,7 +429,7 @@ impl<W: Write> Writer<W> {
 
     fn write_with(&mut self, action: &With) -> Result<()> {
         self.write_action_header(OpCode::With, 2)?;
-        self.write_u16(action.actions.len() as u16)?;
+        self.write_u16_len(action.actions.len(), "with body length")?;
         self.output.write_all(action.actions)?;
         Ok(())
     }
@@ -471,9 +448,9 @@ mod tests {
 
     #[test]
     fn write_action() {
-        for (swf_version, action, expected_bytes) in test_data::avm1_tests() {
+        for (_swf_version, action, expected_bytes) in test_data::avm1_tests() {
             let mut written_bytes = Vec::new();
-            Writer::new(&mut written_bytes, swf_version)
+            Writer::new(&mut written_bytes)
                 .write_action(&action)
                 .unwrap();
             assert_eq!(
@@ -481,5 +458,160 @@ mod tests {
                 "Error writing action.\nTag:\n{action:?}\n\nWrote:\n{written_bytes:?}\n\nExpected:\n{expected_bytes:?}",
             );
         }
+    }
+
+    #[test]
+    fn write_push() {
+        for (_swf_version, values, expected_bytes) in test_data::avm1_push_tests() {
+            let mut written_bytes = Vec::new();
+            Writer::new(&mut written_bytes).write_push(&values).unwrap();
+            assert_eq!(
+                written_bytes, expected_bytes,
+                "Error writing push values.\nTag:\nPush({values:?})\n\nWrote:\n{written_bytes:?}\n\nExpected:\n{expected_bytes:?}",
+            );
+        }
+    }
+
+    fn write(action: &Action) -> Result<Vec<u8>> {
+        let mut written_bytes = Vec::new();
+        Writer::new(&mut written_bytes).write_action(action)?;
+        Ok(written_bytes)
+    }
+
+    fn assert_action_too_long(action: &Action, expected_message: &str) {
+        let err = write(action).expect_err("writing an oversized action should fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(err.to_string(), expected_message);
+    }
+
+    #[test]
+    fn write_action_max_length() {
+        let data = vec![0; u16::MAX as usize];
+        let bytes = write(&Action::Unknown(Unknown {
+            opcode: 0x80,
+            data: &data,
+        }))
+        .unwrap();
+        assert_eq!(bytes[..3], [0x80, 0xFF, 0xFF]);
+        assert_eq!(bytes.len(), 3 + u16::MAX as usize);
+    }
+
+    #[test]
+    fn write_action_too_long() {
+        let data = vec![0; u16::MAX as usize + 1];
+        assert_action_too_long(
+            &Action::Unknown(Unknown {
+                opcode: 0x80,
+                data: &data,
+            }),
+            "action length 65536 does not fit in 16 bits",
+        );
+    }
+
+    #[test]
+    fn write_push_too_long() {
+        let mut written_bytes = Vec::new();
+        let mut writer = Writer::new(&mut written_bytes);
+
+        let string = "a".repeat(u16::MAX as usize - 1);
+
+        let err = writer
+            .write_push(&[Value::Str(string.as_str().into())])
+            .expect_err("writing an oversized action should fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            err.to_string(),
+            "action length 65536 does not fit in 16 bits"
+        );
+    }
+
+    #[test]
+    fn write_constant_pool_too_long() {
+        let mut written_bytes = Vec::new();
+        let mut writer = Writer::new(&mut written_bytes);
+
+        let strings = vec!["".into(); u16::MAX as usize - 1];
+        let err = writer
+            .write_constant_pool(&strings)
+            .expect_err("writing an oversized action should fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            err.to_string(),
+            "action length 65536 does not fit in 16 bits"
+        );
+    }
+
+    #[test]
+    fn write_define_function_body_too_long() {
+        let actions = vec![0; u16::MAX as usize + 1];
+        assert_action_too_long(
+            &Action::DefineFunction(DefineFunction {
+                name: "".into(),
+                params: vec![],
+                actions: &actions,
+            }),
+            "function body length 65536 does not fit in 16 bits",
+        );
+    }
+
+    #[test]
+    fn write_define_function_2_body_too_long() {
+        let actions = vec![0; u16::MAX as usize + 1];
+        assert_action_too_long(
+            &Action::DefineFunction2(DefineFunction2 {
+                name: "".into(),
+                register_count: 0,
+                params: vec![],
+                flags: FunctionFlags::empty(),
+                actions: &actions,
+            }),
+            "function body length 65536 does not fit in 16 bits",
+        );
+    }
+
+    #[test]
+    fn write_try_bodies_too_long() {
+        let body = vec![0; u16::MAX as usize + 1];
+        assert_action_too_long(
+            &Action::Try(Try {
+                try_body: &body,
+                catch_body: None,
+                finally_body: None,
+            }),
+            "try body length 65536 does not fit in 16 bits",
+        );
+        assert_action_too_long(
+            &Action::Try(Try {
+                try_body: &[],
+                catch_body: Some((CatchVar::Register(0), &body)),
+                finally_body: None,
+            }),
+            "catch body length 65536 does not fit in 16 bits",
+        );
+        assert_action_too_long(
+            &Action::Try(Try {
+                try_body: &[],
+                catch_body: None,
+                finally_body: Some(&body),
+            }),
+            "finally body length 65536 does not fit in 16 bits",
+        );
+    }
+
+    #[test]
+    fn write_with_max_length() {
+        let actions = vec![0; u16::MAX as usize];
+        let bytes = write(&Action::With(With { actions: &actions })).unwrap();
+        assert_eq!(bytes[..5], [0x94, 0x02, 0x00, 0xFF, 0xFF]);
+        assert_eq!(bytes.len(), 5 + u16::MAX as usize);
+    }
+
+    #[test]
+    fn write_with_body_too_long() {
+        let actions = vec![0; u16::MAX as usize + 1];
+        assert_action_too_long(
+            &Action::With(With { actions: &actions }),
+            "with body length 65536 does not fit in 16 bits",
+        );
     }
 }

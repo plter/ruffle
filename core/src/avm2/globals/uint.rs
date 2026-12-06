@@ -1,16 +1,17 @@
 //! `uint` impl
 
-use crate::avm2::activation::Activation;
-use crate::avm2::value::Value;
 use crate::avm2::Error;
+use crate::avm2::activation::Activation;
+use crate::avm2::function::FunctionArgs;
+use crate::avm2::parameters::ParametersExt;
+use crate::avm2::value::Value;
 
 pub fn uint_constructor<'gc>(
     activation: &mut Activation<'_, 'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let uint_value = args
-        .get(0)
-        .copied()
+        .get_optional(0)
         .unwrap_or(Value::Integer(0))
         .coerce_to_u32(activation)?;
 
@@ -20,11 +21,10 @@ pub fn uint_constructor<'gc>(
 pub fn call_handler<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     Ok(args
-        .get(0)
-        .cloned()
+        .get_optional(0)
         .unwrap_or(Value::Integer(0))
         .coerce_to_u32(activation)?
         .into())
@@ -35,7 +35,7 @@ pub fn call_handler<'gc>(
 pub fn to_exponential<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     unreachable!()
 }
@@ -43,7 +43,7 @@ pub fn to_exponential<'gc>(
 pub fn to_fixed<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     unreachable!()
 }
@@ -51,7 +51,7 @@ pub fn to_fixed<'gc>(
 pub fn to_precision<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     unreachable!()
 }
@@ -59,7 +59,7 @@ pub fn to_precision<'gc>(
 pub fn to_string<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     unreachable!()
 }
@@ -67,7 +67,7 @@ pub fn to_string<'gc>(
 pub fn value_of<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     unreachable!()
 }

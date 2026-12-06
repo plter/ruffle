@@ -1,24 +1,91 @@
-use crate::avm2::error::{make_error_1010, make_error_1085, make_error_1118, type_error};
+use crate::avm2::error::{
+    XmlErrorCode, make_error_1010, make_error_1085, make_error_1088, make_error_1098,
+    make_error_1104, make_error_1118, make_unknown_ns_error, make_xml_error,
+};
+use crate::avm2::function::FunctionArgs;
+use crate::avm2::multiname::NamespaceSet;
 use crate::avm2::object::{E4XOrXml, FunctionObject, NamespaceObject};
-use crate::avm2::{Activation, Error, Multiname, TObject, Value};
+use crate::avm2::{Activation, Error, Multiname, Namespace, Value};
 use crate::string::{AvmString, StringContext, WStr, WString};
-use crate::xml::custom_unescape;
 
-use gc_arena::{Collect, GcCell, Mutation};
+use gc_arena::barrier::unlock;
+use gc_arena::{
+    Collect, Gc, Mutation,
+    lock::{Lock, RefLock},
+};
 
 use quick_xml::{
-    errors::{IllFormedError, SyntaxError as XmlSyntaxError},
-    events::{attributes::AttrError as XmlAttrError, BytesStart, Event},
-    name::ResolveResult,
     Error as XmlError, NsReader,
+    errors::{IllFormedError, SyntaxError as XmlSyntaxError},
+    events::{BytesStart, Event, attributes::AttrError as XmlAttrError},
+    name::ResolveResult,
 };
+use ruffle_common::xml::{CoalescedEvent, TextCoalescer, avm2_unescape};
 use ruffle_macros::istr;
 
 use std::cell::{Ref, RefMut};
 use std::fmt::{self, Debug};
 
 mod is_xml_name;
-mod iterators;
+
+/// Gets the E4X namespace for a Multiname, using the default XML namespace
+/// from the current activation if no explicit namespace is specified.
+pub fn namespace_for_multiname<'gc>(
+    name: &Multiname<'gc>,
+    activation: &mut Activation<'_, 'gc>,
+) -> Option<E4XNamespace<'gc>> {
+    if let Some(uri) = name.explicit_namespace() {
+        Some(E4XNamespace::new_uri(uri))
+    } else if let Some(uri) = activation.default_xml_namespace() {
+        Some(E4XNamespace::new_uri(uri))
+    } else {
+        None
+    }
+}
+
+pub fn handle_input_multiname<'gc>(
+    name: Multiname<'gc>,
+    activation: &mut Activation<'_, 'gc>,
+) -> Multiname<'gc> {
+    // Special case to handle code like: xml["@attr"]
+    // FIXME: Figure out the exact semantics.
+    // NOTE: It is very important the code within the if-statement is not run
+    // when the passed name has the Any namespace. Otherwise, we run the risk of
+    // creating a NamespaceSet::Multiple with an Any namespace in it.
+    if !name.has_explicit_namespace()
+        && !name.is_attribute()
+        && !name.is_any_name()
+        && !name.is_any_namespace()
+        && let Some(mut new_name) = name
+            .local_name()
+            .map(|name| string_to_multiname(activation, name))
+    {
+        // If there's a default XML namespace, use it exclusively for property access.
+        // Otherwise, copy the namespaces from the previous name and include public.
+        if !new_name.is_any_namespace() {
+            if let Some(uri) = activation.default_xml_namespace() {
+                let ns = Namespace::package(
+                    uri,
+                    activation.avm2().root_api_version,
+                    activation.strings(),
+                );
+                new_name.set_ns(NamespaceSet::single(ns));
+            } else {
+                let mut ns = name.namespace_set().to_vec();
+
+                if !name.contains_public_unnamed_namespace() {
+                    ns.push(activation.avm2().namespaces.public_all());
+                }
+
+                new_name.set_ns(NamespaceSet::new(ns, activation.gc()));
+            }
+        }
+
+        return new_name;
+    }
+
+    name
+}
 
 pub use is_xml_name::is_xml_name;
 
@@ -26,74 +93,26 @@ pub use is_xml_name::is_xml_name;
 /// This wrapped by XMLObject when necessary (see `E4XOrXml`)
 #[derive(Copy, Clone, Collect, Debug)]
 #[collect(no_drop)]
-pub struct E4XNode<'gc>(GcCell<'gc, E4XNodeData<'gc>>);
+pub struct E4XNode<'gc>(Gc<'gc, E4XNodeData<'gc>>);
 
 #[derive(Collect)]
 #[collect(no_drop)]
 pub struct E4XNodeData<'gc> {
-    parent: Option<E4XNode<'gc>>,
-    namespace: Option<Box<E4XNamespace<'gc>>>,
-    local_name: Option<AvmString<'gc>>,
-    kind: E4XNodeKind<'gc>,
-    notification: Option<FunctionObject<'gc>>,
+    parent: Lock<Option<E4XNode<'gc>>>,
+    namespace: Lock<Option<E4XNamespace<'gc>>>,
+    local_name: Lock<Option<AvmString<'gc>>>,
+    kind: RefLock<E4XNodeKind<'gc>>,
+    notification: Lock<Option<FunctionObject<'gc>>>,
 }
 
 impl Debug for E4XNodeData<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("E4XNodeData")
             // Don't print the actual parent, to avoid infinite recursion
-            .field("parent", &self.parent.is_some())
-            .field("local_name", &self.local_name)
-            .field("kind", &self.kind)
+            .field("parent", &self.parent.get().is_some())
+            .field("local_name", &self.local_name.get())
+            .field("kind", &self.kind.borrow())
             .finish()
-    }
-}
-
-fn make_xml_error<'gc>(activation: &mut Activation<'_, 'gc>, err: XmlError) -> Error<'gc> {
-    let error = match err {
-        XmlError::InvalidAttr(XmlAttrError::Duplicated(_, _)) => type_error(
-            activation,
-            "Error #1104: Attribute was already specified for element.",
-            1104,
-        ),
-
-        XmlError::Syntax(syntax_error) => match syntax_error {
-            XmlSyntaxError::UnclosedCData => type_error(
-                activation,
-                "Error #1091: XML parser failure: Unterminated CDATA section.",
-                1091,
-            ),
-            XmlSyntaxError::UnclosedDoctype => type_error(
-                activation,
-                "Error #1093: XML parser failure: Unterminated DOCTYPE declaration.",
-                1093,
-            ),
-            XmlSyntaxError::UnclosedComment => type_error(
-                activation,
-                "Error #1094: XML parser failure: Unterminated comment.",
-                1094,
-            ),
-            XmlSyntaxError::UnclosedPIOrXmlDecl => type_error(
-                activation,
-                "Error #1097: XML parser failure: Unterminated processing instruction.",
-                1097,
-            ),
-            _ => type_error(
-                activation,
-                "Error #1090: XML parser failure: element is malformed.",
-                1090,
-            ),
-        },
-        _ => type_error(
-            activation,
-            "Error #1090: XML parser failure: element is malformed.",
-            1090,
-        ),
-    };
-
-    match error {
-        Ok(err) => Error::AvmError(err),
-        Err(err) => err,
     }
 }
 
@@ -122,22 +141,38 @@ impl<'gc> E4XNamespace<'gc> {
         &self,
         activation: &mut Activation<'_, 'gc>,
     ) -> Result<NamespaceObject<'gc>, Error<'gc>> {
-        let args = if let Some(prefix) = self.prefix {
-            vec![prefix.into(), self.uri.into()]
-        } else {
-            vec![self.uri.into()]
-        };
-        let obj = activation
-            .avm2()
-            .classes()
-            .namespace
-            .construct(activation, &args)?;
+        let api_version = activation.avm2().root_api_version;
+        let namespace = Namespace::package(self.uri, api_version, activation.strings());
 
-        Ok(obj
-            .as_object()
-            .unwrap()
-            .as_namespace_object()
-            .expect("just constructed a namespace"))
+        let prefix = if let Some(prefix) = self.prefix {
+            // The only allowed prefix if the uri is empty is the literal empty string
+            // TODO - This logic is copied from the `Namespace` constructor, but
+            // is this true for XML? Seems like Flash prevents this situation
+            // from happening during XML parsing.
+            if self.uri.is_empty() && !prefix.is_empty() {
+                return Err(make_error_1098(activation, prefix));
+            }
+
+            if !prefix.is_empty() && !is_xml_name(prefix) {
+                None
+            } else {
+                Some(prefix)
+            }
+        } else {
+            // `self.prefix` is `None`; if the URI is empty the prefix must be
+            // the empty string.
+            // TODO - See comment above, does Flash allow for this scenario
+            // to happen in parsed XML?
+            if self.uri.is_empty() {
+                Some(istr!(""))
+            } else {
+                None
+            }
+        };
+
+        Ok(NamespaceObject::from_ns_and_prefix(
+            activation, namespace, prefix,
+        ))
     }
 }
 
@@ -158,31 +193,31 @@ pub enum E4XNodeKind<'gc> {
 
 impl<'gc> E4XNode<'gc> {
     pub fn dummy(mc: &Mutation<'gc>) -> Self {
-        E4XNode(GcCell::new(
+        E4XNode(Gc::new(
             mc,
             E4XNodeData {
-                parent: None,
-                namespace: None,
-                local_name: None,
-                kind: E4XNodeKind::Element {
+                parent: Lock::new(None),
+                namespace: Lock::new(None),
+                local_name: Lock::new(None),
+                kind: RefLock::new(E4XNodeKind::Element {
                     attributes: vec![],
                     children: vec![],
                     namespaces: vec![],
-                },
-                notification: None,
+                }),
+                notification: Lock::new(None),
             },
         ))
     }
 
     pub fn text(mc: &Mutation<'gc>, text: AvmString<'gc>, parent: Option<Self>) -> Self {
-        E4XNode(GcCell::new(
+        E4XNode(Gc::new(
             mc,
             E4XNodeData {
-                parent,
-                namespace: None,
-                local_name: None,
-                kind: E4XNodeKind::Text(text),
-                notification: None,
+                parent: Lock::new(parent),
+                namespace: Lock::new(None),
+                local_name: Lock::new(None),
+                kind: RefLock::new(E4XNodeKind::Text(text)),
+                notification: Lock::new(None),
             },
         ))
     }
@@ -193,18 +228,18 @@ impl<'gc> E4XNode<'gc> {
         name: AvmString<'gc>,
         parent: Option<Self>,
     ) -> Self {
-        E4XNode(GcCell::new(
+        E4XNode(Gc::new(
             mc,
             E4XNodeData {
-                parent,
-                namespace: namespace.map(Box::new),
-                local_name: Some(name),
-                kind: E4XNodeKind::Element {
+                parent: Lock::new(parent),
+                namespace: Lock::new(namespace),
+                local_name: Lock::new(Some(name)),
+                kind: RefLock::new(E4XNodeKind::Element {
                     attributes: vec![],
                     children: vec![],
                     namespaces: vec![],
-                },
-                notification: None,
+                }),
+                notification: Lock::new(None),
             },
         ))
     }
@@ -216,47 +251,44 @@ impl<'gc> E4XNode<'gc> {
         value: AvmString<'gc>,
         parent: Option<E4XNode<'gc>>,
     ) -> Self {
-        E4XNode(GcCell::new(
+        E4XNode(Gc::new(
             mc,
             E4XNodeData {
-                parent,
-                namespace: namespace.map(Box::new),
-                local_name: Some(name),
-                kind: E4XNodeKind::Attribute(value),
-                notification: None,
+                parent: Lock::new(parent),
+                namespace: Lock::new(namespace),
+                local_name: Lock::new(Some(name)),
+                kind: RefLock::new(E4XNodeKind::Attribute(value)),
+                notification: Lock::new(None),
             },
         ))
     }
 
     /// Returns true when the node is an attribute (E4XNodeKind::Attribute)
-    pub fn is_attribute(&self) -> bool {
-        matches!(self.0.read().kind, E4XNodeKind::Attribute(_))
+    pub fn is_attribute(self) -> bool {
+        matches!(&*self.kind(), E4XNodeKind::Attribute(_))
     }
 
     /// Returns true when the node is an element (E4XNodeKind::Element)
-    pub fn is_element(&self) -> bool {
-        matches!(self.0.read().kind, E4XNodeKind::Element { .. })
+    pub fn is_element(self) -> bool {
+        matches!(&*self.kind(), E4XNodeKind::Element { .. })
     }
 
     /// Returns true when the node is text (E4XNodeKind::Text or E4XNodeKind::CData)
-    pub fn is_text(&self) -> bool {
-        matches!(
-            self.0.read().kind,
-            E4XNodeKind::Text(_) | E4XNodeKind::CData(_)
-        )
+    pub fn is_text(self) -> bool {
+        matches!(&*self.kind(), E4XNodeKind::Text(_) | E4XNodeKind::CData(_))
     }
 
     /// Returns true when the node is a comment (E4XNodeKind::Comment)
-    pub fn is_comment(&self) -> bool {
-        matches!(self.0.read().kind, E4XNodeKind::Comment(_))
+    pub fn is_comment(self) -> bool {
+        matches!(&*self.kind(), E4XNodeKind::Comment(_))
     }
 
     /// Returns an iterator that yields ancestor nodes (including itself).
     pub fn ancestors(self) -> impl Iterator<Item = E4XNode<'gc>> {
-        iterators::AnscIter::for_node(self)
+        core::iter::successors(Some(self), |node| node.parent())
     }
 
-    pub fn equals(&self, other: &Self) -> bool {
+    pub fn equals(self, other: Self) -> bool {
         if self.local_name() != other.local_name() {
             return false;
         }
@@ -265,10 +297,7 @@ impl<'gc> E4XNode<'gc> {
             return false;
         }
 
-        let this = self.0.read();
-        let other = other.0.read();
-
-        match (&this.kind, &other.kind) {
+        match (&*self.kind(), &*other.kind()) {
             (
                 E4XNodeKind::Text(a) | E4XNodeKind::CData(a),
                 E4XNodeKind::Text(b) | E4XNodeKind::CData(b),
@@ -297,7 +326,7 @@ impl<'gc> E4XNode<'gc> {
 
                 // The attributes can be in a different order.
                 for attr_a in attributes_a {
-                    if !attributes_b.iter().any(|attr_b| attr_a.equals(attr_b)) {
+                    if !attributes_b.iter().any(|attr_b| attr_a.equals(*attr_b)) {
                         return false;
                     }
                 }
@@ -305,17 +334,15 @@ impl<'gc> E4XNode<'gc> {
                 children_a
                     .iter()
                     .zip(children_b.iter())
-                    .all(|(a, b)| a.equals(b))
+                    .all(|(a, b)| a.equals(*b))
             }
             _ => false,
         }
     }
 
     pub fn deep_copy(&self, mc: &Mutation<'gc>) -> Self {
-        let this = self.0.read();
-
         // TODO: FP actually respects ignoreComments and ignoreProcessingInstructions here.
-        let kind = match &this.kind {
+        let kind = match &*self.kind() {
             E4XNodeKind::Text(string) => E4XNodeKind::Text(*string),
             E4XNodeKind::CData(string) => E4XNodeKind::CData(*string),
             E4XNodeKind::Comment(string) => E4XNodeKind::Comment(*string),
@@ -334,14 +361,14 @@ impl<'gc> E4XNode<'gc> {
             },
         };
 
-        let node = E4XNode(GcCell::new(
+        let node = E4XNode(Gc::new(
             mc,
             E4XNodeData {
-                parent: None,
-                namespace: this.namespace.clone(),
-                local_name: this.local_name,
-                kind,
-                notification: None,
+                parent: Lock::new(None),
+                namespace: Lock::new(self.namespace()),
+                local_name: Lock::new(self.local_name()),
+                kind: RefLock::new(kind),
+                notification: Lock::new(None),
             },
         ));
 
@@ -349,16 +376,14 @@ impl<'gc> E4XNode<'gc> {
             attributes,
             children,
             ..
-        } = &mut node.0.write(mc).kind
+        } = &mut *node.kind_mut(mc)
         {
             for attr in attributes.iter_mut() {
-                let mut data = attr.0.write(mc);
-                data.parent = Some(node);
+                unlock!(Gc::write(mc, attr.0), E4XNodeData, parent).set(Some(node));
             }
 
             for child in children.iter_mut() {
-                let mut data = child.0.write(mc);
-                data.parent = Some(node);
+                unlock!(Gc::write(mc, child.0), E4XNodeData, parent).set(Some(node));
             }
         }
 
@@ -366,7 +391,7 @@ impl<'gc> E4XNode<'gc> {
     }
 
     /// Returns the amount of children in this node if this node is of Element kind, otherwise returns [None].
-    pub fn length(&self) -> Option<usize> {
+    pub fn length(self) -> Option<usize> {
         if let E4XNodeKind::Element { children, .. } = &*self.kind() {
             Some(children.len())
         } else {
@@ -376,7 +401,7 @@ impl<'gc> E4XNode<'gc> {
 
     /// Removes all matching children matching provided name, returns the first child removed along with its index (if any).
     pub fn remove_matching_children(
-        &self,
+        self,
         gc_context: &Mutation<'gc>,
         name: &Multiname<'gc>,
     ) -> Option<(usize, E4XNode<'gc>)> {
@@ -384,17 +409,39 @@ impl<'gc> E4XNode<'gc> {
             return None;
         };
 
-        let index = children
+        self.remove_matching_nodes(gc_context, children, name)
+    }
+
+    /// Removes all matching attributes matching provided name, returns the first attribute removed along with its index (if any).
+    pub fn remove_matching_attribute(
+        self,
+        gc_context: &Mutation<'gc>,
+        name: &Multiname<'gc>,
+    ) -> Option<(usize, E4XNode<'gc>)> {
+        let E4XNodeKind::Element { attributes, .. } = &mut *self.kind_mut(gc_context) else {
+            return None;
+        };
+
+        self.remove_matching_nodes(gc_context, attributes, name)
+    }
+
+    fn remove_matching_nodes(
+        self,
+        gc_context: &Mutation<'gc>,
+        nodes: &mut Vec<E4XNode<'gc>>,
+        name: &Multiname<'gc>,
+    ) -> Option<(usize, E4XNode<'gc>)> {
+        let index = nodes
             .iter()
             .position(|x| name.is_any_name() || x.matches_name(name));
 
         let val = if let Some(index) = index {
-            Some((index, children[index]))
+            Some((index, nodes[index]))
         } else {
             None
         };
 
-        children.retain(|x| {
+        nodes.retain(|x| {
             if name.is_any_name() || x.matches_name(name) {
                 // Remove parent.
                 x.set_parent(None, gc_context);
@@ -407,73 +454,56 @@ impl<'gc> E4XNode<'gc> {
         val
     }
 
-    pub fn insert_at(&self, gc_context: &Mutation<'gc>, index: usize, node: E4XNode<'gc>) {
+    pub fn insert_at(self, gc_context: &Mutation<'gc>, index: usize, node: E4XNode<'gc>) {
         let E4XNodeKind::Element { children, .. } = &mut *self.kind_mut(gc_context) else {
             return;
         };
 
-        node.set_parent(Some(*self), gc_context);
+        node.set_parent(Some(self), gc_context);
         children.insert(index, node);
     }
 
     pub fn remove_all_children(&self, gc_context: &Mutation<'gc>) {
-        let mut this = self.0.write(gc_context);
-        if let E4XNodeKind::Element { children, .. } = &mut this.kind {
-            for child in children.iter_mut() {
-                let mut child_data = child.0.write(gc_context);
-                child_data.parent = None;
+        let mut this_kind = self.kind_mut(gc_context);
+        if let E4XNodeKind::Element { children, .. } = &mut *this_kind {
+            for child in children.iter() {
+                unlock!(Gc::write(gc_context, child.0), E4XNodeData, parent).set(None);
             }
             children.clear()
         }
     }
 
-    pub fn remove_child(&self, gc_context: &Mutation<'gc>, child: &Self) {
-        let mut this = self.0.write(gc_context);
-        if let E4XNodeKind::Element { children, .. } = &mut this.kind {
-            children.retain(|c| !GcCell::ptr_eq(c.0, child.0));
+    pub fn remove_child(self, gc_context: &Mutation<'gc>, child: Self) {
+        let mut this_kind = self.kind_mut(gc_context);
+        if let E4XNodeKind::Element { children, .. } = &mut *this_kind {
+            children.retain(|c| !Gc::ptr_eq(c.0, child.0));
         }
+        child.set_parent(None, gc_context);
     }
 
-    pub fn remove_attribute(&self, gc_context: &Mutation<'gc>, attribute: &Self) {
-        let mut this = self.0.write(gc_context);
-        if let E4XNodeKind::Element { attributes, .. } = &mut this.kind {
-            attributes.retain(|a| !GcCell::ptr_eq(a.0, attribute.0));
+    pub fn remove_attribute(self, gc_context: &Mutation<'gc>, attribute: Self) {
+        let mut this_kind = self.kind_mut(gc_context);
+        if let E4XNodeKind::Element { attributes, .. } = &mut *this_kind {
+            attributes.retain(|a| !Gc::ptr_eq(a.0, attribute.0));
         }
+        attribute.set_parent(None, gc_context);
     }
 
-    pub fn append_child(&self, gc_context: &Mutation<'gc>, child: Self) -> Result<(), Error<'gc>> {
-        let mut this = self.0.write(gc_context);
-        let mut child_data = match child.0.try_write(gc_context) {
-            Ok(data) => data,
-            Err(_) => {
-                return Err(Error::RustError(
-                    format!(
-                        "Circular write in append_child with self={:?} child={:?}",
-                        self, child
-                    )
-                    .into(),
-                ))
-            }
-        };
+    /// Append a child to this node, which must be an Element node. This is an
+    /// internal function used only during building an XML tree during parsing.
+    fn append_child(&self, gc_context: &Mutation<'gc>, child: Self) {
+        unlock!(Gc::write(gc_context, child.0), E4XNodeData, parent).set(Some(*self));
 
-        child_data.parent = Some(*self);
-
-        match &mut this.kind {
+        let mut this_kind = self.kind_mut(gc_context);
+        match &mut *this_kind {
             E4XNodeKind::Element { children, .. } => {
                 children.push(child);
             }
-            _ => {
-                // FIXME - figure out exactly when appending is allowed in FP,
-                // and throw the proper AVM error.
-                return Err(Error::RustError(
-                    format!("Cannot append child {child:?} to node {:?}", this.kind).into(),
-                ));
-            }
+            _ => unreachable!("append_child must be called on an Element node"),
         }
-        Ok(())
     }
 
-    pub fn child_index(&self) -> Option<usize> {
+    pub fn child_index(self) -> Option<usize> {
         let parent = self.parent()?;
 
         if self.is_attribute() {
@@ -483,7 +513,7 @@ impl<'gc> E4XNode<'gc> {
         if let E4XNodeKind::Element { children, .. } = &*parent.kind() {
             let index = children
                 .iter()
-                .position(|child| E4XNode::ptr_eq(*child, *self))
+                .position(|child| E4XNode::ptr_eq(*child, self))
                 .unwrap();
             return Some(index);
         }
@@ -492,7 +522,7 @@ impl<'gc> E4XNode<'gc> {
     }
 
     // ECMA-357 9.1.1.4 [[DeleteByIndex]] (P)
-    pub fn delete_by_index(&self, index: usize, activation: &mut Activation<'_, 'gc>) {
+    pub fn delete_by_index(self, index: usize, activation: &mut Activation<'_, 'gc>) {
         let E4XNodeKind::Element { children, .. } = &mut *self.kind_mut(activation.gc()) else {
             return;
         };
@@ -509,7 +539,7 @@ impl<'gc> E4XNode<'gc> {
 
     // ECMA-357 9.1.1.11 [[Insert]] (P, V)
     pub fn insert(
-        &self,
+        self,
         index: usize,
         value: Value<'gc>,
         activation: &mut Activation<'_, 'gc>,
@@ -520,10 +550,10 @@ impl<'gc> E4XNode<'gc> {
         }
 
         // 4. If Type(V) is XML and (V is x or an ancestor of x) throw an Error exception
-        if let Some(xml) = value.as_object().and_then(|x| x.as_xml_object()) {
-            if self.ancestors().any(|x| E4XNode::ptr_eq(x, xml.node())) {
-                return Err(make_error_1118(activation));
-            }
+        if let Some(xml) = value.as_object().and_then(|x| x.as_xml_object())
+            && self.ancestors().any(|x| E4XNode::ptr_eq(x, xml.node()))
+        {
+            return Err(make_error_1118(activation));
         }
 
         // 10. If Type(V) is XMLList
@@ -536,7 +566,7 @@ impl<'gc> E4XNode<'gc> {
             for (child_index, child) in list.children().iter().enumerate() {
                 let child = child.node();
                 // 10.a.i. V[j].[[Parent]] = x
-                child.set_parent(Some(*self), activation.gc());
+                child.set_parent(Some(self), activation.gc());
                 // 10.a.ii. x[i + j] = V[j]
                 children.insert(index + child_index, child);
             }
@@ -556,7 +586,7 @@ impl<'gc> E4XNode<'gc> {
 
     // ECMA-357 9.1.1.12 [[Replace]] (P, V)
     pub fn replace(
-        &self,
+        self,
         index: usize,
         value: Value<'gc>,
         activation: &mut Activation<'_, 'gc>,
@@ -578,7 +608,7 @@ impl<'gc> E4XNode<'gc> {
             }
 
             // 5.b. Let V.[[Parent]] = x
-            xml.node().set_parent(Some(*self), activation.gc());
+            xml.node().set_parent(Some(self), activation.gc());
 
             let E4XNodeKind::Element { children, .. } = &mut *self.kind_mut(activation.gc()) else {
                 unreachable!("E4XNode should be of element kind");
@@ -611,7 +641,7 @@ impl<'gc> E4XNode<'gc> {
             // 7.a. Let s = ToString(V)
             let s: AvmString<'_> = value.coerce_to_string(activation)?;
             // 7.b. Create a new XML object t with t.[[Class]] = "text", t.[[Parent]] = x and t.[[Value]] = s
-            let text_node = E4XNode::text(activation.gc(), s, Some(*self));
+            let text_node = E4XNode::text(activation.gc(), s, Some(self));
 
             let E4XNodeKind::Element { children, .. } = &mut *self.kind_mut(activation.gc()) else {
                 unreachable!("E4XNode should be of element kind");
@@ -635,7 +665,7 @@ impl<'gc> E4XNode<'gc> {
     }
 
     // ECMA-357 9.1.1.6 [[HasProperty]] (P)
-    pub fn has_property(&self, name: &Multiname<'gc>) -> bool {
+    pub fn has_property(self, name: &Multiname<'gc>) -> bool {
         if !name.has_explicit_namespace() {
             if let Some(local_name) = name.local_name() {
                 // 1. If ToString(ToUint32(P)) == P
@@ -669,7 +699,7 @@ impl<'gc> E4XNode<'gc> {
     }
 
     // ECMA-357 13.4.4.26 XML.prototype.normalize ()
-    pub fn normalize(&self, mc: &Mutation<'gc>) {
+    pub fn normalize(self, mc: &Mutation<'gc>) {
         if let E4XNodeKind::Element { children, .. } = &mut *self.kind_mut(mc) {
             // 1. Let i = 0
             let mut index = 0;
@@ -759,10 +789,14 @@ impl<'gc> E4XNode<'gc> {
             Value::Null | Value::Undefined => istr!(""),
             // The docs claim that only String, Number or Boolean are accepted, but that's also a lie
             val => {
-                if let Some(obj) = val.as_object() {
-                    if obj.as_xml_object().is_some() || obj.as_xml_list_object().is_some() {
-                        value = val.call_public_property(istr!("toXMLString"), &[], activation)?;
-                    }
+                if let Some(obj) = val.as_object()
+                    && (obj.as_xml_object().is_some() || obj.as_xml_list_object().is_some())
+                {
+                    value = val.call_public_property(
+                        istr!("toXMLString"),
+                        FunctionArgs::empty(),
+                        activation,
+                    )?;
                 }
                 value.coerce_to_string(activation)?
             }
@@ -770,9 +804,15 @@ impl<'gc> E4XNode<'gc> {
 
         let data_utf8 = string.to_utf8_lossy();
         let mut parser = NsReader::from_str(&data_utf8);
+        // Flash has no limit on the number of namespace declarations per element.
+        parser
+            .resolver_mut()
+            .set_max_declarations_per_element(usize::MAX);
+        parser.config_mut().allow_dangling_amp = true;
         let mut open_tags: Vec<E4XNode<'gc>> = vec![];
 
         let mut top_level = vec![];
+        let mut text_coalescer = TextCoalescer::default();
 
         // This can't be a closure that captures these variables, because we need to modify them
         // outside of this body.
@@ -781,37 +821,14 @@ impl<'gc> E4XNode<'gc> {
             open_tags: &mut [E4XNode<'gc>],
             top_level: &mut Vec<E4XNode<'gc>>,
             activation: &mut Activation<'_, 'gc>,
-        ) -> Result<(), Error<'gc>> {
+        ) {
             if let Some(current_tag) = open_tags.last_mut() {
-                current_tag.append_child(activation.gc(), node)?;
+                current_tag.append_child(activation.gc(), node);
             }
 
             if open_tags.is_empty() {
                 top_level.push(node);
             }
-            Ok(())
-        }
-
-        // Inbuilt trim_ascii is behind an unstable feature
-        // So the method was moved out in order to use it for the time being
-        const fn trim_ascii(bytes: &[u8]) -> &[u8] {
-            let mut bytes = bytes;
-            while let [first, rest @ ..] = bytes {
-                if first.is_ascii_whitespace() {
-                    bytes = rest;
-                } else {
-                    break;
-                }
-            }
-            while let [rest @ .., last] = bytes {
-                if last.is_ascii_whitespace() {
-                    bytes = rest;
-                } else {
-                    break;
-                }
-            }
-
-            bytes
         }
 
         fn handle_text_cdata<'gc>(
@@ -821,80 +838,105 @@ impl<'gc> E4XNode<'gc> {
             top_level: &mut Vec<E4XNode<'gc>>,
             is_text: bool,
             activation: &mut Activation<'_, 'gc>,
-        ) -> Result<(), Error<'gc>> {
+        ) {
             let is_whitespace_char = |c: &u8| matches!(*c, b'\t' | b'\n' | b'\r' | b' ');
             let is_whitespace_text = text.iter().all(is_whitespace_char);
             if !(is_text && ignore_white && is_whitespace_text) {
                 let text = AvmString::new_utf8_bytes(
                     activation.gc(),
                     if is_text && ignore_white {
-                        trim_ascii(text)
+                        text.trim_ascii()
                     } else {
                         text
                     },
                 );
-                let node = E4XNode(GcCell::new(
+                let node = E4XNode(Gc::new(
                     activation.gc(),
                     E4XNodeData {
-                        parent: None,
-                        namespace: None,
-                        local_name: None,
-                        kind: if is_text {
+                        parent: Lock::new(None),
+                        namespace: Lock::new(None),
+                        local_name: Lock::new(None),
+                        kind: RefLock::new(if is_text {
                             E4XNodeKind::Text(text)
                         } else {
                             E4XNodeKind::CData(text)
-                        },
-                        notification: None,
+                        }),
+                        notification: Lock::new(None),
                     },
                 ));
-                push_childless_node(node, open_tags, top_level, activation)?;
+                push_childless_node(node, open_tags, top_level, activation);
             }
-            Ok(())
         }
 
         loop {
-            let event = match parser.read_event() {
-                Ok(event) => event,
+            let event = match text_coalescer.read_event(|| parser.read_event()) {
+                Ok(CoalescedEvent::Text(text)) => {
+                    handle_text_cdata(
+                        avm2_unescape(&text)
+                            .map_err(|_| {
+                                make_xml_error(activation, XmlErrorCode::ElementMalformed)
+                            })?
+                            .as_bytes(),
+                        ignore_white,
+                        &mut open_tags,
+                        &mut top_level,
+                        true,
+                        activation,
+                    );
+                    continue;
+                }
+                Ok(CoalescedEvent::Event(event)) => event,
                 Err(XmlError::IllFormed(IllFormedError::MismatchedEndTag { expected, found })) => {
                     // We must accept </a/>, </a />, and </a b="c">
                     // TODO: Reject </a bc>, </a//>, <a //> etc.
-                    if let Some(rest) = found.strip_prefix(&expected) {
-                        if rest.starts_with([' ', '\t', '/']) {
-                            let node = open_tags.pop().unwrap();
-                            if open_tags.is_empty() {
-                                top_level.push(node);
-                            }
-                            continue;
+                    if let Some(rest) = found.strip_prefix(&expected)
+                        && rest.starts_with([' ', '\t', '/'])
+                    {
+                        let node = open_tags.pop().unwrap();
+                        if open_tags.is_empty() {
+                            top_level.push(node);
                         }
+                        continue;
                     }
                     return Err(make_error_1085(activation, &expected));
                 }
                 Err(XmlError::IllFormed(IllFormedError::UnmatchedEndTag(_)))
                     if open_tags.is_empty() =>
                 {
-                    return Err(Error::AvmError(type_error(
-                        activation,
-                        "Error #1088: The markup in the document following the root element must be well-formed.",
-                        1088,
-                    )?));
+                    return Err(make_error_1088(activation));
                 }
-                Err(err) => return Err(make_xml_error(activation, err)),
+                Err(XmlError::Syntax(syntax_error)) => {
+                    let code = match syntax_error {
+                        XmlSyntaxError::UnclosedPI => {
+                            XmlErrorCode::UnterminatedProcessingInstruction
+                        }
+                        XmlSyntaxError::UnclosedXmlDecl => XmlErrorCode::UnterminatedXmlDecl,
+                        XmlSyntaxError::UnclosedComment => XmlErrorCode::UnterminatedComment,
+                        XmlSyntaxError::UnclosedDoctype => XmlErrorCode::UnterminatedDoctype,
+                        XmlSyntaxError::UnclosedCData => XmlErrorCode::UnterminatedCData,
+                        XmlSyntaxError::UnclosedTag => XmlErrorCode::ElementMalformed,
+                        // TODO: handle other errors properly
+                        _ => XmlErrorCode::ElementMalformed,
+                    };
+
+                    return Err(make_xml_error(activation, code));
+                }
+                // TODO: handle other errors properly
+                _ => return Err(make_xml_error(activation, XmlErrorCode::ElementMalformed)),
             };
 
             match &event {
                 Event::Start(bs) => {
-                    let child =
-                        E4XNode::from_start_event(activation, &parser, bs, parser.decoder())?;
+                    let child = E4XNode::from_start_event(activation, &parser, bs)?;
 
                     if let Some(current_tag) = open_tags.last_mut() {
-                        current_tag.append_child(activation.gc(), child)?;
+                        current_tag.append_child(activation.gc(), child);
                     }
                     open_tags.push(child);
                 }
                 Event::Empty(bs) => {
-                    let node =
-                        E4XNode::from_start_event(activation, &parser, bs, parser.decoder())?;
-                    push_childless_node(node, &mut open_tags, &mut top_level, activation)?;
+                    let node = E4XNode::from_start_event(activation, &parser, bs)?;
+                    push_childless_node(node, &mut open_tags, &mut top_level, activation);
                 }
                 Event::End(_) => {
                     let node = open_tags.pop().unwrap();
@@ -902,17 +944,8 @@ impl<'gc> E4XNode<'gc> {
                         top_level.push(node);
                     }
                 }
-                Event::Text(bt) => {
-                    handle_text_cdata(
-                        custom_unescape(bt, parser.decoder())
-                            .map_err(|e| make_xml_error(activation, e))?
-                            .as_bytes(),
-                        ignore_white,
-                        &mut open_tags,
-                        &mut top_level,
-                        true,
-                        activation,
-                    )?;
+                Event::Text(_) | Event::GeneralRef(_) => {
+                    unreachable!("Text is returned by the TextCoalescer")
                 }
                 Event::CData(bt) => {
                     // This is already unescaped
@@ -923,35 +956,39 @@ impl<'gc> E4XNode<'gc> {
                         &mut top_level,
                         false,
                         activation,
-                    )?;
+                    );
                 }
 
                 Event::Comment(bt) => {
                     if ignore_comments {
                         continue;
                     }
-                    let text = custom_unescape(bt, parser.decoder())
-                        .map_err(|e| make_xml_error(activation, e))?;
-                    let text = AvmString::new_utf8_bytes(activation.gc(), text.as_bytes());
-                    let node = E4XNode(GcCell::new(
+
+                    let text = std::str::from_utf8(bt)
+                        .map_err(|_| make_xml_error(activation, XmlErrorCode::ElementMalformed))?;
+                    let text = AvmString::new_utf8(activation.gc(), text);
+
+                    let node = E4XNode(Gc::new(
                         activation.gc(),
                         E4XNodeData {
-                            parent: None,
-                            namespace: None,
-                            local_name: None,
-                            kind: E4XNodeKind::Comment(text),
-                            notification: None,
+                            parent: Lock::new(None),
+                            namespace: Lock::new(None),
+                            local_name: Lock::new(None),
+                            kind: RefLock::new(E4XNodeKind::Comment(text)),
+                            notification: Lock::new(None),
                         },
                     ));
 
-                    push_childless_node(node, &mut open_tags, &mut top_level, activation)?;
+                    push_childless_node(node, &mut open_tags, &mut top_level, activation);
                 }
                 Event::PI(bt) => {
                     if ignore_processing_instructions {
                         continue;
                     }
-                    let text = custom_unescape(bt, parser.decoder())
-                        .map_err(|e| make_xml_error(activation, e))?;
+
+                    let text = std::str::from_utf8(bt)
+                        .map_err(|_| make_xml_error(activation, XmlErrorCode::ElementMalformed))?;
+
                     let (name, value) = if let Some((name, value)) = text.split_once(' ') {
                         (
                             AvmString::new_utf8_bytes(activation.gc(), name.as_bytes()),
@@ -966,18 +1003,18 @@ impl<'gc> E4XNode<'gc> {
                             istr!(""),
                         )
                     };
-                    let node = E4XNode(GcCell::new(
+                    let node = E4XNode(Gc::new(
                         activation.gc(),
                         E4XNodeData {
-                            parent: None,
-                            namespace: None,
-                            local_name: Some(name),
-                            kind: E4XNodeKind::ProcessingInstruction(value),
-                            notification: None,
+                            parent: Lock::new(None),
+                            namespace: Lock::new(None),
+                            local_name: Lock::new(Some(name)),
+                            kind: RefLock::new(E4XNodeKind::ProcessingInstruction(value)),
+                            notification: Lock::new(None),
                         },
                     ));
 
-                    push_childless_node(node, &mut open_tags, &mut top_level, activation)?;
+                    push_childless_node(node, &mut open_tags, &mut top_level, activation);
                 }
                 // These are completely ignored by AVM2
                 Event::Decl(_) | Event::DocType(_) => {}
@@ -1004,49 +1041,34 @@ impl<'gc> E4XNode<'gc> {
         activation: &mut Activation<'_, 'gc>,
         parser: &NsReader<&[u8]>,
         bs: &BytesStart<'_>,
-        decoder: quick_xml::Decoder,
     ) -> Result<Self, Error<'gc>> {
         let mut attribute_nodes = Vec::new();
         let mut namespaces = Vec::new();
 
-        fn make_unknown_ns_error<'gc>(
-            activation: &mut Activation<'_, 'gc>,
-            ns: Vec<u8>,
-            local_name: AvmString<'gc>,
-        ) -> Error<'gc> {
-            let error = if ns.is_empty() {
-                type_error(
-                    activation,
-                    &format!("Error #1084: Element or attribute (\":{}\") does not match QName production: QName::=(NCName':')?NCName.", local_name),
-                    1084,
-                )
-            } else {
-                // Note: Flash also uses this error message for attributes.
-                type_error(
-                    activation,
-                    &format!(
-                        "Error #1083: The prefix \"{}\" for element \"{}\" is not bound.",
-                        String::from_utf8_lossy(&ns),
-                        local_name
-                    ),
-                    1083,
-                )
-            };
-            match error {
-                Ok(err) => Error::AvmError(err),
-                Err(err) => err,
-            }
-        }
+        let attributes = bs
+            .attributes()
+            .collect::<Result<Vec<_>, XmlAttrError>>()
+            .map_err(|e| match e {
+                XmlAttrError::Duplicated(pos, _) => {
+                    // Find end of attribute name, handling both a="" and a = "".
+                    let tail = &bs[pos..];
+                    let name_end = tail
+                        .iter()
+                        .position(|&b| b == b'=' || b.is_ascii_whitespace())
+                        .unwrap();
+                    let attr_name = &tail[..name_end];
 
-        let attributes: Result<Vec<_>, _> = bs.attributes().collect();
-        for attribute in
-            attributes.map_err(|e| make_xml_error(activation, XmlError::InvalidAttr(e)))?
-        {
-            let value_str = custom_unescape(&attribute.value, decoder)
-                .map_err(|e| make_xml_error(activation, e))?;
-            let value = AvmString::new_utf8_bytes(activation.gc(), value_str.as_bytes());
+                    make_error_1104(activation, attr_name, bs.name().as_ref())
+                }
+                _ => make_xml_error(activation, XmlErrorCode::ElementMalformed),
+            })?;
 
-            let (ns, local_name) = parser.resolve_attribute(attribute.key);
+        for attribute in attributes {
+            let value_str = avm2_unescape(&attribute.value)
+                .map_err(|_| make_xml_error(activation, XmlErrorCode::ElementMalformed))?;
+            let value = AvmString::new_utf8(activation.gc(), value_str);
+
+            let (ns, local_name) = parser.resolver().resolve_attribute(attribute.key);
 
             let local_name = ruffle_wstr::from_utf8_bytes(local_name.into_inner());
             let name = activation.strings().intern_wstr(local_name).into();
@@ -1067,7 +1089,7 @@ impl<'gc> E4XNode<'gc> {
                     Some(E4XNamespace { prefix, uri })
                 }
                 ResolveResult::Unknown(ns) => {
-                    return Err(make_unknown_ns_error(activation, ns, name));
+                    return Err(make_unknown_ns_error(activation, &ns, name));
                 }
                 ResolveResult::Unbound => {
                     // The default XML namespace declaration
@@ -1082,18 +1104,20 @@ impl<'gc> E4XNode<'gc> {
                 }
             };
 
-            let attribute_data = E4XNodeData {
-                parent: None,
-                namespace: namespace.map(Box::new),
-                local_name: Some(name),
-                kind: E4XNodeKind::Attribute(value),
-                notification: None,
-            };
-            let attribute = E4XNode(GcCell::new(activation.gc(), attribute_data));
+            let attribute = E4XNode(Gc::new(
+                activation.gc(),
+                E4XNodeData {
+                    parent: Lock::new(None),
+                    namespace: Lock::new(namespace),
+                    local_name: Lock::new(Some(name)),
+                    kind: RefLock::new(E4XNodeKind::Attribute(value)),
+                    notification: Lock::new(None),
+                },
+            ));
             attribute_nodes.push(attribute);
         }
 
-        let (ns, local_name) = parser.resolve_element(bs.name());
+        let (ns, local_name) = parser.resolver().resolve_element(bs.name());
 
         let local_name = ruffle_wstr::from_utf8_bytes(local_name.into_inner());
         let name = activation.strings().intern_wstr(local_name).into();
@@ -1108,24 +1132,41 @@ impl<'gc> E4XNode<'gc> {
                 Some(E4XNamespace { prefix, uri })
             }
             ResolveResult::Unknown(ns) => {
-                return Err(make_unknown_ns_error(activation, ns, name));
+                return Err(make_unknown_ns_error(activation, &ns, name));
             }
-            ResolveResult::Unbound => None,
+            ResolveResult::Unbound => {
+                // Check if there's an explicit xmlns="" declaration in this element.
+                // quick-xml returns Unbound for xmlns="", but Flash treats it as bound
+                // to the empty namespace. Look for a default namespace declaration
+                // (prefix is empty string) in the namespaces we've collected.
+                if let Some(local_ns) = namespaces.iter().find(|ns| ns.prefix == Some(istr!(""))) {
+                    Some(E4XNamespace {
+                        prefix: None,
+                        uri: local_ns.uri,
+                    })
+                } else if let Some(uri) = activation.default_xml_namespace() {
+                    // Use the default XML namespace set by `default xml namespace = ...`
+                    Some(E4XNamespace { prefix: None, uri })
+                } else {
+                    None
+                }
+            }
         };
 
-        let data = E4XNodeData {
-            parent: None,
-            namespace: namespace.map(Box::new),
-            local_name: Some(name),
-            kind: E4XNodeKind::Element {
-                attributes: attribute_nodes,
-                children: Vec::new(),
-                namespaces,
+        let result = E4XNode(Gc::new(
+            activation.gc(),
+            E4XNodeData {
+                parent: Lock::new(None),
+                namespace: Lock::new(namespace),
+                local_name: Lock::new(Some(name)),
+                kind: RefLock::new(E4XNodeKind::Element {
+                    attributes: attribute_nodes,
+                    children: Vec::new(),
+                    namespaces,
+                }),
+                notification: Lock::new(None),
             },
-            notification: None,
-        };
-
-        let result = E4XNode(GcCell::new(activation.gc(), data));
+        ));
 
         let mut result_kind = result.kind_mut(activation.gc());
         if let E4XNodeKind::Element { attributes, .. } = &mut *result_kind {
@@ -1138,40 +1179,40 @@ impl<'gc> E4XNode<'gc> {
     }
 
     pub fn set_namespace(&self, namespace: Option<E4XNamespace<'gc>>, mc: &Mutation<'gc>) {
-        self.0.write(mc).namespace = namespace.map(Box::new);
+        unlock!(Gc::write(mc, self.0), E4XNodeData, namespace).set(namespace);
     }
 
-    pub fn namespace(&self) -> Option<E4XNamespace<'gc>> {
-        self.0.read().namespace.as_deref().copied()
+    pub fn namespace(self) -> Option<E4XNamespace<'gc>> {
+        self.0.namespace.get()
     }
 
     pub fn set_local_name(&self, name: AvmString<'gc>, mc: &Mutation<'gc>) {
-        self.0.write(mc).local_name = Some(name);
+        unlock!(Gc::write(mc, self.0), E4XNodeData, local_name).set(Some(name));
     }
 
-    pub fn local_name(&self) -> Option<AvmString<'gc>> {
-        self.0.read().local_name
+    pub fn local_name(self) -> Option<AvmString<'gc>> {
+        self.0.local_name.get()
     }
 
     pub fn set_parent(&self, parent: Option<E4XNode<'gc>>, mc: &Mutation<'gc>) {
-        self.0.write(mc).parent = parent;
+        unlock!(Gc::write(mc, self.0), E4XNodeData, parent).set(parent);
     }
 
-    pub fn parent(&self) -> Option<E4XNode<'gc>> {
-        self.0.read().parent
+    pub fn parent(self) -> Option<E4XNode<'gc>> {
+        self.0.parent.get()
     }
 
     pub fn set_notification(&self, notification: Option<FunctionObject<'gc>>, mc: &Mutation<'gc>) {
-        self.0.write(mc).notification = notification;
+        unlock!(Gc::write(mc, self.0), E4XNodeData, notification).set(notification);
     }
 
-    pub fn notification(&self) -> Option<FunctionObject<'gc>> {
-        self.0.read().notification
+    pub fn notification(self) -> Option<FunctionObject<'gc>> {
+        self.0.notification.get()
     }
 
     // 13.3.5.4 [[GetNamespace]] ( [ InScopeNamespaces ] )
     pub fn get_namespace(
-        &self,
+        self,
         context: &StringContext<'gc>,
         in_scope_ns: &[E4XNamespace<'gc>],
     ) -> E4XNamespace<'gc> {
@@ -1197,10 +1238,10 @@ impl<'gc> E4XNode<'gc> {
         // 5. Return ns
     }
 
-    pub fn in_scope_namespaces(&self) -> Vec<E4XNamespace<'gc>> {
+    pub fn in_scope_namespaces(self) -> Vec<E4XNamespace<'gc>> {
         let mut result: Vec<E4XNamespace<'gc>> = Vec::new();
 
-        let mut next_node = Some(*self);
+        let mut next_node = Some(self);
         while let Some(node) = next_node {
             if let E4XNodeKind::Element { namespaces, .. } = &*node.kind() {
                 for new_ns in namespaces {
@@ -1224,7 +1265,7 @@ impl<'gc> E4XNode<'gc> {
     }
 
     // ECMA-357 9.1.1.13 [[AddInScopeNamespace]] (N)
-    pub fn add_in_scope_namespace(&self, gc: &Mutation<'gc>, namespace: E4XNamespace<'gc>) {
+    pub fn add_in_scope_namespace(self, gc: &Mutation<'gc>, namespace: E4XNamespace<'gc>) {
         // 1. If x.[[Class]] ∈ {"text", "comment", "processing-instruction", “attribute”}, return
         if !self.is_element() {
             return;
@@ -1242,10 +1283,7 @@ impl<'gc> E4XNode<'gc> {
         }
 
         {
-            let E4XNodeKind::Element {
-                ref mut namespaces, ..
-            } = &mut *self.kind_mut(gc)
-            else {
+            let E4XNodeKind::Element { namespaces, .. } = &mut *self.kind_mut(gc) else {
                 unreachable!("must be an element");
             };
 
@@ -1255,11 +1293,11 @@ impl<'gc> E4XNode<'gc> {
             let found_index = namespaces.iter().position(|ns| Some(prefix) == ns.prefix);
 
             // 2.d. If match is not null and match.uri is not equal to N.uri
-            if let Some(found_index) = found_index {
-                if namespaces[found_index].uri != namespace.uri {
-                    // 2.d.i. Remove match from x.[[InScopeNamespaces]]
-                    namespaces.remove(found_index);
-                }
+            if let Some(found_index) = found_index
+                && namespaces[found_index].uri != namespace.uri
+            {
+                // 2.d.i. Remove match from x.[[InScopeNamespaces]]
+                namespaces.remove(found_index);
             }
 
             // 2.e. Let x.[[InScopeNamespaces]] = x.[[InScopeNamespaces]] ∪ { N }
@@ -1276,10 +1314,7 @@ impl<'gc> E4XNode<'gc> {
         }
 
         // 2.g. For each attr in x.[[Attributes]]
-        if let E4XNodeKind::Element {
-            ref mut attributes, ..
-        } = &mut *self.kind_mut(gc)
-        {
+        if let E4XNodeKind::Element { attributes, .. } = &mut *self.kind_mut(gc) {
             for attr in attributes.iter_mut() {
                 // 2.g.i. If attr.[[Name]].[[Prefix]] == N.prefix, let attr.[[Name]].prefix = undefined
                 match attr.namespace() {
@@ -1294,7 +1329,7 @@ impl<'gc> E4XNode<'gc> {
 
     // FIXME - avmplus constructs an actual QName here, and does the normal
     // Multiname matching logic. We should do the same.
-    pub fn matches_name(&self, name: &Multiname<'gc>) -> bool {
+    pub fn matches_name(self, name: &Multiname<'gc>) -> bool {
         if self.is_attribute() != name.is_attribute() {
             return false;
         }
@@ -1320,7 +1355,7 @@ impl<'gc> E4XNode<'gc> {
         let self_ns = self.namespace().map(|ns| ns.uri);
         // FIXME: For cases where we don't have *any* explicit namespace
         // we just give up and assume we should match the default public namespace.
-        if !name.namespace_set().iter().any(|ns| ns.is_namespace()) {
+        if !name.namespace_set().iter().any(|ns| ns.is_public()) {
             return self_ns.is_none_or(|n| n.is_empty());
         }
 
@@ -1335,12 +1370,12 @@ impl<'gc> E4XNode<'gc> {
         })
     }
 
-    pub fn descendants(&self, name: &Multiname<'gc>, out: &mut Vec<E4XOrXml<'gc>>) {
+    pub fn descendants(self, name: &Multiname<'gc>, out: &mut Vec<E4XOrXml<'gc>>) {
         if let E4XNodeKind::Element {
             children,
             attributes,
             ..
-        } = &self.0.read().kind
+        } = &*self.kind()
         {
             if name.is_attribute() {
                 for attribute in attributes {
@@ -1358,8 +1393,8 @@ impl<'gc> E4XNode<'gc> {
         }
     }
 
-    pub fn has_complex_content(&self) -> bool {
-        match &self.0.read().kind {
+    pub fn has_complex_content(self) -> bool {
+        match &*self.kind() {
             E4XNodeKind::Element { children, .. } => {
                 children.iter().any(|child| child.is_element())
             }
@@ -1370,8 +1405,8 @@ impl<'gc> E4XNode<'gc> {
         }
     }
 
-    pub fn has_simple_content(&self) -> bool {
-        match &self.0.read().kind {
+    pub fn has_simple_content(self) -> bool {
+        match &*self.kind() {
             E4XNodeKind::Element { children, .. } => {
                 children.iter().all(|child| !child.is_element())
             }
@@ -1382,8 +1417,8 @@ impl<'gc> E4XNode<'gc> {
         }
     }
 
-    pub fn xml_to_string(&self, activation: &mut Activation<'_, 'gc>) -> AvmString<'gc> {
-        match &self.0.read().kind {
+    pub fn xml_to_string(self, activation: &mut Activation<'_, 'gc>) -> AvmString<'gc> {
+        match &*self.kind() {
             E4XNodeKind::Text(text) | E4XNodeKind::CData(text) => *text,
             E4XNodeKind::Attribute(text) => *text,
             E4XNodeKind::Element { children, .. } => {
@@ -1394,28 +1429,28 @@ impl<'gc> E4XNode<'gc> {
                     );
                 }
 
-                to_xml_string(E4XOrXml::E4X(*self), activation)
+                to_xml_string(E4XOrXml::E4X(self), activation)
             }
             E4XNodeKind::Comment(_) | E4XNodeKind::ProcessingInstruction(_) => {
-                to_xml_string(E4XOrXml::E4X(*self), activation)
+                to_xml_string(E4XOrXml::E4X(self), activation)
             }
         }
     }
 
-    pub fn xml_to_xml_string(&self, activation: &mut Activation<'_, 'gc>) -> AvmString<'gc> {
-        to_xml_string(E4XOrXml::E4X(*self), activation)
+    pub fn xml_to_xml_string(self, activation: &mut Activation<'_, 'gc>) -> AvmString<'gc> {
+        to_xml_string(E4XOrXml::E4X(self), activation)
     }
 
     pub fn kind(&self) -> Ref<'_, E4XNodeKind<'gc>> {
-        Ref::map(self.0.read(), |r| &r.kind)
+        self.0.kind.borrow()
     }
 
     pub fn kind_mut(&self, mc: &Mutation<'gc>) -> RefMut<'_, E4XNodeKind<'gc>> {
-        RefMut::map(self.0.write(mc), |r| &mut r.kind)
+        unlock!(Gc::write(mc, self.0), E4XNodeData, kind).borrow_mut()
     }
 
     pub fn ptr_eq(first: E4XNode<'gc>, second: E4XNode<'gc>) -> bool {
-        GcCell::ptr_eq(first.0, second.0)
+        Gc::ptr_eq(first.0, second.0)
     }
 }
 
@@ -1448,6 +1483,7 @@ pub fn escape_attribute_value(s: AvmString) -> WString {
             Ok(b'\x0A') => b"&#xA;",
             Ok(b'\x0D') => b"&#xD;",
             Ok(b'\x09') => b"&#x9;",
+            Ok(b'\0') => b"&#x0;",
             _ => {
                 r.push(c);
                 continue;
@@ -1467,6 +1503,7 @@ pub fn escape_element_value(s: AvmString) -> WString {
             Ok(b'<') => b"&lt;",
             Ok(b'>') => b"&gt;",
             Ok(b'&') => b"&amp;",
+            Ok(b'\0') => b"&#x0;",
             _ => {
                 r.push(c);
                 continue;
@@ -1556,16 +1593,17 @@ fn to_xml_string_inner<'gc>(
             .copied()
     };
 
-    if let Some(ns) = node.namespace() {
-        if get_namespace(&namespace_declarations, &ns).is_none() {
-            namespace_declarations.push(ns);
-        }
+    if let Some(ns) = node.namespace()
+        && get_namespace(&namespace_declarations, &ns).is_none()
+    {
+        namespace_declarations.push(ns);
     }
+
     for attribute in attributes {
-        if let Some(ns) = attribute.namespace() {
-            if get_namespace(&namespace_declarations, &ns).is_none() {
-                namespace_declarations.push(ns);
-            }
+        if let Some(ns) = attribute.namespace()
+            && get_namespace(&namespace_declarations, &ns).is_none()
+        {
+            namespace_declarations.push(ns);
         }
     }
 
@@ -1639,12 +1677,12 @@ fn to_xml_string_inner<'gc>(
         to_xml_string_inner(E4XOrXml::E4X(*child), buf, &all_namespaces, child_pretty);
     }
 
-    if let Some((indent_level, _)) = pretty {
-        if indent_children {
-            buf.push_char('\n');
-            for _ in 0..indent_level {
-                buf.push_char(' ');
-            }
+    if let Some((indent_level, _)) = pretty
+        && indent_children
+    {
+        buf.push_char('\n');
+        for _ in 0..indent_level {
+            buf.push_char(' ');
         }
     }
 
@@ -1711,21 +1749,21 @@ pub fn string_to_multiname<'gc>(
 // TODO: figure out if this matters for us, maybe there are some edge cases
 pub fn name_to_multiname<'gc>(
     activation: &mut Activation<'_, 'gc>,
-    name: &Value<'gc>,
+    name: Value<'gc>,
     force_attribute: bool,
 ) -> Result<Multiname<'gc>, Error<'gc>> {
     if matches!(name, Value::Undefined | Value::Null) {
         return Err(make_error_1010(activation, None));
     }
 
-    if let Value::Object(o) = name {
-        if let Some(qname) = o.as_qname_object() {
-            let mut name = qname.name().clone();
-            if force_attribute {
-                name.set_is_attribute(true);
-            }
-            return Ok(name);
+    if let Value::Object(o) = name
+        && let Some(qname) = o.as_qname_object()
+    {
+        let mut name = qname.name().clone();
+        if force_attribute {
+            name.set_is_attribute(true);
         }
+        return Ok(name);
     }
 
     let name = name.coerce_to_string(activation)?;
@@ -1743,7 +1781,7 @@ pub fn maybe_escape_child<'gc>(
     child: Value<'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     // NOTE: This depends on root SWF version, not caller movie version.
-    if activation.context.swf.version() <= 9 {
+    if activation.context.root_swf.version() <= 9 {
         if child
             .as_object()
             .is_some_and(|x| x.as_xml_object().is_some() || x.as_xml_list_object().is_some())
@@ -1760,18 +1798,18 @@ pub fn maybe_escape_child<'gc>(
         }
     }
 
-    if activation.caller_movie_or_root().version() >= 21 {
-        if let Some(xml) = child.as_object().and_then(|x| x.as_xml_object()) {
-            let node = xml.node();
-            let parent = node.parent();
+    if activation.caller_movie_or_root().version() >= 21
+        && let Some(xml) = child.as_object().and_then(|x| x.as_xml_object())
+    {
+        let node = xml.node();
+        let parent = node.parent();
 
-            let index = node.child_index();
+        let index = node.child_index();
 
-            if let Some(parent) = parent {
-                if let Some(index) = index {
-                    parent.delete_by_index(index, activation);
-                }
-            }
+        if let Some(parent) = parent
+            && let Some(index) = index
+        {
+            parent.delete_by_index(index, activation);
         }
     }
 

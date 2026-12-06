@@ -10,3 +10,15 @@ rustflags = [
 # Use the LLD linker, it should be faster than the default.
 # See: https://github.com/rust-lang/rust/issues/71520
 linker = "rust-lld.exe"
+
+[env]
+# Set the minimum stack size for tests to 8 MiB.
+# Otherwise some tests overflow the stack.
+RUST_MIN_STACK = "8388608"
+LOCAL_RUFFLE_TESTS_SWFS_DIR = { value = "tests/tests/swfs", relative = true }
+LOCAL_RUFFLE_FUZZ_WORKSPACE_DIR = { value = "fuzz", relative = true }
+FLASH_PLAYERS_TEST_CONFIG = { value = ".flash_players.toml", relative = true }
+
+[alias]
+testutils = "run --package tests --"
+fuzzer = "run --package ruffle_fuzzer --"

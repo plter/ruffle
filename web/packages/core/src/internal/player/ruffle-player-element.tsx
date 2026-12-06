@@ -1,8 +1,15 @@
-import type { DataLoadOptions, URLLoadOptions } from "../../public/config";
-import { MovieMetadata, PlayerElement, ReadyState } from "../../public/player";
-import { InnerPlayer } from "./inner";
-import { APIVersions } from "../../public/player";
-import { PlayerV1Impl } from "./impl_v1";
+import type {
+    DataLoadOptions,
+    URLLoadOptions,
+} from "../../public/config/index.js";
+import {
+    MovieMetadata,
+    PlayerElement,
+    ReadyState,
+} from "../../public/player/index.js";
+import { InnerPlayer } from "./inner.js";
+import { APIVersions } from "../../public/player/index.js";
+import { PlayerV1Impl } from "./impl_v1.js";
 
 /**
  * The ruffle player element that should be inserted onto the page.
@@ -199,7 +206,7 @@ export function copyElement(element: Element, destination: Element): void {
 
                 try {
                     destination.setAttribute(attribute.name, attribute.value);
-                } catch (err) {
+                } catch (_err) {
                     // The embed may have invalid attributes, so handle these gracefully.
                     console.warn(
                         `Unable to set attribute ${attribute.name} on Ruffle instance`,

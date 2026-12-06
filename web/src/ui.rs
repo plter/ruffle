@@ -1,73 +1,46 @@
+mod canvas_font_renderer;
+
 use super::JavascriptPlayer;
 use rfd::{AsyncFileDialog, FileHandle};
 use ruffle_core::backend::ui::{
-    DialogLoaderError, DialogResultFuture, FileDialogResult, FileFilter,
+    DialogResultFuture, FileDialogResult, FileDialogSelection, FileFilter, MultiDialogResultFuture,
+    MultiFileDialogResult,
 };
 use ruffle_core::backend::ui::{
-    FontDefinition, FullscreenError, LanguageIdentifier, MouseCursor, UiBackend, US_ENGLISH,
+    FontDefinition, FullscreenError, LanguageIdentifier, MouseCursor, US_ENGLISH, UiBackend,
 };
+use ruffle_core::font::{FontAtlases, FontQuery};
 use ruffle_web_common::JsResult;
 use std::borrow::Cow;
 use url::Url;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
-    Blob, HtmlCanvasElement, HtmlDocument, HtmlElement, HtmlTextAreaElement, Url as JsUrl,
+    Blob, FocusOptions, HtmlCanvasElement, HtmlDocument, HtmlElement, HtmlTextAreaElement,
+    Url as JsUrl,
 };
 
 use chrono::{DateTime, Utc};
 use js_sys::{Array, Uint8Array};
 
-#[allow(dead_code)]
-#[derive(Debug)]
-struct FullScreenError {
-    jsval: String,
-}
-
-impl std::fmt::Display for FullScreenError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.jsval)
-    }
-}
-
-impl std::error::Error for FullScreenError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        None
-    }
-}
-
-pub struct WebFileDialogResult {
-    canceled: bool,
-    file_name: Option<String>,
+pub struct WebFileSelection {
+    file_name: String,
     modification_time: Option<DateTime<Utc>>,
     contents: Vec<u8>,
 }
 
-impl WebFileDialogResult {
-    pub async fn new_pick(handle: Option<FileHandle>) -> Self {
-        let contents = if let Some(handle) = handle.as_ref() {
-            handle.read().await
-        } else {
-            Vec::new()
-        };
+impl WebFileSelection {
+    pub async fn new_pick(handle: FileHandle) -> Self {
+        let contents = handle.read().await;
 
-        #[cfg(not(target_arch = "wasm32"))]
-        let file_name = None;
-
-        #[cfg(target_arch = "wasm32")]
-        let file_name = handle.as_ref().map(|handle| handle.file_name());
-
-        #[cfg(not(target_arch = "wasm32"))]
-        let modification_time = None;
-
-        #[cfg(target_arch = "wasm32")]
-        let modification_time = if let Some(ref handle) = handle {
-            DateTime::from_timestamp(handle.inner().last_modified() as i64, 0)
-        } else {
-            None
+        let (file_name, modification_time) = cfg_select! {
+            target_arch = "wasm32" => (
+                handle.file_name(),
+                DateTime::from_timestamp_millis(handle.inner().last_modified() as i64),
+            ),
+            _ => (String::new(), None),
         };
 
         Self {
-            canceled: handle.is_none(),
             file_name,
             modification_time,
             contents,
@@ -76,12 +49,22 @@ impl WebFileDialogResult {
 
     fn new_download(file_name: String) -> Self {
         Self {
-            canceled: false,
-            file_name: Some(file_name),
+            file_name,
             modification_time: None,
             contents: Vec::new(),
         }
     }
+}
+
+fn build_file_dialog(filters: &[FileFilter], is_mac: bool) -> AsyncFileDialog {
+    let mut dialog = AsyncFileDialog::new();
+
+    for filter in filters {
+        let extensions = filter.extensions_for_dialog(is_mac);
+        dialog = dialog.add_filter(&filter.description, &extensions);
+    }
+
+    dialog
 }
 
 fn get_extension_from_filename(filename: &str) -> Option<String> {
@@ -108,11 +91,7 @@ fn download_as_file(filename: Option<&str>, data: &[u8]) -> Result<(), JsValue> 
     Ok(())
 }
 
-impl FileDialogResult for WebFileDialogResult {
-    fn is_cancelled(&self) -> bool {
-        self.canceled
-    }
-
+impl FileDialogSelection for WebFileSelection {
     fn creation_time(&self) -> Option<DateTime<Utc>> {
         // Creation time is not available in JS
         None
@@ -122,7 +101,7 @@ impl FileDialogResult for WebFileDialogResult {
         self.modification_time
     }
 
-    fn file_name(&self) -> Option<String> {
+    fn file_name(&self) -> String {
         self.file_name.clone()
     }
 
@@ -131,11 +110,7 @@ impl FileDialogResult for WebFileDialogResult {
     }
 
     fn file_type(&self) -> Option<String> {
-        if let Some(ref file_name) = self.file_name {
-            get_extension_from_filename(file_name)
-        } else {
-            None
-        }
+        get_extension_from_filename(&self.file_name)
     }
 
     fn contents(&self) -> &[u8] {
@@ -146,7 +121,7 @@ impl FileDialogResult for WebFileDialogResult {
         self.contents = data.to_vec();
         self.modification_time = Some(Utc::now());
 
-        if let Err(err) = download_as_file(self.file_name.as_deref(), &self.contents[..]) {
+        if let Err(err) = download_as_file(Some(&self.file_name), &self.contents[..]) {
             tracing::error!("Download failed: {:?}", err);
         }
     }
@@ -158,28 +133,31 @@ pub struct WebUiBackend {
     canvas: HtmlCanvasElement,
     cursor_visible: bool,
     cursor: MouseCursor,
-    language: LanguageIdentifier,
     clipboard_content: String,
 
     /// Is a dialog currently open
     dialog_open: bool,
+
+    use_canvas_font_renderer: bool,
+
+    font_atlases: FontAtlases,
 }
 
 impl WebUiBackend {
-    pub fn new(js_player: JavascriptPlayer, canvas: &HtmlCanvasElement) -> Self {
-        let window = web_sys::window().expect("window()");
-        let preferred_language = window.navigator().language();
-        let language = preferred_language
-            .and_then(|l| l.parse().ok())
-            .unwrap_or_else(|| US_ENGLISH.clone());
+    pub fn new(
+        js_player: JavascriptPlayer,
+        canvas: &HtmlCanvasElement,
+        use_canvas_font_renderer: bool,
+    ) -> Self {
         Self {
             js_player,
             canvas: canvas.clone(),
             cursor_visible: true,
             cursor: MouseCursor::Arrow,
-            language,
             clipboard_content: "".into(),
             dialog_open: false,
+            use_canvas_font_renderer,
+            font_atlases: FontAtlases::new(),
         }
     }
 
@@ -202,6 +180,34 @@ impl WebUiBackend {
 
     pub fn set_clipboard_content_buffer(&mut self, content: String) {
         self.clipboard_content = content;
+    }
+
+    fn check_dialog_open(&mut self) -> Option<()> {
+        if self.dialog_open {
+            return None;
+        }
+
+        self.dialog_open = true;
+
+        Some(())
+    }
+
+    fn show_open_dialog<F, O>(&mut self, filters: &[FileFilter], f: F) -> Option<O>
+    where
+        F: FnOnce(AsyncFileDialog) -> O,
+    {
+        self.check_dialog_open()?;
+
+        let is_mac = web_sys::window()
+            .expect("window()")
+            .navigator()
+            .platform()
+            .expect("navigator.platform")
+            .contains("Mac");
+
+        let dialog = build_file_dialog(filters, is_mac);
+
+        Some(f(dialog))
     }
 }
 
@@ -253,7 +259,9 @@ impl UiBackend for WebUiBackend {
             let editing_text = self.js_player.is_virtual_keyboard_focused();
             textarea.set_value(&content);
             let _ = element.append_child(&textarea);
-            let _ = textarea.focus();
+            let focus_options = FocusOptions::new();
+            focus_options.set_prevent_scroll(true);
+            let _ = textarea.focus_with_options(&focus_options);
             textarea.select();
 
             match document.exec_command("copy") {
@@ -289,9 +297,9 @@ impl UiBackend for WebUiBackend {
         }
     }
 
-    fn display_root_movie_download_failed_message(&self, invalid_swf: bool) {
+    fn display_root_movie_download_failed_message(&self, invalid_swf: bool, fetch_error: String) {
         self.js_player
-            .display_root_movie_download_failed_message(invalid_swf)
+            .display_root_movie_download_failed_message(invalid_swf, fetch_error)
     }
 
     fn message(&self, message: &str) {
@@ -307,58 +315,96 @@ impl UiBackend for WebUiBackend {
     }
 
     fn language(&self) -> LanguageIdentifier {
-        self.language.clone()
+        // Not cached, as the user may change their preferred languages while
+        // the page is open in some browsers.
+        web_sys::window()
+            .expect("window()")
+            .navigator()
+            .language()
+            .and_then(|l| l.parse().ok())
+            .unwrap_or_else(|| US_ENGLISH.clone())
     }
 
     fn display_unsupported_video(&self, url: Url) {
         self.js_player.display_unsupported_video(url.as_str());
     }
 
-    fn load_device_font(
+    fn load_device_font(&self, query: &FontQuery, register: &mut dyn FnMut(FontDefinition)) {
+        if !self.use_canvas_font_renderer {
+            // In case we don't use the canvas font renderer,
+            // because fonts must be loaded instantly (no async),
+            // we actually just provide them all upfront at time of Player creation.
+            return;
+        }
+
+        let renderer = canvas_font_renderer::CanvasFontRenderer::new(
+            query.is_italic,
+            query.is_bold,
+            &query.name,
+            &self.font_atlases,
+        );
+
+        match renderer {
+            Ok(renderer) => {
+                tracing::info!(
+                    "Loaded a new canvas font renderer for font \"{}\", italic: {}, bold: {}",
+                    query.name,
+                    query.is_italic,
+                    query.is_bold
+                );
+                register(FontDefinition::ExternalRenderer {
+                    name: query.name.clone(),
+                    is_bold: query.is_bold,
+                    is_italic: query.is_italic,
+                    font_renderer: Box::new(renderer),
+                });
+            }
+            Err(e) => {
+                tracing::error!(
+                    "Failed to set up canvas font renderer for font \"{}\": {e:?}",
+                    query.name
+                )
+            }
+        }
+    }
+
+    fn sort_device_fonts(
         &self,
-        _name: &str,
-        _is_bold: bool,
-        _is_italic: bool,
+        _query: &FontQuery,
         _register: &mut dyn FnMut(FontDefinition),
-    ) {
-        // Because fonts must be loaded instantly (no async),
-        // we actually just provide them all upfront at time of Player creation.
+    ) -> Vec<FontQuery> {
+        Vec::new()
     }
 
     fn display_file_open_dialog(&mut self, filters: Vec<FileFilter>) -> Option<DialogResultFuture> {
-        // Prevent opening multiple dialogs at the same time
-        if self.dialog_open {
-            return None;
-        }
-        self.dialog_open = true;
+        let result = self.show_open_dialog(&filters, |d| d.pick_file())?;
 
-        // Create the dialog future
         Some(Box::pin(async move {
-            let mut dialog = AsyncFileDialog::new();
+            Ok(if let Some(handle) = result.await {
+                FileDialogResult::Selection(Box::new(WebFileSelection::new_pick(handle).await))
+            } else {
+                FileDialogResult::Canceled
+            })
+        }))
+    }
 
-            for filter in filters {
-                let window = web_sys::window().expect("window()");
-                let navigator = window.navigator();
-                let platform = navigator.platform().expect("navigator.platform");
+    fn display_file_open_dialog_multiple(
+        &mut self,
+        filters: Vec<FileFilter>,
+    ) -> Option<MultiDialogResultFuture> {
+        let result = self.show_open_dialog(&filters, |d| d.pick_files())?;
 
-                if platform.contains("Mac") && filter.mac_type.is_some() {
-                    let mac_type = filter.mac_type.expect("Cant fail");
-                    let extensions: Vec<&str> = mac_type.split(';').collect();
-                    dialog = dialog.add_filter(&filter.description, &extensions);
-                } else {
-                    let extensions: Vec<&str> = filter
-                        .extensions
-                        .split(';')
-                        .map(|x| x.trim_start_matches("*."))
-                        .collect();
-                    dialog = dialog.add_filter(&filter.description, &extensions);
-                }
-            }
+        Some(Box::pin(async move {
+            Ok(if let Some(handles) = result.await {
+                let selections = futures::future::join_all(handles.into_iter().map(|h| async {
+                    Box::new(WebFileSelection::new_pick(h).await) as Box<dyn FileDialogSelection>
+                }))
+                .await;
 
-            let result: Result<Box<dyn FileDialogResult>, DialogLoaderError> = Ok(Box::new(
-                WebFileDialogResult::new_pick(dialog.pick_file().await).await,
-            ));
-            result
+                MultiFileDialogResult::Selection(selections)
+            } else {
+                MultiFileDialogResult::Canceled
+            })
         }))
     }
 
@@ -371,16 +417,12 @@ impl UiBackend for WebUiBackend {
         file_name: String,
         _title: String,
     ) -> Option<DialogResultFuture> {
-        // Prevent opening multiple dialogs at the same time
-        if self.dialog_open {
-            return None;
-        }
-        self.dialog_open = true;
+        self.check_dialog_open()?;
 
         Some(Box::pin(async move {
-            let result: Result<Box<dyn FileDialogResult>, DialogLoaderError> =
-                Ok(Box::new(WebFileDialogResult::new_download(file_name)));
-            result
+            Ok(FileDialogResult::Selection(Box::new(
+                WebFileSelection::new_download(file_name),
+            )))
         }))
     }
 }

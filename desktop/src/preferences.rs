@@ -3,6 +3,7 @@ mod write;
 
 pub mod storage;
 
+use crate::backends::DeviceFontRenderer;
 use crate::cli::{GameModePreference, OpenUrlMode, Opt};
 use crate::gui::ThemePreference;
 use crate::log::FilenamePattern;
@@ -10,9 +11,9 @@ use crate::preferences::read::read_preferences;
 use crate::preferences::write::PreferencesWriter;
 use anyhow::{Context, Error};
 use ruffle_core::backend::ui::US_ENGLISH;
-use ruffle_frontend_utils::bookmarks::{read_bookmarks, Bookmarks, BookmarksWriter};
+use ruffle_frontend_utils::bookmarks::{Bookmarks, BookmarksWriter, read_bookmarks};
 use ruffle_frontend_utils::parse::DocumentHolder;
-use ruffle_frontend_utils::recents::{read_recents, Recents, RecentsWriter};
+use ruffle_frontend_utils::recents::{Recents, RecentsWriter, read_recents};
 use ruffle_render_wgpu::clap::{GraphicsBackend, PowerPreference};
 use std::sync::{Arc, Mutex};
 use sys_locale::get_locale;
@@ -229,6 +230,13 @@ impl GlobalPreferences {
             .ime_enabled
     }
 
+    pub fn device_font_renderer(&self) -> Option<DeviceFontRenderer> {
+        self.preferences
+            .lock()
+            .expect("Non-poisoned preferences")
+            .device_font_renderer
+    }
+
     pub fn recents<R>(&self, fun: impl FnOnce(&Recents) -> R) -> R {
         fun(&self.recents.lock().expect("Recents is not reentrant"))
     }
@@ -287,6 +295,7 @@ pub struct SavedGlobalPreferences {
     pub theme_preference: ThemePreference,
     pub open_url_mode: OpenUrlMode,
     pub ime_enabled: Option<bool>,
+    pub device_font_renderer: Option<DeviceFontRenderer>,
 }
 
 impl Default for SavedGlobalPreferences {
@@ -311,6 +320,7 @@ impl Default for SavedGlobalPreferences {
             theme_preference: Default::default(),
             open_url_mode: Default::default(),
             ime_enabled: None,
+            device_font_renderer: None,
         }
     }
 }

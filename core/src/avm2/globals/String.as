@@ -2,7 +2,7 @@ package {
     [Ruffle(CustomConstructor)]
     [Ruffle(CallHandler)]
     public final class String {
-         {
+        {
             prototype.charAt = function(index:Number = 0):String {
                 var s:String = this;
                 return s.AS3::charAt(index);
@@ -13,7 +13,7 @@ package {
                 return s.AS3::charCodeAt(index);
             };
 
-            prototype.concat = function(... args):String {
+            prototype.concat = function(...args):String {
                 var s:String = this;
                 return s.AS3::concat.apply(s, args);
             };
@@ -60,7 +60,7 @@ package {
 
             prototype.substr = function(start:Number = 0, len:Number = 2147483647.0):String {
                 var s:String = this;
-                return s.AS3::substr(start,len);
+                return s.AS3::substr(start, len);
             };
 
             prototype.substring = function(start:Number = 0, end:Number = 2147483647.0):String {
@@ -89,24 +89,24 @@ package {
             };
 
             prototype.toString = function():String {
-                if(this === String.prototype) {
+                if (this === String.prototype) {
                     return "";
                 }
 
-                if(!(this is String)) {
-                    throw new TypeError("Error #1004: Method String.prototype.toString was invoked on an incompatible object.", 1004);
+                if (!(this is String)) {
+                    Error.throwError(TypeError, 1004, "String.prototype.toString");
                 }
 
                 return this;
             };
 
             prototype.valueOf = function():* {
-                if(this === String.prototype) {
+                if (this === String.prototype) {
                     return "";
                 }
 
-                if(!(this is String)) {
-                    throw new TypeError("Error #1004: Method String.prototype.valueOf was invoked on an incompatible object.", 1004);
+                if (!(this is String)) {
+                    Error.throwError(TypeError, 1004, "String.prototype.valueOf");
                 }
 
                 return this;
@@ -138,19 +138,23 @@ package {
             // this AS-defined method does nothing
         }
 
-        AS3 static native function fromCharCode(... rest):String;
+        AS3 static native function fromCharCode(...rest):String;
 
-        public static native function fromCharCode(... rest):String;
+        public static native function fromCharCode(...rest):String;
 
         // Instance methods
+        [Ruffle(FastCall)]
         public native function get length():int;
 
+        [Ruffle(FastCall)]
         AS3 native function charAt(index:Number = 0):String;
 
+        [Ruffle(FastCall)]
         AS3 native function charCodeAt(index:Number = 0):Number;
 
-        AS3 native function concat(... rest):String;
+        AS3 native function concat(...rest):String;
 
+        [Ruffle(FastCall)]
         AS3 native function indexOf(str:String = "undefined", index:Number = 0):int;
 
         AS3 native function lastIndexOf(str:String = "undefined", index:Number = 2147483647.0):int;
@@ -168,31 +172,36 @@ package {
 
         AS3 native function search(pattern:* = void 0):int;
 
+        [Ruffle(FastCall)]
         AS3 native function slice(start:Number = 0, end:Number = 2147483647.0):String;
 
         AS3 native function split(delimiter:* = void 0, limit:* = 4294967295):Array;
 
+        [Ruffle(FastCall)]
         AS3 native function substr(start:Number = 0, length:Number = 2147483647.0):String;
 
+        [Ruffle(FastCall)]
         AS3 native function substring(start:Number = 0, end:Number = 2147483647.0):String;
 
-        AS3 function toLocaleLowerCase() : String {
+        AS3 function toLocaleLowerCase():String {
             return this.toLowerCase();
         }
 
-        AS3 function toLocaleUpperCase() : String {
+        AS3 function toLocaleUpperCase():String {
             return this.toUpperCase();
         }
 
-        AS3 native function toLowerCase() : String;
+        [Ruffle(FastCall)]
+        AS3 native function toLowerCase():String;
 
-        AS3 native function toUpperCase() : String;
+        [Ruffle(FastCall)]
+        AS3 native function toUpperCase():String;
 
-        AS3 function toString() : String {
+        AS3 function toString():String {
             return this;
         }
 
-        AS3 function valueOf() : String {
+        AS3 function valueOf():String {
             return this;
         }
 

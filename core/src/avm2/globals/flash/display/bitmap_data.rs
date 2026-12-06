@@ -1,12 +1,20 @@
 //! `flash.display.BitmapData` builtin/prototype
 
+use crate::avm2::Error;
 use crate::avm2::activation::Activation;
 use crate::avm2::bytearray::ByteArrayStorage;
 use crate::avm2::error::{
-    argument_error, make_error_2004, make_error_2007, make_error_2008, range_error, Error2004Type,
+    Error2004Type, Error2006Type, make_error_2004, make_error_2005, make_error_2006,
+    make_error_2008, make_error_2015, make_error_2027, make_error_3699,
 };
 use crate::avm2::filters::FilterAvm2Ext;
+use crate::avm2::function::FunctionArgs;
+use crate::avm2::globals::flash::display::display_object::object_to_rectangle;
+use crate::avm2::globals::flash::geom::transform::object_to_color_transform;
+use crate::avm2::globals::flash::geom::transform::object_to_matrix;
 use crate::avm2::globals::slots::{
+    flash_display_jpeg_encoder_options as jpeg_encoder_options_slots,
+    flash_display_png_encoder_options as png_encoder_options_slots,
     flash_geom_point as point_slots, flash_geom_rectangle as rectangle_slots,
 };
 pub use crate::avm2::object::bitmap_data_allocator;
@@ -14,18 +22,16 @@ use crate::avm2::object::{BitmapDataObject, ByteArrayObject, Object, TObject, Ve
 use crate::avm2::parameters::ParametersExt;
 use crate::avm2::value::Value;
 use crate::avm2::vector::VectorStorage;
-use crate::avm2::Error;
 use crate::avm2_stub_method;
-use crate::bitmap::bitmap_data::{
-    BitmapData, BitmapDataWrapper, ChannelOptions, ThresholdOperation,
-};
+use crate::bitmap::bitmap_data::{BitmapData, ChannelOptions, ThresholdOperation};
 use crate::bitmap::bitmap_data::{BitmapDataDrawError, IBitmapDrawable};
-use crate::bitmap::{is_size_valid, operations};
+use crate::bitmap::is_size_valid;
+use crate::bitmap::operations::{self, EncodeOptions};
 use crate::character::{Character, CompressedBitmap};
-use crate::display_object::TDisplayObject;
 use crate::ecma_conversions::round_to_even;
 use crate::swf::BlendMode;
-use gc_arena::GcCell;
+use image::ImageError;
+use ruffle_render::bitmap::PixelRegion;
 use ruffle_render::filters::Filter;
 use ruffle_render::transform::Transform;
 use std::str::FromStr;
@@ -65,6 +71,16 @@ fn get_rectangle_x_y_width_height<'gc>(
     Ok((x_int, y_int, width_int, height_int))
 }
 
+fn get_point_x_y<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    point: Object<'gc>,
+) -> Result<(i32, i32), Error<'gc>> {
+    let x = point.get_slot(point_slots::X).coerce_to_i32(activation)?;
+    let y = point.get_slot(point_slots::Y).coerce_to_i32(activation)?;
+
+    Ok((x, y))
+}
+
 /// Copy the static data from a given Bitmap into a new BitmapData.
 ///
 /// `bd` is assumed to be an uninstantiated library symbol, associated with the
@@ -72,32 +88,30 @@ fn get_rectangle_x_y_width_height<'gc>(
 pub fn fill_bitmap_data_from_symbol<'gc>(
     activation: &mut Activation<'_, 'gc>,
     bd: &CompressedBitmap,
-) -> BitmapDataWrapper<'gc> {
+) -> BitmapData<'gc> {
     let bitmap = bd.decode().expect("Failed to decode BitmapData");
-    let new_bitmap_data = GcCell::new(
-        activation.gc(),
-        BitmapData::new_with_pixels(
-            bitmap.width(),
-            bitmap.height(),
-            true,
-            bitmap
-                .as_colors()
-                .map(crate::bitmap::bitmap_data::Color::from)
-                .collect(),
-        ),
-    );
-    BitmapDataWrapper::new(new_bitmap_data)
+    BitmapData::new_with_pixels(
+        activation.context.gc_context,
+        bitmap.width(),
+        bitmap.height(),
+        true,
+        bitmap
+            .as_colors()
+            .map(crate::bitmap::bitmap_data::Color::from)
+            .collect(),
+    )
 }
 
 /// Implements `flash.display.BitmapData`'s 'init' method (invoked from the AS3 constructor)
 pub fn init<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
+    let bitmap_data_obj = this.as_bitmap_data_object().unwrap();
 
-    // We set the underlying BitmapData instance - we start out with a dummy BitmapDataWrapper,
+    // We set the underlying BitmapData instance - we start out with a dummy BitmapData,
     // which makes custom classes see a disposed BitmapData before they call super()
     let name = this.instance_class().name();
     let character = activation
@@ -111,17 +125,11 @@ pub fn init<'gc>(
                 .library
                 .library_for_movie_mut(movie)
                 .character_by_id(chara_id)
-                .cloned()
         });
 
-    let new_bitmap_data = if let Some(Character::Bitmap {
-        compressed,
-        avm2_bitmapdata_class: _,
-        handle: _,
-    }) = character
-    {
+    let new_bitmap_data = if let Some(Character::Bitmap(bitmap)) = character {
         // Instantiating BitmapData from an Animate-style bitmap asset
-        fill_bitmap_data_from_symbol(activation, &compressed)
+        fill_bitmap_data_from_symbol(activation, bitmap.compressed())
     } else {
         if character.is_some() {
             //TODO: Determine if mismatched symbols will still work as a
@@ -132,25 +140,26 @@ pub fn init<'gc>(
             );
         }
 
-        let width = args.get_u32(activation, 0)?;
-        let height = args.get_u32(activation, 1)?;
+        let width = args.get_u32(0);
+        let height = args.get_u32(1);
         let transparency = args.get_bool(2);
-        let fill_color = args.get_u32(activation, 3)?;
+        let fill_color = args.get_u32(3);
 
-        if !is_size_valid(activation.context.swf.version(), width, height) {
-            return Err(Error::AvmError(argument_error(
-                activation,
-                "Error #2015: Invalid BitmapData.",
-                2015,
-            )?));
+        if !is_size_valid(activation.context.root_swf.version(), width, height) {
+            return Err(make_error_2015(activation));
         }
 
-        let new_bitmap_data = BitmapData::new(width, height, transparency, fill_color);
-        BitmapDataWrapper::new(GcCell::new(activation.gc(), new_bitmap_data))
+        BitmapData::new(
+            activation.context.gc_context,
+            width,
+            height,
+            transparency,
+            fill_color,
+        )
     };
 
-    new_bitmap_data.init_object2(activation.gc(), this);
-    this.init_bitmap_data(activation.gc(), new_bitmap_data);
+    new_bitmap_data.init_object2(activation.gc(), bitmap_data_obj);
+    bitmap_data_obj.init_bitmap_data(activation.gc(), new_bitmap_data);
 
     Ok(Value::Undefined)
 }
@@ -159,7 +168,7 @@ pub fn init<'gc>(
 pub fn get_width<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -175,7 +184,7 @@ pub fn get_width<'gc>(
 pub fn get_height<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -191,7 +200,7 @@ pub fn get_height<'gc>(
 pub fn get_transparent<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -207,14 +216,14 @@ pub fn get_transparent<'gc>(
 pub fn scroll<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(bitmap_data) = this.as_bitmap_data() {
         bitmap_data.check_valid(activation)?;
-        let x = args.get_i32(activation, 0)?;
-        let y = args.get_i32(activation, 1)?;
+        let x = args.get_i32(0);
+        let y = args.get_i32(1);
 
         operations::scroll(
             activation.gc(),
@@ -232,7 +241,7 @@ pub fn scroll<'gc>(
 pub fn copy_pixels<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -247,40 +256,24 @@ pub fn copy_pixels<'gc>(
 
         let dest_point = args.get_object(activation, 2, "destPoint")?;
 
-        let dest_x = dest_point
-            .get_slot(point_slots::X)
-            .coerce_to_i32(activation)?;
-        let dest_y = dest_point
-            .get_slot(point_slots::Y)
-            .coerce_to_i32(activation)?;
+        let (dest_x, dest_y) = get_point_x_y(activation, dest_point)?;
 
         if let Some(src_bitmap) = source_bitmap.as_bitmap_data() {
             src_bitmap.check_valid(activation)?;
 
             let mut alpha_source = None;
 
-            if args.len() >= 4 {
-                if let Some(alpha_bitmap) = args
-                    .get(3)
-                    .and_then(|o| o.as_object())
-                    .and_then(|o| o.as_bitmap_data())
-                {
-                    // Testing shows that a null/undefined 'alphaPoint' parameter is treated
-                    // as 'new Point(0, 0)'
-                    let mut x = 0;
-                    let mut y = 0;
+            if let Some(alpha_bitmap) = args.try_get_object(3).and_then(|o| o.as_bitmap_data()) {
+                // Testing shows that a null/undefined 'alphaPoint' parameter is treated
+                // as 'new Point(0, 0)'
+                let mut x = 0;
+                let mut y = 0;
 
-                    if let Some(alpha_point) = args.try_get_object(activation, 4) {
-                        x = alpha_point
-                            .get_slot(point_slots::X)
-                            .coerce_to_i32(activation)?;
-                        y = alpha_point
-                            .get_slot(point_slots::Y)
-                            .coerce_to_i32(activation)?;
-                    }
-
-                    alpha_source = Some((alpha_bitmap, (x, y)));
+                if let Some(alpha_point) = args.try_get_object(4) {
+                    (x, y) = get_point_x_y(activation, alpha_point)?;
                 }
+
+                alpha_source = Some((alpha_bitmap, (x, y)));
             }
 
             let merge_alpha = args.get_bool(5);
@@ -316,7 +309,7 @@ pub fn copy_pixels<'gc>(
 pub fn get_pixels<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -324,7 +317,7 @@ pub fn get_pixels<'gc>(
         bitmap_data.check_valid(activation)?;
         let rectangle = args.get_object(activation, 0, "rect")?;
         let (x, y, width, height) = get_rectangle_x_y_width_height(activation, rectangle)?;
-        let mut storage = ByteArrayStorage::new();
+        let mut storage = ByteArrayStorage::new(activation.context);
 
         operations::get_pixels_as_byte_array(
             activation,
@@ -336,7 +329,7 @@ pub fn get_pixels<'gc>(
             &mut storage,
         )?;
 
-        let bytearray = ByteArrayObject::from_storage(activation, storage)?;
+        let bytearray = ByteArrayObject::from_storage(activation.context, storage);
         return Ok(bytearray.into());
     }
 
@@ -347,7 +340,7 @@ pub fn get_pixels<'gc>(
 pub fn copy_pixels_to_byte_array<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -374,7 +367,7 @@ pub fn copy_pixels_to_byte_array<'gc>(
 pub fn get_vector<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -395,7 +388,7 @@ pub fn get_vector<'gc>(
         let value_type = activation.avm2().class_defs().uint;
         let new_storage = VectorStorage::from_values(pixels, false, Some(value_type));
 
-        return Ok(VectorObject::from_vector(new_storage, activation)?.into());
+        return Ok(VectorObject::from_vector(new_storage, activation).into());
     }
 
     Ok(Value::Undefined)
@@ -405,14 +398,14 @@ pub fn get_vector<'gc>(
 pub fn get_pixel<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(bitmap_data) = this.as_bitmap_data() {
         bitmap_data.check_valid(activation)?;
-        let x = args.get_u32(activation, 0)?;
-        let y = args.get_u32(activation, 1)?;
+        let x = args.get_u32(0);
+        let y = args.get_u32(1);
         let col = operations::get_pixel(bitmap_data, activation.context.renderer, x, y);
         return Ok(col.into());
     }
@@ -424,14 +417,14 @@ pub fn get_pixel<'gc>(
 pub fn get_pixel32<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(bitmap_data) = this.as_bitmap_data() {
         bitmap_data.check_valid(activation)?;
-        let x = args.get_u32(activation, 0)?;
-        let y = args.get_u32(activation, 1)?;
+        let x = args.get_u32(0);
+        let y = args.get_u32(1);
         let pixel = operations::get_pixel32(bitmap_data, activation.context.renderer, x, y);
         return Ok(pixel.into());
     }
@@ -443,14 +436,14 @@ pub fn get_pixel32<'gc>(
 pub fn set_pixel<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(bitmap_data) = this.as_bitmap_data() {
-        let x = args.get_u32(activation, 0)?;
-        let y = args.get_u32(activation, 1)?;
-        let color = args.get_u32(activation, 2)?;
+        let x = args.get_u32(0);
+        let y = args.get_u32(1);
+        let color = args.get_u32(2);
         operations::set_pixel(
             activation.gc(),
             activation.context.renderer,
@@ -468,16 +461,16 @@ pub fn set_pixel<'gc>(
 pub fn set_pixel32<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(bitmap_data) = this.as_bitmap_data() {
         bitmap_data.check_valid(activation)?;
 
-        let x = args.get_u32(activation, 0)?;
-        let y = args.get_u32(activation, 1)?;
-        let color = args.get_u32(activation, 2)?;
+        let x = args.get_u32(0);
+        let y = args.get_u32(1);
+        let color = args.get_u32(2);
 
         operations::set_pixel32(
             activation.gc(),
@@ -496,7 +489,7 @@ pub fn set_pixel32<'gc>(
 pub fn set_pixels<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -530,7 +523,7 @@ pub fn set_pixels<'gc>(
 pub fn set_vector<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -586,7 +579,7 @@ pub fn set_vector<'gc>(
 pub fn copy_channel<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -597,16 +590,11 @@ pub fn copy_channel<'gc>(
         let source_rect = args.get_object(activation, 1, "sourceRect")?;
         let dest_point = args.get_object(activation, 2, "destPoint")?;
 
-        let dest_x = dest_point
-            .get_slot(point_slots::X)
-            .coerce_to_i32(activation)?;
-        let dest_y = dest_point
-            .get_slot(point_slots::Y)
-            .coerce_to_i32(activation)?;
+        let (dest_x, dest_y) = get_point_x_y(activation, dest_point)?;
 
-        let source_channel = args.get_i32(activation, 3)?;
+        let source_channel = args.get_i32(3);
 
-        let dest_channel = args.get_i32(activation, 4)?;
+        let dest_channel = args.get_i32(4);
 
         if let Some(source_bitmap) = source_bitmap.as_bitmap_data() {
             //TODO: what if source is disposed
@@ -632,25 +620,25 @@ pub fn copy_channel<'gc>(
 pub fn flood_fill<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    if let Some(bitmap_data) = this.as_bitmap_data() {
-        if !bitmap_data.disposed() {
-            let x = args.get_u32(activation, 0)?;
-            let y = args.get_u32(activation, 1)?;
-            let color = args.get_u32(activation, 2)?;
+    if let Some(bitmap_data) = this.as_bitmap_data()
+        && !bitmap_data.disposed()
+    {
+        let x = args.get_u32(0);
+        let y = args.get_u32(1);
+        let color = args.get_u32(2);
 
-            operations::flood_fill(
-                activation.gc(),
-                activation.context.renderer,
-                bitmap_data,
-                x,
-                y,
-                color,
-            );
-        }
+        operations::flood_fill(
+            activation.gc(),
+            activation.context.renderer,
+            bitmap_data,
+            x,
+            y,
+            color,
+        );
     }
 
     Ok(Value::Undefined)
@@ -659,21 +647,21 @@ pub fn flood_fill<'gc>(
 pub fn noise<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    let low = args.get_u32(activation, 1)? as u8;
+    let low = args.get_u32(1) as u8;
 
-    let high = args.get_u32(activation, 2)? as u8;
+    let high = args.get_u32(2) as u8;
 
-    let channel_options = ChannelOptions::from_bits_truncate(args.get_u32(activation, 3)? as u8);
+    let channel_options = ChannelOptions::from_bits_truncate(args.get_u32(3) as u8);
 
     let gray_scale = args.get_bool(4);
 
     if let Some(bitmap_data) = this.as_bitmap_data() {
         bitmap_data.check_valid(activation)?;
-        let random_seed = args.get_i32(activation, 0)?;
+        let random_seed = args.get_i32(0);
         operations::noise(
             activation.gc(),
             bitmap_data,
@@ -690,39 +678,35 @@ pub fn noise<'gc>(
 pub fn color_transform<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    if let Some(bitmap_data) = this.as_bitmap_data() {
-        if !bitmap_data.disposed() {
-            // TODO: Re-use `object_to_rectangle` in `movie_clip.rs`.
-            let rectangle = args.get_object(activation, 0, "rect")?;
-            let (x, y, width, height) = get_rectangle_x_y_width_height(activation, rectangle)?;
+    if let Some(bitmap_data) = this.as_bitmap_data()
+        && !bitmap_data.disposed()
+    {
+        // TODO: Re-use `object_to_rectangle` in `movie_clip.rs`.
+        let rectangle = args.get_object(activation, 0, "rect")?;
+        let (x, y, width, height) = get_rectangle_x_y_width_height(activation, rectangle)?;
 
-            let x_min = x.max(0) as u32;
-            let x_max = (x + width) as u32;
-            let y_min = y.max(0) as u32;
-            let y_max = (y + height) as u32;
+        let x_min = x.max(0) as u32;
+        let x_max = (x + width) as u32;
+        let y_min = y.max(0) as u32;
+        let y_max = (y + height) as u32;
 
-            let color_transform = args.get_object(activation, 1, "colorTransform")?;
-            let color_transform =
-                crate::avm2::globals::flash::geom::transform::object_to_color_transform(
-                    color_transform,
-                    activation,
-                )?;
+        let color_transform = args.get_object(activation, 1, "colorTransform")?;
+        let color_transform = object_to_color_transform(color_transform);
 
-            operations::color_transform(
-                activation.gc(),
-                activation.context.renderer,
-                bitmap_data,
-                x_min,
-                y_min,
-                x_max,
-                y_max,
-                &color_transform,
-            );
-        }
+        operations::color_transform(
+            activation.gc(),
+            activation.context.renderer,
+            bitmap_data,
+            x_min,
+            y_min,
+            x_max,
+            y_max,
+            &color_transform,
+        );
     }
 
     Ok(Value::Undefined)
@@ -731,42 +715,40 @@ pub fn color_transform<'gc>(
 pub fn get_color_bounds_rect<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    if let Some(bitmap_data) = this.as_bitmap_data() {
-        if !bitmap_data.disposed() {
-            let find_color = args.get_bool(2);
+    let Some(bitmap_data) = this.as_bitmap_data().filter(|d| !d.disposed()) else {
+        return Ok(Value::Undefined);
+    };
 
-            let mask = args.get_u32(activation, 0)?;
-            let color = args.get_u32(activation, 1)?;
+    let find_color = args.get_bool(2);
 
-            let (x, y, w, h) = operations::color_bounds_rect(
-                activation.context.renderer,
-                bitmap_data,
-                find_color,
-                mask,
-                color,
-            );
+    let mask = args.get_u32(0);
+    let color = args.get_u32(1);
 
-            let rect = activation
-                .avm2()
-                .classes()
-                .rectangle
-                .construct(activation, &[x.into(), y.into(), w.into(), h.into()])?;
+    let (x, y, w, h) = operations::color_bounds_rect(
+        activation.context.renderer,
+        bitmap_data,
+        find_color,
+        mask,
+        color,
+    );
 
-            return Ok(rect);
-        }
-    }
+    let rect = activation
+        .avm2()
+        .classes()
+        .rectangle
+        .construct(activation, &[x.into(), y.into(), w.into(), h.into()])?;
 
-    Ok(Value::Undefined)
+    Ok(rect)
 }
 
 pub fn lock<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     // `BitmapData.lock` tells Flash Player to temporarily stop updating the player's
     // dirty region for any Bitmap stage instances displaying this BitmapData.
@@ -785,7 +767,7 @@ pub fn lock<'gc>(
 pub fn unlock<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     // No effect (see comments for `lock`).
     Ok(Value::Undefined)
@@ -794,141 +776,114 @@ pub fn unlock<'gc>(
 pub fn hit_test<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    if let Some(bitmap_data) = this.as_bitmap_data() {
-        if !bitmap_data.disposed() {
-            let first_point = args.get_object(activation, 0, "firstPoint")?;
-            let top_left = (
-                first_point
-                    .get_slot(point_slots::X)
-                    .coerce_to_i32(activation)?,
-                first_point
-                    .get_slot(point_slots::Y)
-                    .coerce_to_i32(activation)?,
-            );
-            let source_threshold = args.get_u32(activation, 1)?.clamp(0, u8::MAX.into()) as u8;
-            let compare_object = args.get_object(activation, 2, "secondObject")?;
-            let point_class = activation.avm2().classes().point.inner_class_definition();
-            let rectangle_class = activation
-                .avm2()
-                .classes()
-                .rectangle
-                .inner_class_definition();
+    let Some(bitmap_data) = this.as_bitmap_data().filter(|d| !d.disposed()) else {
+        return Ok(false.into());
+    };
 
-            if compare_object.is_of_type(point_class) {
-                let test_point = (
-                    compare_object
-                        .get_slot(point_slots::X)
-                        .coerce_to_i32(activation)?
-                        - top_left.0,
-                    compare_object
-                        .get_slot(point_slots::Y)
-                        .coerce_to_i32(activation)?
-                        - top_left.1,
-                );
-                return Ok(Value::Bool(operations::hit_test_point(
-                    activation.context.renderer,
-                    bitmap_data,
-                    source_threshold,
-                    test_point,
-                )));
-            } else if compare_object.is_of_type(rectangle_class) {
-                let test_point = (
-                    compare_object
-                        .get_slot(rectangle_slots::X)
-                        .coerce_to_i32(activation)?
-                        - top_left.0,
-                    compare_object
-                        .get_slot(rectangle_slots::Y)
-                        .coerce_to_i32(activation)?
-                        - top_left.1,
-                );
-                let size = (
-                    compare_object
-                        .get_slot(rectangle_slots::WIDTH)
-                        .coerce_to_i32(activation)?,
-                    compare_object
-                        .get_slot(rectangle_slots::HEIGHT)
-                        .coerce_to_i32(activation)?,
-                );
-                return Ok(Value::Bool(operations::hit_test_rectangle(
-                    activation.context.renderer,
-                    bitmap_data,
-                    source_threshold,
-                    test_point,
-                    size,
-                )));
-            } else if let Some(other_bmd) = compare_object.as_bitmap_data() {
-                other_bmd.check_valid(activation)?;
-                let second_point = args.get_object(activation, 3, "secondBitmapDataPoint")?;
-                let second_point = (
-                    second_point
-                        .get_slot(point_slots::X)
-                        .coerce_to_i32(activation)?,
-                    second_point
-                        .get_slot(point_slots::Y)
-                        .coerce_to_i32(activation)?,
-                );
-                let second_threshold = args.get_u32(activation, 4)?.clamp(0, u8::MAX.into()) as u8;
+    let first_point = args.get_object(activation, 0, "firstPoint")?;
+    let top_left = get_point_x_y(activation, first_point)?;
+    let source_threshold = args.get_u32(1).clamp(0, u8::MAX.into()) as u8;
+    let compare_object = args.get_value(2);
+    let point_class = activation.avm2().classes().point.inner_class_definition();
+    let rectangle_class = activation
+        .avm2()
+        .classes()
+        .rectangle
+        .inner_class_definition();
 
-                let result = operations::hit_test_bitmapdata(
-                    activation.context.renderer,
-                    bitmap_data,
-                    top_left,
-                    source_threshold,
-                    other_bmd,
-                    second_point,
-                    second_threshold,
-                );
-                return Ok(Value::Bool(result));
-            } else if let Some(bitmap) = compare_object
-                .as_display_object()
-                .and_then(|dobj| dobj.as_bitmap())
-            {
-                let other_bmd = bitmap.bitmap_data_wrapper();
-                other_bmd.check_valid(activation)?;
-                let second_point = args.get_object(activation, 3, "secondBitmapDataPoint")?;
-                let second_point = (
-                    second_point
-                        .get_slot(point_slots::X)
-                        .coerce_to_i32(activation)?,
-                    second_point
-                        .get_slot(point_slots::Y)
-                        .coerce_to_i32(activation)?,
-                );
-                let second_threshold = args.get_u32(activation, 4)?.clamp(0, u8::MAX.into()) as u8;
+    let Value::Object(compare_object) = compare_object else {
+        // This is the error message Flash Player produces. Even though it's misleading.
+        return Err(make_error_2005(activation, 0, "BitmapData"));
+    };
 
-                return Ok(Value::Bool(operations::hit_test_bitmapdata(
-                    activation.context.renderer,
-                    bitmap_data,
-                    top_left,
-                    source_threshold,
-                    other_bmd,
-                    second_point,
-                    second_threshold,
-                )));
-            } else {
-                // This is the error message Flash Player produces. Even though it's misleading.
-                return Err(Error::AvmError(argument_error(
-                    activation,
-                    "Parameter 0 is of the incorrect type. Should be type BitmapData.",
-                    2005,
-                )?));
-            }
-        }
+    if compare_object.is_of_type(point_class) {
+        let (x, y) = get_point_x_y(activation, compare_object)?;
+        let test_point = (x - top_left.0, y - top_left.1);
+
+        Ok(Value::Bool(operations::hit_test_point(
+            activation.context.renderer,
+            bitmap_data,
+            source_threshold,
+            test_point,
+        )))
+    } else if compare_object.is_of_type(rectangle_class) {
+        let test_point = (
+            compare_object
+                .get_slot(rectangle_slots::X)
+                .coerce_to_i32(activation)?
+                - top_left.0,
+            compare_object
+                .get_slot(rectangle_slots::Y)
+                .coerce_to_i32(activation)?
+                - top_left.1,
+        );
+        let size = (
+            compare_object
+                .get_slot(rectangle_slots::WIDTH)
+                .coerce_to_i32(activation)?,
+            compare_object
+                .get_slot(rectangle_slots::HEIGHT)
+                .coerce_to_i32(activation)?,
+        );
+
+        Ok(Value::Bool(operations::hit_test_rectangle(
+            activation.context.renderer,
+            bitmap_data,
+            source_threshold,
+            test_point,
+            size,
+        )))
+    } else if let Some(other_bmd) = compare_object.as_bitmap_data() {
+        other_bmd.check_valid(activation)?;
+        let second_point = args.get_object(activation, 3, "secondBitmapDataPoint")?;
+        let second_point = get_point_x_y(activation, second_point)?;
+        let second_threshold = args.get_u32(4).clamp(0, u8::MAX.into()) as u8;
+
+        let result = operations::hit_test_bitmapdata(
+            activation.context.renderer,
+            bitmap_data,
+            top_left,
+            source_threshold,
+            other_bmd,
+            second_point,
+            second_threshold,
+        );
+
+        Ok(Value::Bool(result))
+    } else if let Some(bitmap) = compare_object
+        .as_display_object()
+        .and_then(|dobj| dobj.as_bitmap())
+    {
+        let other_bmd = bitmap.bitmap_data();
+        other_bmd.check_valid(activation)?;
+        let second_point = args.get_object(activation, 3, "secondBitmapDataPoint")?;
+        let second_point = get_point_x_y(activation, second_point)?;
+        let second_threshold = args.get_u32(4).clamp(0, u8::MAX.into()) as u8;
+
+        Ok(Value::Bool(operations::hit_test_bitmapdata(
+            activation.context.renderer,
+            bitmap_data,
+            top_left,
+            source_threshold,
+            other_bmd,
+            second_point,
+            second_threshold,
+        )))
+    } else {
+        // This is the error message Flash Player produces. Even though it's misleading.
+        Err(make_error_2005(activation, 0, "BitmapData"))
     }
-
-    Ok(false.into())
 }
 
 /// Implements `BitmapData.draw`
 pub fn draw<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -936,20 +891,15 @@ pub fn draw<'gc>(
         let mut transform = Transform::default();
         let mut blend_mode = BlendMode::Normal;
 
-        if let Some(matrix) = args.try_get_object(activation, 1) {
-            transform.matrix =
-                crate::avm2::globals::flash::geom::transform::object_to_matrix(matrix, activation)?;
+        if let Some(matrix) = args.try_get_object(1) {
+            transform.matrix = object_to_matrix(matrix);
         }
 
-        if let Some(color_transform) = args.try_get_object(activation, 2) {
-            transform.color_transform =
-                crate::avm2::globals::flash::geom::transform::object_to_color_transform(
-                    color_transform,
-                    activation,
-                )?;
+        if let Some(color_transform) = args.try_get_object(2) {
+            transform.color_transform = object_to_color_transform(color_transform);
         }
 
-        if let Some(mode) = args.try_get_string(activation, 3)? {
+        if let Some(mode) = args.try_get_string(3) {
             if let Ok(mode) = BlendMode::from_str(&mode.to_string()) {
                 blend_mode = mode;
             } else {
@@ -960,11 +910,8 @@ pub fn draw<'gc>(
 
         let mut clip_rect = None;
 
-        if let Some(clip_rect_obj) = args.try_get_object(activation, 4) {
-            clip_rect = Some(super::display_object::object_to_rectangle(
-                activation,
-                clip_rect_obj,
-            )?);
+        if let Some(clip_rect_obj) = args.try_get_object(4) {
+            clip_rect = Some(object_to_rectangle(clip_rect_obj));
         }
 
         let smoothing = args.get_bool(5);
@@ -1009,7 +956,7 @@ pub fn draw<'gc>(
 pub fn draw_with_quality<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1017,20 +964,15 @@ pub fn draw_with_quality<'gc>(
         let mut transform = Transform::default();
         let mut blend_mode = BlendMode::Normal;
 
-        if let Some(matrix) = args.try_get_object(activation, 1) {
-            transform.matrix =
-                crate::avm2::globals::flash::geom::transform::object_to_matrix(matrix, activation)?;
+        if let Some(matrix) = args.try_get_object(1) {
+            transform.matrix = object_to_matrix(matrix);
         }
 
-        if let Some(color_transform) = args.try_get_object(activation, 2) {
-            transform.color_transform =
-                crate::avm2::globals::flash::geom::transform::object_to_color_transform(
-                    color_transform,
-                    activation,
-                )?;
+        if let Some(color_transform) = args.try_get_object(2) {
+            transform.color_transform = object_to_color_transform(color_transform);
         }
 
-        if let Some(mode) = args.try_get_string(activation, 3)? {
+        if let Some(mode) = args.try_get_string(3) {
             if let Ok(mode) = BlendMode::from_str(&mode.to_string()) {
                 blend_mode = mode;
             } else {
@@ -1041,11 +983,8 @@ pub fn draw_with_quality<'gc>(
 
         let mut clip_rect = None;
 
-        if let Some(clip_rect_obj) = args.try_get_object(activation, 4) {
-            clip_rect = Some(super::display_object::object_to_rectangle(
-                activation,
-                clip_rect_obj,
-            )?);
+        if let Some(clip_rect_obj) = args.try_get_object(4) {
+            clip_rect = Some(object_to_rectangle(clip_rect_obj));
         }
 
         let smoothing = args.get_bool(5);
@@ -1061,7 +1000,7 @@ pub fn draw_with_quality<'gc>(
         };
 
         // Unknown quality defaults to stage's quality
-        let quality = if let Some(quality) = args.try_get_string(activation, 6)? {
+        let quality = if let Some(quality) = args.try_get_string(6) {
             match quality.parse() {
                 Ok(quality) => quality,
                 Err(_) => return Err(make_error_2004(activation, Error2004Type::ArgumentError)),
@@ -1093,13 +1032,13 @@ pub fn draw_with_quality<'gc>(
 pub fn fill_rect<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     let rectangle = args.get_object(activation, 0, "rect")?;
 
-    let color = args.get_u32(activation, 1)?;
+    let color = args.get_u32(1);
 
     if let Some(bitmap_data) = this.as_bitmap_data() {
         bitmap_data.check_valid(activation)?;
@@ -1123,7 +1062,7 @@ pub fn fill_rect<'gc>(
 pub fn dispose<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1139,7 +1078,7 @@ pub fn dispose<'gc>(
 pub fn get_rect<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1161,7 +1100,7 @@ pub fn get_rect<'gc>(
 pub fn apply_filter<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1171,7 +1110,7 @@ pub fn apply_filter<'gc>(
             .as_bitmap_data()
             .unwrap();
         let source_rect = args.get_object(activation, 1, "sourceRect")?;
-        let mut source_rect = super::display_object::object_to_rectangle(activation, source_rect)?;
+        let mut source_rect = object_to_rectangle(source_rect);
         let filter = args.get_object(activation, 3, "filter")?;
         let filter = Filter::from_avm2_object(activation, filter)?;
 
@@ -1214,14 +1153,7 @@ pub fn apply_filter<'gc>(
             source_rect.height().to_pixels().ceil() as u32,
         );
         let dest_point = args.get_object(activation, 2, "destPoint")?;
-        let dest_point = (
-            dest_point
-                .get_slot(point_slots::X)
-                .coerce_to_u32(activation)?,
-            dest_point
-                .get_slot(point_slots::Y)
-                .coerce_to_u32(activation)?,
-        );
+        let dest_point = get_point_x_y(activation, dest_point)?;
 
         operations::apply_filter(
             activation.context,
@@ -1240,23 +1172,20 @@ pub fn apply_filter<'gc>(
 pub fn clone<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    if let Some(bitmap_data) = this.as_bitmap_data() {
-        if !bitmap_data.disposed() {
-            let new_bitmap_data = bitmap_data.clone_data(activation.context.renderer);
+    if let Some(bitmap_data) = this.as_bitmap_data()
+        && !bitmap_data.disposed()
+    {
+        let new_bitmap_data =
+            bitmap_data.clone_data(activation.context.gc_context, activation.context.renderer);
 
-            let class = activation.avm2().classes().bitmapdata;
-            let new_bitmap_data_object = BitmapDataObject::from_bitmap_data_internal(
-                activation,
-                BitmapDataWrapper::new(GcCell::new(activation.gc(), new_bitmap_data)),
-                class,
-            )?;
+        let new_bitmap_data_object =
+            BitmapDataObject::from_bitmap_data(activation.context, new_bitmap_data);
 
-            return Ok(new_bitmap_data_object.into());
-        }
+        return Ok(new_bitmap_data_object.into());
     }
     Ok(Value::Undefined)
 }
@@ -1265,7 +1194,7 @@ pub fn clone<'gc>(
 pub fn palette_map<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1277,7 +1206,7 @@ pub fn palette_map<'gc>(
             .unwrap();
 
         let source_rect = args.get_object(activation, 1, "sourceRect")?;
-        let source_rect = super::display_object::object_to_rectangle(activation, source_rect)?;
+        let source_rect = object_to_rectangle(source_rect);
         let source_point = (
             source_rect.x_min.to_pixels().floor() as i32,
             source_rect.y_min.to_pixels().floor() as i32,
@@ -1287,20 +1216,13 @@ pub fn palette_map<'gc>(
             source_rect.height().to_pixels().ceil() as i32,
         );
         let dest_point = args.get_object(activation, 2, "destPoint")?;
-        let dest_point = (
-            dest_point
-                .get_slot(point_slots::X)
-                .coerce_to_i32(activation)?,
-            dest_point
-                .get_slot(point_slots::Y)
-                .coerce_to_i32(activation)?,
-        );
+        let dest_point = get_point_x_y(activation, dest_point)?;
 
         let mut get_channel = |index: usize, shift: usize| -> Result<[u32; 256], Error<'gc>> {
-            let arg = args.get(index).unwrap_or(&Value::Null);
+            let arg = args.try_get_object(index);
             let mut array = [0_u32; 256];
             for (i, item) in array.iter_mut().enumerate() {
-                *item = if let Value::Object(arg) = arg {
+                *item = if let Some(arg) = arg {
                     arg.get_enumerant_value(i as u32, activation)?
                         .coerce_to_u32(activation)?
                 } else {
@@ -1335,68 +1257,58 @@ pub fn palette_map<'gc>(
 pub fn perlin_noise<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    if let Some(bitmap_data) = this.as_bitmap_data() {
-        if !bitmap_data.disposed() {
-            let base_x = args.get_f64(activation, 0)?;
-            let base_y = args.get_f64(activation, 1)?;
-            let num_octaves = args.get_u32(activation, 2)? as usize;
-            let seed = args.get_i32(activation, 3)? as i64;
-            let stitch = args.get_bool(4);
-            let fractal_noise = args.get_bool(5);
-            let channel_options =
-                ChannelOptions::from_bits_truncate(args.get_i32(activation, 6)? as u8);
-            let grayscale = args.get_bool(7);
-            let offsets = args.try_get_object(activation, 8);
+    if let Some(bitmap_data) = this.as_bitmap_data()
+        && !bitmap_data.disposed()
+    {
+        let base_x = args.get_f64(0);
+        let base_y = args.get_f64(1);
+        let num_octaves = args.get_u32(2) as usize;
+        let seed = args.get_i32(3) as i64;
+        let stitch = args.get_bool(4);
+        let fractal_noise = args.get_bool(5);
+        let channel_options = ChannelOptions::from_bits_truncate(args.get_i32(6) as u8);
+        let grayscale = args.get_bool(7);
+        let offsets = args.try_get_object(8);
 
-            let point_class = activation.avm2().classes().point.inner_class_definition();
+        let point_class = activation.avm2().classes().point.inner_class_definition();
 
-            let octave_offsets: Result<Vec<_>, Error<'gc>> = (0..num_octaves)
-                .map(|i| {
-                    if let Some(offsets) = offsets {
-                        if let Some(offsets) = offsets.as_array_storage() {
-                            if let Some(Value::Object(point)) = offsets.get(i) {
-                                if point.is_of_type(point_class) {
-                                    let x = point
-                                        .get_slot(point_slots::X)
-                                        .coerce_to_number(activation)?;
-                                    let y = point
-                                        .get_slot(point_slots::Y)
-                                        .coerce_to_number(activation)?;
+        let octave_offsets: Result<Vec<_>, Error<'gc>> = (0..num_octaves)
+            .map(|i| {
+                if let Some(offsets) = offsets
+                    && let Some(offsets) = offsets.as_array_storage()
+                    && let Some(Value::Object(point)) = offsets.get(i)
+                    && point.is_of_type(point_class)
+                {
+                    let x = point
+                        .get_slot(point_slots::X)
+                        .coerce_to_number(activation)?;
+                    let y = point
+                        .get_slot(point_slots::Y)
+                        .coerce_to_number(activation)?;
 
-                                    Ok((x, y))
-                                } else {
-                                    Ok((0.0, 0.0))
-                                }
-                            } else {
-                                Ok((0.0, 0.0))
-                            }
-                        } else {
-                            Ok((0.0, 0.0))
-                        }
-                    } else {
-                        Ok((0.0, 0.0))
-                    }
-                })
-                .collect();
-            let octave_offsets = octave_offsets?;
+                    Ok((x, y))
+                } else {
+                    Ok((0.0, 0.0))
+                }
+            })
+            .collect();
 
-            operations::perlin_noise(
-                activation.gc(),
-                bitmap_data,
-                (base_x, base_y),
-                num_octaves,
-                seed,
-                stitch,
-                fractal_noise,
-                channel_options,
-                grayscale,
-                octave_offsets,
-            );
-        }
+        operations::perlin_noise(
+            activation.gc(),
+            bitmap_data,
+            (base_x, base_y),
+            num_octaves,
+            seed,
+            stitch,
+            fractal_noise,
+            channel_options,
+            grayscale,
+            octave_offsets?,
+        );
     }
 
     Ok(Value::Undefined)
@@ -1406,65 +1318,50 @@ pub fn perlin_noise<'gc>(
 pub fn threshold<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    if let Some(bitmap_data) = this.as_bitmap_data() {
-        if !bitmap_data.disposed() {
-            let src_bitmap = args.get_object(activation, 0, "sourceBitmapData")?;
-            let source_rect = args.get_object(activation, 1, "sourceRect")?;
-            let dest_point = args.get_object(activation, 2, "destPoint")?;
-            let dest_point = (
-                dest_point
-                    .get_slot(point_slots::X)
-                    .coerce_to_i32(activation)?,
-                dest_point
-                    .get_slot(point_slots::Y)
-                    .coerce_to_i32(activation)?,
-            );
-            let operation = args.try_get_string(activation, 3)?;
-            let threshold = args.get_u32(activation, 4)?;
-            let color = args.get_u32(activation, 5)?;
-            let mask = args.get_u32(activation, 6)?;
-            let copy_source = args.get_bool(7);
+    if let Some(bitmap_data) = this.as_bitmap_data()
+        && !bitmap_data.disposed()
+    {
+        let src_bitmap = args.get_object(activation, 0, "sourceBitmapData")?;
+        let source_rect = args.get_object(activation, 1, "sourceRect")?;
+        let dest_point = args.get_object(activation, 2, "destPoint")?;
+        let dest_point = get_point_x_y(activation, dest_point)?;
+        let operation = args.get_string_non_null(activation, 3, "operationStr")?;
+        let threshold = args.get_u32(4);
+        let color = args.get_u32(5);
+        let mask = args.get_u32(6);
+        let copy_source = args.get_bool(7);
 
-            let operation = if let Some(operation) = operation {
-                if let Some(operation) = ThresholdOperation::from_wstr(&operation) {
-                    operation
-                } else {
-                    // It's wrong but this is what Flash says.
-                    return Err(Error::AvmError(argument_error(
-                        activation,
-                        "Parameter 0 is of the incorrect type. Should be type Operation.",
-                        2005,
-                    )?));
-                }
-            } else {
-                return Err(make_error_2007(activation, "operation"));
-            };
+        let operation = if let Some(operation) = ThresholdOperation::from_wstr(&operation) {
+            operation
+        } else {
+            // It's wrong but this is what Flash says.
+            return Err(make_error_2005(activation, 0, "Operation"));
+        };
 
-            let (src_min_x, src_min_y, src_width, src_height) =
-                get_rectangle_x_y_width_height(activation, source_rect)?;
+        let (src_min_x, src_min_y, src_width, src_height) =
+            get_rectangle_x_y_width_height(activation, source_rect)?;
 
-            if let Some(src_bitmap) = src_bitmap.as_bitmap_data() {
-                src_bitmap.check_valid(activation)?;
+        if let Some(src_bitmap) = src_bitmap.as_bitmap_data() {
+            src_bitmap.check_valid(activation)?;
 
-                return Ok(operations::threshold(
-                    activation.gc(),
-                    activation.context.renderer,
-                    bitmap_data,
-                    src_bitmap,
-                    (src_min_x, src_min_y, src_width, src_height),
-                    dest_point,
-                    operation,
-                    threshold,
-                    color,
-                    mask,
-                    copy_source,
-                )
-                .into());
-            }
+            return Ok(operations::threshold(
+                activation.gc(),
+                activation.context.renderer,
+                bitmap_data,
+                src_bitmap,
+                (src_min_x, src_min_y, src_width, src_height),
+                dest_point,
+                operation,
+                threshold,
+                color,
+                mask,
+                copy_source,
+            )
+            .into());
         }
     }
 
@@ -1475,7 +1372,7 @@ pub fn threshold<'gc>(
 pub fn compare<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1526,18 +1423,13 @@ pub fn compare<'gc>(
     }
 
     match operations::compare(
+        activation.context.gc_context,
         activation.context.renderer,
         this_bitmap_data,
         other_bitmap_data,
     ) {
         Some(bitmap_data) => {
-            let class = activation.avm2().classes().bitmapdata;
-            Ok(BitmapDataObject::from_bitmap_data_internal(
-                activation,
-                BitmapDataWrapper::new(GcCell::new(activation.gc(), bitmap_data)),
-                class,
-            )?
-            .into())
+            Ok(BitmapDataObject::from_bitmap_data(activation.context, bitmap_data).into())
         }
         None => Ok(EQUIVALENT.into()),
     }
@@ -1547,7 +1439,7 @@ pub fn compare<'gc>(
 pub fn pixel_dissolve<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1562,29 +1454,17 @@ pub fn pixel_dissolve<'gc>(
             get_rectangle_x_y_width_height(activation, source_rect)?;
 
         let dest_point = args.get_object(activation, 2, "destPoint")?;
-        let dest_point = (
-            dest_point
-                .get_slot(point_slots::X)
-                .coerce_to_i32(activation)?,
-            dest_point
-                .get_slot(point_slots::Y)
-                .coerce_to_i32(activation)?,
-        );
+        let dest_point = get_point_x_y(activation, dest_point)?;
 
-        let random_seed = args.get_i32(activation, 3)?;
+        let random_seed = args.get_i32(3);
 
-        let num_pixels = args.get_i32(activation, 4)?;
+        let num_pixels = args.get_i32(4);
         if num_pixels < 0 {
-            return Err(Error::AvmError(range_error(
-                activation,
-                &format!("Error #2027: Parameter numPixels must be a non-negative number; got {num_pixels}."),
-                2027,
-            )?));
+            return Err(make_error_2027(activation, "numPixels", num_pixels));
         }
 
-        let fill_color = args.get_u32(activation, 5)?;
+        let fill_color = args.get_u32(5);
 
-        // Apparently, if this check fails, a type error for `null` is given.
         if let Some(src_bitmap_data) = src_bitmap_data.as_bitmap_data() {
             src_bitmap_data.check_valid(activation)?;
 
@@ -1610,53 +1490,135 @@ pub fn pixel_dissolve<'gc>(
 pub fn merge<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    if let Some(bitmap_data) = this.as_bitmap_data() {
-        if !bitmap_data.disposed() {
-            let src_bitmap = args.get_object(activation, 0, "sourceBitmapData")?;
+    if let Some(bitmap_data) = this.as_bitmap_data()
+        && !bitmap_data.disposed()
+    {
+        let src_bitmap = args.get_object(activation, 0, "sourceBitmapData")?;
 
-            let (src_min_x, src_min_y, src_width, src_height) = {
-                let source_rect = args.get_object(activation, 1, "sourceRect")?;
-                get_rectangle_x_y_width_height(activation, source_rect)?
-            };
+        let (src_min_x, src_min_y, src_width, src_height) = {
+            let source_rect = args.get_object(activation, 1, "sourceRect")?;
+            get_rectangle_x_y_width_height(activation, source_rect)?
+        };
 
-            let dest_point = {
-                let dest_point = args.get_object(activation, 2, "destPoint")?;
+        let dest_point = args.get_object(activation, 2, "destPoint")?;
+        let dest_point = get_point_x_y(activation, dest_point)?;
 
-                let x = dest_point
-                    .get_slot(point_slots::X)
-                    .coerce_to_i32(activation)?;
+        let red_mult = args.get_i32(3);
+        let green_mult = args.get_i32(4);
+        let blue_mult = args.get_i32(5);
+        let alpha_mult = args.get_i32(6);
 
-                let y = dest_point
-                    .get_slot(point_slots::Y)
-                    .coerce_to_i32(activation)?;
-
-                (x, y)
-            };
-
-            let red_mult = args.get_i32(activation, 3)?;
-            let green_mult = args.get_i32(activation, 4)?;
-            let blue_mult = args.get_i32(activation, 5)?;
-            let alpha_mult = args.get_i32(activation, 6)?;
-
-            if let Some(src_bitmap) = src_bitmap.as_bitmap_data() {
-                if !src_bitmap.disposed() {
-                    operations::merge(
-                        activation.gc(),
-                        activation.context.renderer,
-                        bitmap_data,
-                        src_bitmap,
-                        (src_min_x, src_min_y, src_width, src_height),
-                        dest_point,
-                        (red_mult, green_mult, blue_mult, alpha_mult),
-                    );
-                }
-            }
+        if let Some(src_bitmap) = src_bitmap.as_bitmap_data()
+            && !src_bitmap.disposed()
+        {
+            operations::merge(
+                activation.gc(),
+                activation.context.renderer,
+                bitmap_data,
+                src_bitmap,
+                (src_min_x, src_min_y, src_width, src_height),
+                dest_point,
+                (red_mult, green_mult, blue_mult, alpha_mult),
+            );
         }
     }
 
     Ok(Value::Undefined)
+}
+
+/// Implements `BitmapData.encode`
+pub fn encode<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    this: Value<'gc>,
+    args: FunctionArgs<'_, 'gc>,
+) -> Result<Value<'gc>, Error<'gc>> {
+    let this = this.as_object().unwrap();
+
+    if let Some(bitmap_data) = this.as_bitmap_data() {
+        bitmap_data.check_valid(activation)?;
+
+        let rectangle = args.get_object(activation, 0, "rect")?;
+        let (x, y, width, height) = get_rectangle_x_y_width_height(activation, rectangle)?;
+
+        let compressor = args.get_object(activation, 1, "compressor")?;
+
+        if width <= 0 || height <= 0 {
+            return Err(make_error_2006(activation, Error2006Type::ArgumentError));
+        }
+
+        let mut region = PixelRegion::for_region_i32(x, y, width, height);
+        region.clamp(bitmap_data.width(), bitmap_data.height());
+
+        if region.width() == 0 || region.height() == 0 {
+            return Err(make_error_2006(activation, Error2006Type::ArgumentError));
+        }
+
+        let output_bytearray = if let Some(ba) = args.try_get_object(2) {
+            ba.as_bytearray_object().unwrap()
+        } else {
+            let storage = ByteArrayStorage::new(activation.context);
+            ByteArrayObject::from_storage(activation.context, storage)
+        };
+
+        let class_defs = activation.avm2().class_defs();
+
+        let options = if compressor.is_of_type(class_defs.jpegencoder_options) {
+            let quality = compressor
+                .get_slot(jpeg_encoder_options_slots::QUALITY)
+                .as_u32();
+
+            if quality > 100 {
+                return Err(make_error_2006(activation, Error2006Type::RangeError));
+            }
+
+            // Flash treats a quality of 0 like 1.
+            EncodeOptions::Jpeg {
+                quality: quality.max(1) as u8,
+            }
+        } else if compressor.is_of_type(class_defs.pngencoder_options) {
+            let fast_compression = compressor
+                .get_slot(png_encoder_options_slots::FAST_COMPRESSION)
+                .coerce_to_boolean();
+
+            EncodeOptions::Png { fast_compression }
+        } else if compressor.is_of_type(class_defs.jpegxrencoder_options) {
+            avm2_stub_method!(
+                activation,
+                "flash.display.BitmapData",
+                "encode",
+                "with JPEGXREncoderOptions"
+            );
+            return Ok(Value::Null);
+        } else {
+            return Err(make_error_2004(activation, Error2004Type::ArgumentError));
+        };
+
+        // Flash's JPEG encoder has the same size limit as libjpeg.
+        const JPEG_MAX_DIMENSION: u32 = 65500;
+        if matches!(options, EncodeOptions::Jpeg { .. })
+            && (region.width() > JPEG_MAX_DIMENSION || region.height() > JPEG_MAX_DIMENSION)
+        {
+            return Err(make_error_3699(activation));
+        }
+
+        operations::encode(
+            bitmap_data,
+            activation.context.renderer,
+            region,
+            options,
+            &mut output_bytearray.storage_mut(),
+        )
+        .map_err(|e| match e {
+            ImageError::IoError(_) => make_error_2006(activation, Error2006Type::RangeError),
+            _ => make_error_3699(activation),
+        })?;
+
+        return Ok(output_bytearray.into());
+    }
+
+    Ok(Value::Null)
 }

@@ -11,16 +11,24 @@ use crate::avm1::globals::drop_shadow_filter::DropShadowFilter;
 use crate::avm1::globals::glow_filter::GlowFilter;
 use crate::avm1::globals::gradient_filter::GradientFilter;
 use crate::avm1::object::NativeObject;
-use crate::avm1::property_decl::{define_properties_on, Declaration};
-use crate::avm1::{Attribute, Object, Value};
+use crate::avm1::property_decl::{DeclContext, PropertyOrder, StaticDeclarations, SystemClass};
+use crate::avm1::{Object, Value};
 use crate::context::UpdateContext;
-use crate::string::StringContext;
 use ruffle_macros::istr;
 use ruffle_render::filters::Filter;
 
-const PROTO_DECLS: &[Declaration] = declare_properties! {
+const PROTO_DECLS: StaticDeclarations = declare_static_properties! {
     "clone" => method(clone);
 };
+
+pub fn create_class<'gc>(
+    context: &mut DeclContext<'_, 'gc>,
+    super_proto: Object<'gc>,
+) -> SystemClass<'gc> {
+    let class = context.empty_class(super_proto, PropertyOrder::PrototypeFirst);
+    context.define_properties_on(class.proto, PROTO_DECLS(context));
+    class
+}
 
 pub fn clone<'gc>(
     activation: &mut Activation<'_, 'gc>,
@@ -57,8 +65,8 @@ pub fn clone<'gc>(
         }
         _ => return Ok(Value::Undefined),
     };
-    let proto = this.get_local_stored(istr!("__proto__"), activation, false);
-    Ok(create_instance(activation, native, proto).into())
+    let proto = this.get_local_stored(istr!("__proto__"), activation);
+    Ok(Object::new_with_native(activation.strings(), proto, native).into())
 }
 
 pub fn avm1_to_filter<'gc>(
@@ -89,51 +97,51 @@ pub fn avm1_to_filter<'gc>(
 }
 
 pub fn filter_to_avm1<'gc>(activation: &mut Activation<'_, 'gc>, filter: Filter) -> Value<'gc> {
-    let (native, proto) = match filter {
+    let (native, class_name) = match filter {
         Filter::BevelFilter(filter) => (
             NativeObject::BevelFilter(BevelFilter::from_filter(activation.gc(), filter)),
-            activation.context.avm1.prototypes().bevel_filter,
+            istr!("BevelFilter"),
         ),
         Filter::BlurFilter(filter) => (
             NativeObject::BlurFilter(BlurFilter::from_filter(activation.gc(), filter)),
-            activation.context.avm1.prototypes().blur_filter,
+            istr!("BlurFilter"),
         ),
         Filter::ColorMatrixFilter(filter) => (
             NativeObject::ColorMatrixFilter(ColorMatrixFilter::from_filter(
                 activation.gc(),
                 filter,
             )),
-            activation.context.avm1.prototypes().color_matrix_filter,
+            istr!("ColorMatrixFilter"),
         ),
         Filter::ConvolutionFilter(filter) => (
             NativeObject::ConvolutionFilter(ConvolutionFilter::from_filter(
                 activation.gc(),
                 filter,
             )),
-            activation.context.avm1.prototypes().convolution_filter,
+            istr!("ConvolutionFilter"),
         ),
         Filter::GlowFilter(filter) => (
             NativeObject::GlowFilter(GlowFilter::from_filter(activation.gc(), filter)),
-            activation.context.avm1.prototypes().glow_filter,
+            istr!("GlowFilter"),
         ),
         Filter::DropShadowFilter(filter) => (
             NativeObject::DropShadowFilter(DropShadowFilter::from_filter(activation.gc(), filter)),
-            activation.context.avm1.prototypes().drop_shadow_filter,
+            istr!("DropShadowFilter"),
         ),
         Filter::DisplacementMapFilter(filter) => (
             NativeObject::DisplacementMapFilter(DisplacementMapFilter::from_filter(
                 activation.gc(),
                 filter,
             )),
-            activation.context.avm1.prototypes().displacement_map_filter,
+            istr!("DisplacementMapFilter"),
         ),
         Filter::GradientBevelFilter(filter) => (
             NativeObject::GradientBevelFilter(GradientFilter::from_filter(activation.gc(), filter)),
-            activation.context.avm1.prototypes().gradient_bevel_filter,
+            istr!("GradientBevelFilter"),
         ),
         Filter::GradientGlowFilter(filter) => (
             NativeObject::GradientGlowFilter(GradientFilter::from_filter(activation.gc(), filter)),
-            activation.context.avm1.prototypes().gradient_glow_filter,
+            istr!("GradientGlowFilter"),
         ),
         Filter::ShaderFilter(_) => {
             unreachable!(
@@ -142,35 +150,6 @@ pub fn filter_to_avm1<'gc>(activation: &mut Activation<'_, 'gc>, filter: Filter)
         }
     };
 
-    create_instance(activation, native, Some(proto.into())).into()
-}
-
-pub fn create_instance<'gc>(
-    activation: &mut Activation<'_, 'gc>,
-    native: NativeObject<'gc>,
-    proto: Option<Value<'gc>>,
-) -> Object<'gc> {
-    let result = Object::new(activation.strings(), None);
-    // Set `__proto__` manually since `Object::new()` doesn't support primitive prototypes.
-    // TODO: Pass `proto` to `Object::new()` once possible.
-    if let Some(proto) = proto {
-        result.define_value(
-            activation.gc(),
-            istr!("__proto__"),
-            proto,
-            Attribute::DONT_ENUM | Attribute::DONT_DELETE,
-        );
-    }
-    result.set_native(activation.gc(), native);
-    result
-}
-
-pub fn create_proto<'gc>(
-    context: &mut StringContext<'gc>,
-    proto: Object<'gc>,
-    fn_proto: Object<'gc>,
-) -> Object<'gc> {
-    let object = Object::new(context, Some(proto));
-    define_properties_on(PROTO_DECLS, context, object, fn_proto);
-    object
+    let proto = activation.resolve_prototype([istr!("flash"), istr!("filters"), class_name]);
+    Object::new_with_native(activation.strings(), proto, native).into()
 }

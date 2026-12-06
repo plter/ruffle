@@ -1,10 +1,8 @@
 //! `flash.display.Graphics` builtin/prototype
 
-// See: https://github.com/rust-lang/rust-clippy/issues/12917
-#![allow(clippy::doc_lazy_continuation)]
-
 use crate::avm2::activation::Activation;
-use crate::avm2::error::{make_error_2004, make_error_2007, make_error_2008, Error2004Type};
+use crate::avm2::error::{Error2004Type, make_error_2004, make_error_2007, make_error_2008};
+use crate::avm2::function::FunctionArgs;
 use crate::avm2::globals::flash::geom::transform::object_to_matrix;
 use crate::avm2::globals::slots::flash_display_graphics_bitmap_fill as graphics_bitmap_fill_slots;
 use crate::avm2::globals::slots::flash_display_graphics_gradient_fill as graphics_gradient_fill_slots;
@@ -12,7 +10,7 @@ use crate::avm2::globals::slots::flash_display_graphics_path as graphics_path_sl
 use crate::avm2::globals::slots::flash_display_graphics_solid_fill as graphics_solid_fill_slots;
 use crate::avm2::globals::slots::flash_display_graphics_stroke as graphics_stroke_slots;
 use crate::avm2::globals::slots::flash_display_graphics_triangle_path as graphics_triangle_path_slots;
-use crate::avm2::object::{Object, TObject, VectorObject};
+use crate::avm2::object::{Object, TObject as _, VectorObject};
 use crate::avm2::parameters::ParametersExt;
 use crate::avm2::value::Value;
 use crate::avm2::vector::VectorStorage;
@@ -21,11 +19,12 @@ use crate::avm2_stub_method;
 use crate::display_object::TDisplayObject;
 use crate::drawing::Drawing;
 use crate::string::{AvmString, WStr};
+use either::Either;
 use ruffle_render::shape_utils::{DrawCommand, FillRule, GradientType};
 use std::f64::consts::FRAC_1_SQRT_2;
 use swf::{
-    Color, FillStyle, Fixed16, Fixed8, Gradient, GradientInterpolation, GradientRecord,
-    GradientSpread, LineCapStyle, LineJoinStyle, LineStyle, Matrix, Point, Twips,
+    Color, FillStyle, Fixed8, Gradient, GradientInterpolation, GradientRecord, GradientSpread,
+    LineCapStyle, LineJoinStyle, LineStyle, Matrix, Point, Twips,
 };
 
 /// Convert an RGB `color` and `alpha` argument pair into a `swf::Color`.
@@ -36,17 +35,17 @@ fn color_from_args(rgb: u32, alpha: f64) -> Color {
 
 /// Implements `Graphics.beginFill`.
 pub fn begin_fill<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(this) = this.as_display_object() {
-        let color = args.get_u32(activation, 0)?;
-        let alpha = args.get_f64(activation, 1)?;
+        let color = args.get_u32(0);
+        let alpha = args.get_f64(1);
 
-        if let Some(mut draw) = this.as_drawing(activation.gc()) {
+        if let Some(mut draw) = this.as_drawing() {
             draw.set_fill_style(Some(FillStyle::Color(color_from_args(color, alpha))));
         }
     }
@@ -58,7 +57,7 @@ pub fn begin_fill<'gc>(
 pub fn begin_bitmap_fill<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -67,8 +66,8 @@ pub fn begin_bitmap_fill<'gc>(
             .get_object(activation, 0, "bitmap")?
             .as_bitmap_data()
             .expect("Bitmap argument is ensured to be a BitmapData from actionscript");
-        let matrix = if let Some(matrix) = args.try_get_object(activation, 1) {
-            Matrix::from(object_to_matrix(matrix, activation)?)
+        let matrix = if let Some(matrix) = args.try_get_object(1) {
+            Matrix::from(object_to_matrix(matrix))
         } else {
             // Users can explicitly pass in `null` to mean identity matrix
             Matrix::IDENTITY
@@ -80,15 +79,15 @@ pub fn begin_bitmap_fill<'gc>(
 
         let bitmap = ruffle_render::bitmap::BitmapInfo {
             handle,
-            width: bitmap.width() as u16,
-            height: bitmap.height() as u16,
+            width: bitmap.width(),
+            height: bitmap.height(),
         };
         let scale_matrix = Matrix::scale(
             (Twips::TWIPS_PER_PIXEL as i16).into(),
             (Twips::TWIPS_PER_PIXEL as i16).into(),
         );
 
-        if let Some(mut draw) = this.as_drawing(activation.gc()) {
+        if let Some(mut draw) = this.as_drawing() {
             let id = draw.add_bitmap(bitmap);
             draw.set_fill_style(Some(FillStyle::Bitmap {
                 id,
@@ -106,16 +105,16 @@ pub fn begin_bitmap_fill<'gc>(
 pub fn begin_gradient_fill<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(this) = this.as_display_object() {
-        let gradient_type = args.get_string(activation, 0)?;
+        let gradient_type = args.get_string(activation, 0);
         let gradient_type = parse_gradient_type(activation, gradient_type)?;
         let colors = args.get_object(activation, 1, "colors")?;
-        let alphas = args.try_get_object(activation, 2);
-        let ratios = args.try_get_object(activation, 3);
+        let alphas = args.try_get_object(2);
+        let ratios = args.try_get_object(3);
 
         let records = build_gradient_records(
             activation,
@@ -124,19 +123,19 @@ pub fn begin_gradient_fill<'gc>(
             ratios,
         )?;
 
-        let matrix = if let Some(matrix) = args.try_get_object(activation, 4) {
-            Matrix::from(object_to_matrix(matrix, activation)?)
+        let matrix = if let Some(matrix) = args.try_get_object(4) {
+            Matrix::from(object_to_matrix(matrix))
         } else {
             // Users can explicitly pass in `null` to mean identity matrix
             Matrix::IDENTITY
         };
         let spread = args.get_string(activation, 5);
-        let spread = parse_spread_method(spread?);
+        let spread = parse_spread_method(spread);
         let interpolation = args.get_string(activation, 6);
-        let interpolation = parse_interpolation_method(interpolation?);
-        let focal_point = args.get_f64(activation, 7)?;
+        let interpolation = parse_interpolation_method(interpolation);
+        let focal_point = args.get_f64(7);
 
-        if let Some(mut draw) = this.as_drawing(activation.gc()) {
+        if let Some(mut draw) = this.as_drawing() {
             match gradient_type {
                 GradientType::Linear => {
                     draw.set_fill_style(Some(FillStyle::LinearGradient(Gradient {
@@ -254,16 +253,16 @@ fn parse_spread_method(spread_method: AvmString) -> GradientSpread {
 
 /// Implements `Graphics.clear`
 pub fn clear<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    if let Some(this) = this.as_display_object() {
-        if let Some(mut draw) = this.as_drawing(activation.gc()) {
-            draw.clear()
-        }
+    if let Some(this) = this.as_display_object()
+        && let Some(mut draw) = this.as_drawing()
+    {
+        draw.clear()
     }
 
     Ok(Value::Undefined)
@@ -271,19 +270,19 @@ pub fn clear<'gc>(
 
 /// Implements `Graphics.curveTo`.
 pub fn curve_to<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(this) = this.as_display_object() {
-        let control_x = args.get_f64(activation, 0)?;
-        let control_y = args.get_f64(activation, 1)?;
-        let anchor_x = args.get_f64(activation, 2)?;
-        let anchor_y = args.get_f64(activation, 3)?;
+        let control_x = args.get_f64(0);
+        let control_y = args.get_f64(1);
+        let anchor_x = args.get_f64(2);
+        let anchor_y = args.get_f64(3);
 
-        if let Some(mut draw) = this.as_drawing(activation.gc()) {
+        if let Some(mut draw) = this.as_drawing() {
             draw.draw_command(DrawCommand::QuadraticCurveTo {
                 control: Point::from_pixels(control_x, control_y),
                 anchor: Point::from_pixels(anchor_x, anchor_y),
@@ -296,16 +295,16 @@ pub fn curve_to<'gc>(
 
 /// Implements `Graphics.endFill`.
 pub fn end_fill<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    if let Some(this) = this.as_display_object() {
-        if let Some(mut draw) = this.as_drawing(activation.gc()) {
-            draw.set_fill_style(None);
-        }
+    if let Some(this) = this.as_display_object()
+        && let Some(mut draw) = this.as_drawing()
+    {
+        draw.set_fill_style(None);
     }
 
     Ok(Value::Undefined)
@@ -355,25 +354,25 @@ fn scale_mode_to_allow_scale_bits<'gc>(scale_mode: &WStr) -> Result<(bool, bool)
 pub fn line_style<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(this) = this.as_display_object() {
-        let thickness = args.get_f64(activation, 0)?;
+        let thickness = args.get_f64(0);
 
         if thickness.is_nan() {
-            if let Some(mut draw) = this.as_drawing(activation.gc()) {
+            if let Some(mut draw) = this.as_drawing() {
                 draw.set_line_style(None);
             }
         } else {
-            let color = args.get_u32(activation, 1)?;
-            let alpha = args.get_f64(activation, 2)?;
+            let color = args.get_u32(1);
+            let alpha = args.get_f64(2);
             let is_pixel_hinted = args.get_bool(3);
-            let scale_mode = args.get_string(activation, 4)?;
-            let caps = caps_to_cap_style(args.try_get_string(activation, 5)?);
-            let joints = args.try_get_string(activation, 6)?;
-            let miter_limit = args.get_f64(activation, 7)?;
+            let scale_mode = args.get_string(activation, 4);
+            let caps = caps_to_cap_style(args.try_get_string(5));
+            let joints = args.try_get_string(6);
+            let miter_limit = args.get_f64(7);
 
             let width = Twips::from_pixels(thickness.clamp(0.0, 255.0));
             let color = color_from_args(color, alpha);
@@ -391,7 +390,7 @@ pub fn line_style<'gc>(
                 .with_is_pixel_hinted(is_pixel_hinted)
                 .with_allow_close(false);
 
-            if let Some(mut draw) = this.as_drawing(activation.gc()) {
+            if let Some(mut draw) = this.as_drawing() {
                 draw.set_line_style(Some(line_style));
             }
         }
@@ -402,17 +401,17 @@ pub fn line_style<'gc>(
 
 /// Implements `Graphics.lineTo`.
 pub fn line_to<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(this) = this.as_display_object() {
-        let x = Twips::from_pixels(args.get_f64(activation, 0)?);
-        let y = Twips::from_pixels(args.get_f64(activation, 1)?);
+        let x = Twips::from_pixels(args.get_f64(0));
+        let y = Twips::from_pixels(args.get_f64(1));
 
-        if let Some(mut draw) = this.as_drawing(activation.gc()) {
+        if let Some(mut draw) = this.as_drawing() {
             draw.draw_command(DrawCommand::LineTo(Point::new(x, y)));
         }
     }
@@ -422,17 +421,17 @@ pub fn line_to<'gc>(
 
 /// Implements `Graphics.moveTo`.
 pub fn move_to<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(this) = this.as_display_object() {
-        let x = Twips::from_pixels(args.get_f64(activation, 0)?);
-        let y = Twips::from_pixels(args.get_f64(activation, 1)?);
+        let x = Twips::from_pixels(args.get_f64(0));
+        let y = Twips::from_pixels(args.get_f64(1));
 
-        if let Some(mut draw) = this.as_drawing(activation.gc()) {
+        if let Some(mut draw) = this.as_drawing() {
             draw.draw_command(DrawCommand::MoveTo(Point::new(x, y)));
         }
     }
@@ -442,19 +441,19 @@ pub fn move_to<'gc>(
 
 /// Implements `Graphics.drawRect`.
 pub fn draw_rect<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(this) = this.as_display_object() {
-        let x = Twips::from_pixels(args.get_f64(activation, 0)?);
-        let y = Twips::from_pixels(args.get_f64(activation, 1)?);
-        let width = Twips::from_pixels(args.get_f64(activation, 2)?);
-        let height = Twips::from_pixels(args.get_f64(activation, 3)?);
+        let x = Twips::from_pixels(args.get_f64(0));
+        let y = Twips::from_pixels(args.get_f64(1));
+        let width = Twips::from_pixels(args.get_f64(2));
+        let height = Twips::from_pixels(args.get_f64(3));
 
-        if let Some(mut draw) = this.as_drawing(activation.gc()) {
+        if let Some(mut draw) = this.as_drawing() {
             draw.draw_command(DrawCommand::MoveTo(Point::new(x, y)));
             draw.draw_command(DrawCommand::LineTo(Point::new(x + width, y)));
             draw.draw_command(DrawCommand::LineTo(Point::new(x + width, y + height)));
@@ -547,7 +546,7 @@ const UNIT_CIRCLE_POINTS: [(f64, f64); 5] = [
 ]; */
 
 /// Draw a roundrect.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn draw_round_rect_internal(
     draw: &mut Drawing,
     x: f64,
@@ -730,25 +729,25 @@ fn draw_round_rect_internal(
 
 /// Implements `Graphics.drawRoundRect`.
 pub fn draw_round_rect<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(this) = this.as_display_object() {
-        let x = args.get_f64(activation, 0)?;
-        let y = args.get_f64(activation, 1)?;
-        let width = args.get_f64(activation, 2)?;
-        let height = args.get_f64(activation, 3)?;
-        let ellipse_width = args.get_f64(activation, 4)?;
-        let mut ellipse_height = args.get_f64(activation, 5)?;
+        let x = args.get_f64(0);
+        let y = args.get_f64(1);
+        let width = args.get_f64(2);
+        let height = args.get_f64(3);
+        let ellipse_width = args.get_f64(4);
+        let mut ellipse_height = args.get_f64(5);
 
         if ellipse_height.is_nan() {
             ellipse_height = ellipse_width;
         }
 
-        if let Some(mut draw) = this.as_drawing(activation.gc()) {
+        if let Some(mut draw) = this.as_drawing() {
             draw_round_rect_internal(
                 &mut draw,
                 x,
@@ -772,23 +771,23 @@ pub fn draw_round_rect<'gc>(
 
 /// Implements `Graphics.drawRoundRectComplex`
 pub fn draw_round_rect_complex<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(this) = this.as_display_object() {
-        let x = args.get_f64(activation, 0)?;
-        let y = args.get_f64(activation, 1)?;
-        let width = args.get_f64(activation, 2)?;
-        let height = args.get_f64(activation, 3)?;
-        let top_left = args.get_f64(activation, 4)?;
-        let top_right = args.get_f64(activation, 5)?;
-        let bottom_left = args.get_f64(activation, 6)?;
-        let bottom_right = args.get_f64(activation, 7)?;
+        let x = args.get_f64(0);
+        let y = args.get_f64(1);
+        let width = args.get_f64(2);
+        let height = args.get_f64(3);
+        let top_left = args.get_f64(4);
+        let top_right = args.get_f64(5);
+        let bottom_left = args.get_f64(6);
+        let bottom_right = args.get_f64(7);
 
-        if let Some(mut draw) = this.as_drawing(activation.gc()) {
+        if let Some(mut draw) = this.as_drawing() {
             draw_round_rect_internal(
                 &mut draw,
                 x,
@@ -812,18 +811,18 @@ pub fn draw_round_rect_complex<'gc>(
 
 /// Implements `Graphics.drawCircle`.
 pub fn draw_circle<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(this) = this.as_display_object() {
-        let x = args.get_f64(activation, 0)?;
-        let y = args.get_f64(activation, 1)?;
-        let radius = args.get_f64(activation, 2)?;
+        let x = args.get_f64(0);
+        let y = args.get_f64(1);
+        let radius = args.get_f64(2);
 
-        if let Some(mut draw) = this.as_drawing(activation.gc()) {
+        if let Some(mut draw) = this.as_drawing() {
             draw_round_rect_internal(
                 &mut draw,
                 x - radius,
@@ -847,19 +846,19 @@ pub fn draw_circle<'gc>(
 
 /// Implements `Graphics.drawEllipse`.
 pub fn draw_ellipse<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(this) = this.as_display_object() {
-        let x = args.get_f64(activation, 0)?;
-        let y = args.get_f64(activation, 1)?;
-        let width = args.get_f64(activation, 2)?;
-        let height = args.get_f64(activation, 3)?;
+        let x = args.get_f64(0);
+        let y = args.get_f64(1);
+        let width = args.get_f64(2);
+        let height = args.get_f64(3);
 
-        if let Some(mut draw) = this.as_drawing(activation.gc()) {
+        if let Some(mut draw) = this.as_drawing() {
             draw_round_rect_internal(
                 &mut draw,
                 x,
@@ -885,16 +884,16 @@ pub fn draw_ellipse<'gc>(
 pub fn line_gradient_style<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(this) = this.as_display_object() {
         let gradient_type = args.get_string(activation, 0);
-        let gradient_type = parse_gradient_type(activation, gradient_type?)?;
+        let gradient_type = parse_gradient_type(activation, gradient_type)?;
         let colors = args.get_object(activation, 1, "colors")?;
-        let alphas = args.try_get_object(activation, 2);
-        let ratios = args.try_get_object(activation, 3);
+        let alphas = args.try_get_object(2);
+        let ratios = args.try_get_object(3);
 
         let records = build_gradient_records(
             activation,
@@ -902,19 +901,19 @@ pub fn line_gradient_style<'gc>(
             alphas,
             ratios,
         )?;
-        let matrix = if let Some(matrix) = args.try_get_object(activation, 4) {
-            Matrix::from(object_to_matrix(matrix, activation)?)
+        let matrix = if let Some(matrix) = args.try_get_object(4) {
+            Matrix::from(object_to_matrix(matrix))
         } else {
             // Users can explicitly pass in `null` to mean identity matrix
             Matrix::IDENTITY
         };
         let spread = args.get_string(activation, 5);
-        let spread = parse_spread_method(spread?);
+        let spread = parse_spread_method(spread);
         let interpolation = args.get_string(activation, 6);
-        let interpolation = parse_interpolation_method(interpolation?);
-        let focal_point = args.get_f64(activation, 7)?;
+        let interpolation = parse_interpolation_method(interpolation);
+        let focal_point = args.get_f64(7);
 
-        if let Some(mut draw) = this.as_drawing(activation.gc()) {
+        if let Some(mut draw) = this.as_drawing() {
             match gradient_type {
                 GradientType::Linear => {
                     draw.set_line_fill_style(FillStyle::LinearGradient(Gradient {
@@ -949,21 +948,21 @@ pub fn line_gradient_style<'gc>(
 
 /// Implements `Graphics.cubicCurveTo`
 pub fn cubic_curve_to<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(this) = this.as_display_object() {
-        let control_a_x = args.get_f64(activation, 0)?;
-        let control_a_y = args.get_f64(activation, 1)?;
-        let control_b_x = args.get_f64(activation, 2)?;
-        let control_b_y = args.get_f64(activation, 3)?;
-        let anchor_x = args.get_f64(activation, 4)?;
-        let anchor_y = args.get_f64(activation, 5)?;
+        let control_a_x = args.get_f64(0);
+        let control_a_y = args.get_f64(1);
+        let control_b_x = args.get_f64(2);
+        let control_b_y = args.get_f64(3);
+        let anchor_x = args.get_f64(4);
+        let anchor_y = args.get_f64(5);
 
-        if let Some(mut draw) = this.as_drawing(activation.gc()) {
+        if let Some(mut draw) = this.as_drawing() {
             draw.draw_command(DrawCommand::CubicCurveTo {
                 control_a: Point::from_pixels(control_a_x, control_a_y),
                 control_b: Point::from_pixels(control_b_x, control_b_y),
@@ -979,7 +978,7 @@ pub fn cubic_curve_to<'gc>(
 pub fn copy_from<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -990,14 +989,12 @@ pub fn copy_from<'gc>(
             .expect("Bad sourceGraphics");
 
         let source = source
-            .as_drawing(activation.gc())
+            .as_drawing()
             .expect("Missing drawing for sourceGraphics");
 
-        let mut target_drawing = this
-            .as_drawing(activation.gc())
-            .expect("Missing drawing for target");
+        let mut target_drawing = this.as_drawing().expect("Missing drawing for target");
 
-        target_drawing.copy_from(&source);
+        target_drawing.clone_from(&source);
     }
     Ok(Value::Undefined)
 }
@@ -1006,23 +1003,18 @@ pub fn copy_from<'gc>(
 pub fn draw_path<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     let this = this.as_display_object().unwrap();
-    let mut drawing = this.as_drawing(activation.gc()).unwrap();
+    let mut drawing = this.as_drawing().unwrap();
     let commands = args.get_object(activation, 0, "commands")?;
     let data = args.get_object(activation, 1, "data")?;
-    let winding = args.get_string(activation, 2)?;
-
-    let fill_rule = if winding == WStr::from_units(b"nonZero") {
-        FillRule::NonZero
-    } else if winding == WStr::from_units(b"evenOdd") {
-        FillRule::EvenOdd
-    } else {
-        return Err(make_error_2008(activation, "winding"));
-    };
+    let fill_rule = args
+        .get_string(activation, 2)
+        .parse()
+        .map_err(|_| make_error_2008(activation, "winding"))?;
 
     // FIXME - implement fill behavior described in the Flash docs
     // (which is different from just running each command sequentially on `Graphics`)
@@ -1047,36 +1039,182 @@ pub fn draw_path<'gc>(
 pub fn draw_triangles<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    if let Some(this) = this.as_display_object() {
-        if let Some(mut drawing) = this.as_drawing(activation.gc()) {
-            let vertices = args.get_object(activation, 0, "vertices")?;
+    if let Some(this) = this.as_display_object()
+        && let Some(mut drawing) = this.as_drawing()
+    {
+        let vertices = args.get_object(activation, 0, "vertices")?;
 
-            let indices = args.try_get_object(activation, 1);
+        let indices = args.try_get_object(1);
 
-            let uvt_data = args.try_get_object(activation, 2);
+        let uvt_data = args.try_get_object(2);
 
-            let culling = {
-                let culling = args.get_string(activation, 3)?;
-                TriangleCulling::from_string(culling)
-                    .ok_or_else(|| make_error_2004(activation, Error2004Type::ArgumentError))?
-            };
+        let culling = {
+            let culling = args.get_string(activation, 3);
+            TriangleCulling::from_string(culling)
+                .ok_or_else(|| make_error_2004(activation, Error2004Type::ArgumentError))?
+        };
 
-            draw_triangles_internal(
+        // FIXME Triangles should be drawn using non-zero winding rule.
+        //   When fixed, update output.expected.png of avm2/graphics_draw_triangles.
+        avm2_stub_method!(
+            activation,
+            "flash.display.Graphics",
+            "drawTriangles",
+            "winding behavior"
+        );
+
+        if uvt_data.is_some() {
+            avm2_stub_method!(
                 activation,
-                &mut drawing,
-                &vertices,
-                indices.as_ref(),
-                uvt_data.as_ref(),
-                culling,
-            )?;
+                "flash.display.Graphics",
+                "drawTriangles",
+                "with uvt data"
+            );
         }
+
+        draw_triangles_internal(
+            activation,
+            &mut drawing,
+            &vertices,
+            indices.as_ref(),
+            uvt_data.as_ref(),
+            culling,
+        )?;
     }
 
     Ok(Value::Undefined)
+}
+
+/// Like [`slice::as_chunks`], but returns `None` if the slice length
+/// is not a multiple of `N`.
+trait AsChunksExact<T> {
+    fn as_chunks_exact<const N: usize>(&self) -> Option<&[[T; N]]>;
+}
+
+impl<T> AsChunksExact<T> for [T] {
+    fn as_chunks_exact<const N: usize>(&self) -> Option<&[[T; N]]> {
+        let (chunks, remainder) = self.as_chunks::<N>();
+
+        remainder.is_empty().then_some(chunks)
+    }
+}
+
+/// Parsed and validated triangle geometry for `Graphics.drawTriangles`.
+///
+/// # Invariants
+///
+/// * `vertices`, `indices`, and `triangles` are non-empty.
+/// * Every value in `indices` is `< vertices.len()`. Flash stops at the first
+///   out-of-bounds index, so any trailing triples that would have been out of
+///   bounds are dropped at construction time.
+enum TriangleData {
+    /// Triangles described by shared `vertices` and triples of indices into
+    /// that array.
+    Indexed {
+        vertices: Box<[Point<Twips>]>,
+        indices: Box<[[u32; 3]]>,
+    },
+    /// Triangles described as independent vertex triples.
+    Sequential { triangles: Box<[[Point<Twips>; 3]]> },
+}
+
+impl TriangleData {
+    /// Parses raw `Graphics.drawTriangles` arguments into a validated
+    /// [`TriangleData`].
+    ///
+    /// Returns `Ok(None)` for inputs that produce no triangles (empty
+    /// vertices, empty indices, or all indices out of bounds).
+    fn new<'gc>(
+        activation: &mut Activation<'_, 'gc>,
+        vertices: &Object<'gc>,
+        indices: Option<&Object<'gc>>,
+    ) -> Result<Option<Self>, Error<'gc>> {
+        let vertex_storage = vertices
+            .as_vector_storage()
+            .expect("vertices is not a Vector");
+
+        let vertex_pairs = vertex_storage
+            .storage()
+            .as_chunks_exact::<2>()
+            .ok_or_else(|| make_error_2004(activation, Error2004Type::ArgumentError))?;
+
+        if vertex_pairs.is_empty() {
+            return Ok(None);
+        }
+
+        if let Some(indices) = indices {
+            let indices_storage = indices
+                .as_vector_storage()
+                .expect("indices is not a Vector");
+
+            let index_triples = indices_storage
+                .storage()
+                .as_chunks_exact::<3>()
+                .ok_or_else(|| make_error_2004(activation, Error2004Type::ArgumentError))?;
+
+            if index_triples.is_empty() {
+                return Ok(None);
+            }
+
+            let vertices = vertex_pairs
+                .iter()
+                .map(|pair| make_point(pair))
+                .collect::<Box<_>>();
+
+            let num_vertices = vertices.len();
+
+            // `Vector.<int>` elements are always `Value::Integer`
+            let indices: Box<_> = index_triples
+                .iter()
+                .map(|[i0, i1, i2]| [i0.as_u32(), i1.as_u32(), i2.as_u32()])
+                // Flash stops at the first out-of-bounds index.
+                .take_while(|tri| tri.iter().all(|&i| (i as usize) < num_vertices))
+                .collect();
+
+            if indices.is_empty() {
+                return Ok(None);
+            }
+
+            Ok(Some(Self::Indexed { vertices, indices }))
+        } else {
+            let vertex_triples = vertex_pairs
+                .as_chunks_exact::<3>()
+                .ok_or_else(|| make_error_2004(activation, Error2004Type::ArgumentError))?;
+
+            let triangles = vertex_triples
+                .iter()
+                .map(|[p0, p1, p2]| [make_point(p0), make_point(p1), make_point(p2)])
+                .collect::<Box<_>>();
+
+            Ok(Some(Self::Sequential { triangles }))
+        }
+    }
+
+    fn iter_triangles(&self) -> impl Iterator<Item = [Point<Twips>; 3]> + '_ {
+        match self {
+            Self::Indexed { vertices, indices } => {
+                Either::Left(indices.iter().map(|&[i0, i1, i2]| {
+                    [
+                        vertices[i0 as usize],
+                        vertices[i1 as usize],
+                        vertices[i2 as usize],
+                    ]
+                }))
+            }
+            Self::Sequential { triangles } => Either::Right(triangles.iter().copied()),
+        }
+    }
+}
+
+fn make_point([x, y]: &[Value; 2]) -> Point<Twips> {
+    let x = Twips::from_pixels(x.as_f64());
+    let y = Twips::from_pixels(y.as_f64());
+
+    Point::new(x, y)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1099,8 +1237,9 @@ impl TriangleCulling {
         }
     }
 
-    fn cull(self, (a, b, c): Triangle) -> bool {
-        fn triangle_orientation((a, b, c): Triangle) -> i64 {
+    #[inline]
+    fn cull(self, points: [Point<Twips>; 3]) -> bool {
+        fn triangle_orientation([a, b, c]: [Point<Twips>; 3]) -> i64 {
             let ax = a.x.get() as i64;
             let ay = a.y.get() as i64;
             let bx = b.x.get() as i64;
@@ -1112,171 +1251,39 @@ impl TriangleCulling {
 
         match self {
             Self::None => false,
-            Self::Positive => triangle_orientation((a, b, c)) >= 0,
-            Self::Negative => triangle_orientation((a, b, c)) <= 0,
+            Self::Positive => triangle_orientation(points) >= 0,
+            Self::Negative => triangle_orientation(points) <= 0,
         }
     }
 }
-
-type Triangle = (Point<Twips>, Point<Twips>, Point<Twips>);
 
 fn draw_triangles_internal<'gc>(
     activation: &mut Activation<'_, 'gc>,
     drawing: &mut Drawing,
     vertices: &Object<'gc>,
     indices: Option<&Object<'gc>>,
-    uvt_data: Option<&Object<'gc>>,
+    _uvt_data: Option<&Object<'gc>>,
     culling: TriangleCulling,
 ) -> Result<(), Error<'gc>> {
-    // FIXME Triangles should be drawn using non-zero winding rule.
-    //   When fixed, update output.expected.png of avm2/graphics_draw_triangles.
-    avm2_stub_method!(
-        activation,
-        "flash.display.Graphics",
-        "drawTriangles",
-        "winding behavior"
-    );
+    let Some(data) = TriangleData::new(activation, vertices, indices)? else {
+        return Ok(());
+    };
 
-    if uvt_data.is_some() {
-        avm2_stub_method!(
-            activation,
-            "flash.display.Graphics",
-            "drawTriangles",
-            "with uvt data"
-        );
-    }
-
-    let vertices = vertices
-        .as_vector_storage()
-        .expect("vertices is not a Vector");
-
-    if let Some(indices) = indices {
-        if vertices.length() % 2 != 0 {
-            return Err(make_error_2004(activation, Error2004Type::ArgumentError));
-        }
-
-        let indices = indices
-            .as_vector_storage()
-            .expect("indices is not a Vector");
-
-        fn read_point<'gc>(
-            vertices: &VectorStorage<'gc>,
-            index: usize,
-            activation: &mut Activation<'_, 'gc>,
-        ) -> Result<Point<Twips>, Error<'gc>> {
-            let x = {
-                let x = vertices
-                    .get(2 * index, activation)?
-                    .coerce_to_number(activation)?;
-                Twips::from_pixels(x)
-            };
-            let y = {
-                let y = vertices
-                    .get(2 * index + 1, activation)?
-                    .coerce_to_number(activation)?;
-                Twips::from_pixels(y)
-            };
-
-            Ok(Point::new(x, y))
-        }
-
-        fn next_triangle<'gc>(
-            vertices: &VectorStorage<'gc>,
-            indices: &mut impl Iterator<Item = Value<'gc>>,
-            activation: &mut Activation<'_, 'gc>,
-        ) -> Option<Triangle> {
-            match (indices.next(), indices.next(), indices.next()) {
-                (Some(i0), Some(i1), Some(i2)) => {
-                    let i0 = i0.coerce_to_u32(activation).ok()? as usize;
-                    let i1 = i1.coerce_to_u32(activation).ok()? as usize;
-                    let i2 = i2.coerce_to_u32(activation).ok()? as usize;
-
-                    let p0 = read_point(vertices, i0, activation).ok()?;
-                    let p1 = read_point(vertices, i1, activation).ok()?;
-                    let p2 = read_point(vertices, i2, activation).ok()?;
-
-                    Some((p0, p1, p2))
-                }
-                _ => None,
-            }
-        }
-
-        let indices = &mut indices.iter();
-
-        while let Some(triangle) = next_triangle(&vertices, indices, activation) {
-            draw_triangle_internal(triangle, drawing, culling);
-        }
-    } else {
-        if vertices.length() % 6 != 0 {
-            return Err(make_error_2004(activation, Error2004Type::ArgumentError));
-        }
-
-        let mut vertices = vertices.iter();
-
-        fn read_point<'gc>(
-            vertices: &mut impl Iterator<Item = Value<'gc>>,
-            activation: &mut Activation<'_, 'gc>,
-        ) -> Result<Option<Point<Twips>>, Error<'gc>> {
-            let x = {
-                let x = vertices.next();
-                let x = match x {
-                    Some(x) => x.coerce_to_number(activation)?,
-                    None => return Ok(None),
-                };
-                Twips::from_pixels(x)
-            };
-            let y = {
-                let y = vertices.next();
-                let y = match y {
-                    Some(y) => y.coerce_to_number(activation)?,
-                    None => return Ok(None),
-                };
-                Twips::from_pixels(y)
-            };
-
-            Ok(Some(Point::new(x, y)))
-        }
-
-        fn next_triangle<'gc>(
-            vertices: &mut impl Iterator<Item = Value<'gc>>,
-            activation: &mut Activation<'_, 'gc>,
-        ) -> Result<Option<Triangle>, Error<'gc>> {
-            match (
-                read_point(vertices, activation)?,
-                read_point(vertices, activation)?,
-                read_point(vertices, activation)?,
-            ) {
-                (Some(p0), Some(p1), Some(p2)) => Ok(Some((p0, p1, p2))),
-                _ => Ok(None),
-            }
-        }
-
-        while let Some(triangle) = next_triangle(&mut vertices, activation)? {
-            draw_triangle_internal(triangle, drawing, culling);
-        }
+    for [a, b, c] in data.iter_triangles().filter(|&tri| !culling.cull(tri)) {
+        drawing.draw_command(DrawCommand::MoveTo(a));
+        drawing.draw_command(DrawCommand::LineTo(b));
+        drawing.draw_command(DrawCommand::LineTo(c));
+        drawing.draw_command(DrawCommand::LineTo(a));
     }
 
     Ok(())
-}
-
-#[inline]
-fn draw_triangle_internal((a, b, c): Triangle, drawing: &mut Drawing, culling: TriangleCulling) {
-    if culling.cull((a, b, c)) {
-        return;
-    }
-
-    drawing.draw_command(DrawCommand::MoveTo(a));
-
-    drawing.draw_command(DrawCommand::LineTo(b));
-    drawing.draw_command(DrawCommand::LineTo(c));
-    drawing.draw_command(DrawCommand::LineTo(a));
 }
 
 /// Implements `Graphics.drawGraphicsData`
 pub fn draw_graphics_data<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1286,7 +1293,7 @@ pub fn draw_graphics_data<'gc>(
     {
         let this = this.as_display_object().expect("Bad this");
 
-        if let Some(mut drawing) = this.as_drawing(activation.gc()) {
+        if let Some(mut drawing) = this.as_drawing() {
             for elem in vector.iter() {
                 if let Some(obj) = elem.as_object() {
                     handle_igraphics_data(activation, &mut drawing, &obj)?;
@@ -1302,7 +1309,7 @@ pub fn draw_graphics_data<'gc>(
 pub fn line_bitmap_style<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1311,8 +1318,8 @@ pub fn line_bitmap_style<'gc>(
             .get_object(activation, 0, "bitmap")?
             .as_bitmap_data()
             .expect("Bitmap argument is ensured to be a BitmapData from actionscript");
-        let matrix = if let Some(matrix) = args.try_get_object(activation, 1) {
-            Matrix::from(object_to_matrix(matrix, activation)?)
+        let matrix = if let Some(matrix) = args.try_get_object(1) {
+            Matrix::from(object_to_matrix(matrix))
         } else {
             // Users can explicitly pass in `null` to mean identity matrix
             Matrix::IDENTITY
@@ -1324,15 +1331,15 @@ pub fn line_bitmap_style<'gc>(
 
         let bitmap = ruffle_render::bitmap::BitmapInfo {
             handle,
-            width: bitmap.width() as u16,
-            height: bitmap.height() as u16,
+            width: bitmap.width(),
+            height: bitmap.height(),
         };
         let scale_matrix = Matrix::scale(
-            Fixed16::from_f64(bitmap.width as f64),
-            Fixed16::from_f64(bitmap.height as f64),
+            (Twips::TWIPS_PER_PIXEL as i16).into(),
+            (Twips::TWIPS_PER_PIXEL as i16).into(),
         );
 
-        if let Some(mut draw) = this.as_drawing(activation.gc()) {
+        if let Some(mut draw) = this.as_drawing() {
             let id = draw.add_bitmap(bitmap);
             draw.set_line_fill_style(FillStyle::Bitmap {
                 id,
@@ -1350,12 +1357,12 @@ pub fn line_bitmap_style<'gc>(
 pub fn read_graphics_data<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     avm2_stub_method!(activation, "flash.display.Graphics", "readGraphicsData");
     let value_type = activation.avm2().class_defs().igraphicsdata;
-    let new_storage = VectorStorage::new(0, false, Some(value_type), activation);
-    Ok(VectorObject::from_vector(new_storage, activation)?.into())
+    let new_storage = VectorStorage::new(0, false, Some(value_type));
+    Ok(VectorObject::from_vector(new_storage, activation).into())
 }
 
 fn read_point<'gc>(
@@ -1390,7 +1397,7 @@ fn process_commands<'gc>(
 
     // This error is always thrown at this point,
     // no matter if data is superfluous.
-    if data.length() % 2 != 0 {
+    if !data.length().is_multiple_of(2) {
         return Err(make_error_2004(activation, Error2004Type::ArgumentError));
     }
 
@@ -1492,17 +1499,11 @@ fn handle_igraphics_data<'gc>(
 
         let data = obj.get_slot(graphics_path_slots::DATA).as_object();
 
-        let winding = obj
+        let fill_rule = obj
             .get_slot(graphics_path_slots::_WINDING)
-            .coerce_to_string(activation)?;
-
-        let fill_rule = if winding == WStr::from_units(b"nonZero") {
-            FillRule::NonZero
-        } else if winding == WStr::from_units(b"evenOdd") {
-            FillRule::EvenOdd
-        } else {
-            unreachable!("AS3 setter guarantees value of winding");
-        };
+            .coerce_to_string(activation)?
+            .parse()
+            .expect("AS3 setter guarantees value of winding");
 
         if let (Some(commands), Some(data)) = (commands, data) {
             process_commands(
@@ -1529,7 +1530,7 @@ fn handle_igraphics_data<'gc>(
         } else {
             let caps = {
                 let caps = obj
-                    .get_slot(graphics_stroke_slots::CAPS)
+                    .get_slot(graphics_stroke_slots::_CAPS)
                     .coerce_to_string(activation);
                 caps_to_cap_style(caps.ok())
             };
@@ -1544,7 +1545,7 @@ fn handle_igraphics_data<'gc>(
             };
 
             let joints = obj
-                .get_slot(graphics_stroke_slots::JOINTS)
+                .get_slot(graphics_stroke_slots::_JOINTS)
                 .coerce_to_string(activation)
                 .ok();
             let miter_limit = obj
@@ -1554,7 +1555,7 @@ fn handle_igraphics_data<'gc>(
                 .get_slot(graphics_stroke_slots::PIXEL_HINTING)
                 .coerce_to_boolean();
             let scale_mode = obj
-                .get_slot(graphics_stroke_slots::SCALE_MODE)
+                .get_slot(graphics_stroke_slots::_SCALE_MODE)
                 .coerce_to_string(activation)?;
 
             let width = Twips::from_pixels(thickness.clamp(0.0, 255.0));
@@ -1580,7 +1581,7 @@ fn handle_igraphics_data<'gc>(
     } else if class == activation.avm2().class_defs().graphicstrianglepath {
         handle_graphics_triangle_path(activation, drawing, obj)?;
     } else {
-        panic!("Unknown graphics data class {:?}", class);
+        panic!("Unknown graphics data class {class:?}");
     }
 
     Ok(())
@@ -1593,7 +1594,7 @@ fn handle_graphics_triangle_path<'gc>(
 ) -> Result<(), Error<'gc>> {
     let culling = {
         let culling = obj
-            .get_slot(graphics_triangle_path_slots::CULLING)
+            .get_slot(graphics_triangle_path_slots::_CULLING)
             .coerce_to_string(activation)?;
 
         TriangleCulling::from_string(culling)
@@ -1611,6 +1612,23 @@ fn handle_graphics_triangle_path<'gc>(
         .as_object();
 
     if let Some(vertices) = vertices {
+        // FIXME Triangles should be drawn using non-zero winding rule.
+        avm2_stub_method!(
+            activation,
+            "flash.display.Graphics",
+            "drawGraphicsData",
+            "GraphicsTrianglePath winding behavior"
+        );
+
+        if uvt_data.is_some() {
+            avm2_stub_method!(
+                activation,
+                "flash.display.Graphics",
+                "drawGraphicsData",
+                "GraphicsTrianglePath with uvt data"
+            );
+        }
+
         draw_triangles_internal(
             activation,
             drawing,
@@ -1686,7 +1704,7 @@ fn handle_gradient_fill<'gc>(
 
     let gradient_type = {
         let gradient_type = obj
-            .get_slot(graphics_gradient_fill_slots::TYPE)
+            .get_slot(graphics_gradient_fill_slots::_TYPE)
             .coerce_to_string(activation)?;
 
         parse_gradient_type(activation, gradient_type)?
@@ -1705,14 +1723,14 @@ fn handle_gradient_fill<'gc>(
             .as_object();
 
         match matrix {
-            Some(matrix) => Matrix::from(object_to_matrix(matrix, activation)?),
+            Some(matrix) => Matrix::from(object_to_matrix(matrix)),
             None => Matrix::IDENTITY,
         }
     };
 
     let spread = {
         let spread_method = obj
-            .get_slot(graphics_gradient_fill_slots::SPREAD_METHOD)
+            .get_slot(graphics_gradient_fill_slots::_SPREAD_METHOD)
             .coerce_to_string(activation)?;
 
         parse_spread_method(spread_method)
@@ -1720,7 +1738,7 @@ fn handle_gradient_fill<'gc>(
 
     let interpolation = {
         let interpolation_method = obj
-            .get_slot(graphics_gradient_fill_slots::INTERPOLATION_METHOD)
+            .get_slot(graphics_gradient_fill_slots::_INTERPOLATION_METHOD)
             .coerce_to_string(activation)?;
 
         parse_interpolation_method(interpolation_method)
@@ -1772,11 +1790,7 @@ fn handle_bitmap_fill<'gc>(
     let matrix = obj
         .get_slot(graphics_bitmap_fill_slots::MATRIX)
         .as_object()
-        .and_then(|matrix| {
-            let matrix = Matrix::from(object_to_matrix(matrix, activation).ok()?);
-
-            Some(matrix)
-        })
+        .map(|matrix| Matrix::from(object_to_matrix(matrix)))
         .unwrap_or(Matrix::IDENTITY);
 
     let is_repeating = obj
@@ -1791,13 +1805,13 @@ fn handle_bitmap_fill<'gc>(
 
     let bitmap = ruffle_render::bitmap::BitmapInfo {
         handle,
-        width: bitmap_data.width() as u16,
-        height: bitmap_data.height() as u16,
+        width: bitmap_data.width(),
+        height: bitmap_data.height(),
     };
 
     let scale_matrix = Matrix::scale(
-        Fixed16::from_f64(bitmap.width as f64),
-        Fixed16::from_f64(bitmap.height as f64),
+        (Twips::TWIPS_PER_PIXEL as i16).into(),
+        (Twips::TWIPS_PER_PIXEL as i16).into(),
     );
 
     let id = drawing.add_bitmap(bitmap);

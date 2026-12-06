@@ -181,6 +181,12 @@ pub struct PoolEntry<Type, Description: BufferDescription> {
     pool: Weak<PoolInner<(Type, Description)>>,
 }
 
+impl<Type: PartialEq, Description: BufferDescription> PartialEq for PoolEntry<Type, Description> {
+    fn eq(&self, other: &Self) -> bool {
+        Weak::ptr_eq(&self.pool, &other.pool) && self.item.eq(&other.item)
+    }
+}
+
 impl<Type, Description: BufferDescription> Debug for PoolEntry<Type, Description>
 where
     Type: Debug,
@@ -192,12 +198,12 @@ where
 
 impl<Type, Description: BufferDescription> Drop for PoolEntry<Type, Description> {
     fn drop(&mut self) {
-        if let Some(item) = self.item.take() {
-            if let Some(pool) = self.pool.upgrade() {
-                pool.lock()
-                    .expect("Should not be able to lock recursively")
-                    .push((item, self.description.clone()))
-            }
+        if let Some(item) = self.item.take()
+            && let Some(pool) = self.pool.upgrade()
+        {
+            pool.lock()
+                .expect("Should not be able to lock recursively")
+                .push((item, self.description.clone()))
         }
     }
 }

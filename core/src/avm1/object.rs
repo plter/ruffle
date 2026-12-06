@@ -17,20 +17,21 @@ use crate::avm1::globals::netconnection::NetConnection;
 use crate::avm1::globals::shared_object::SharedObject;
 use crate::avm1::globals::sound::Sound;
 use crate::avm1::globals::style_sheet::StyleSheetObject;
+use crate::avm1::globals::text_snapshot::TextSnapshotObject;
 use crate::avm1::globals::transform::TransformObject;
 use crate::avm1::globals::xml::Xml;
 use crate::avm1::globals::xml_socket::XmlSocket;
 use crate::avm1::object::super_object::SuperObject;
+use crate::avm1::xml::XmlNode;
 use crate::avm1::{Activation, Error, Value};
-use crate::bitmap::bitmap_data::BitmapDataWrapper;
+use crate::bitmap::bitmap_data::BitmapData;
 use crate::display_object::{
     Avm1Button, DisplayObject, EditText, MovieClip, TDisplayObject as _, Video,
 };
 use crate::html::TextFormat;
 use crate::streams::NetStream;
-use crate::string::AvmString;
-use crate::xml::XmlNode;
-use gc_arena::{Collect, Gc, GcCell, Mutation};
+use crate::string::{AvmString, WStr};
+use gc_arena::{Collect, Gc, Mutation};
 use ruffle_macros::istr;
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
@@ -39,7 +40,30 @@ mod script_object;
 pub mod stage_object;
 pub mod super_object;
 
-pub use script_object::{Object, ObjectWeak};
+pub use script_object::{Object, ObjectHandle, ObjectWeak};
+
+/// Parse a canonical nonnegative AVM1 array index.
+pub(crate) fn parse_canonical_array_index(name: &WStr) -> Option<i32> {
+    let Ok(index) = name.parse::<i32>() else {
+        return None;
+    };
+
+    // A canonical nonnegative decimal index has no sign or leading zero.
+    let is_canonical = match index {
+        0 => name.len() == 1,
+        1.. => name
+            .get(0)
+            .is_some_and(|first| (b'1' as u16..=b'9' as u16).contains(&first)),
+        _ => false,
+    };
+
+    debug_assert_eq!(
+        is_canonical,
+        index >= 0 && name == index.to_string().as_bytes()
+    );
+
+    is_canonical.then_some(index)
+}
 
 #[derive(Copy, Clone, Collect)]
 #[collect(no_drop)]
@@ -81,20 +105,21 @@ pub enum NativeObject<'gc> {
     ConvolutionFilter(ConvolutionFilter<'gc>),
     GradientBevelFilter(GradientFilter<'gc>),
     GradientGlowFilter(GradientFilter<'gc>),
-    ColorTransform(GcCell<'gc, ColorTransformObject>),
+    ColorTransform(Gc<'gc, ColorTransformObject>),
     Transform(TransformObject<'gc>),
     TextFormat(Gc<'gc, RefCell<TextFormat>>),
     NetStream(NetStream<'gc>),
-    BitmapData(BitmapDataWrapper<'gc>),
+    BitmapData(BitmapData<'gc>),
     Xml(Xml<'gc>),
     XmlNode(XmlNode<'gc>),
-    SharedObject(GcCell<'gc, SharedObject>),
+    SharedObject(Gc<'gc, RefCell<SharedObject>>),
     XmlSocket(XmlSocket<'gc>),
     FileReference(FileReferenceObject<'gc>),
     NetConnection(NetConnection<'gc>),
     LocalConnection(LocalConnection<'gc>),
     Sound(Sound<'gc>),
     StyleSheet(StyleSheetObject<'gc>),
+    TextSnapshot(TextSnapshotObject<'gc>),
 }
 
 const _: () = assert!(size_of::<NativeObject<'_>>() <= size_of::<[usize; 2]>());
@@ -123,7 +148,7 @@ impl<'gc> BoxedF64<'gc> {
     }
 
     #[inline]
-    pub fn value(&self) -> f64 {
+    pub fn value(self) -> f64 {
         #[cfg(target_pointer_width = "64")]
         return self.value;
         #[cfg(not(target_pointer_width = "64"))]
@@ -145,39 +170,36 @@ impl<'gc> NativeObject<'gc> {
 
 impl<'gc> Object<'gc> {
     /// Retrieve a named property from the object, or its prototype.
-    pub fn get_non_slash_path(
+    /// Returns `None` if the property couldn't be found.
+    pub fn get_opt(
         self,
         name: impl Into<AvmString<'gc>>,
         activation: &mut Activation<'_, 'gc>,
-    ) -> Result<Value<'gc>, Error<'gc>> {
-        // TODO: Extract logic to a `lookup` function.
+        call_resolve_fn: bool,
+    ) -> Result<Option<Value<'gc>>, Error<'gc>> {
+        // This duplicates logic already present in `SuperObject::proto` and so doesn't seem necessary.
+        // But removing it would make `SuperObject`s go through an extra iteration in `search_prototype`,
+        // which impacts the maximum possible depth before `Error::PrototypeRecursionLimit`.
+        // TODO(moulins): Test this limit and figure out what is correct.
         let (this, proto) = if let Some(super_object) = self.as_super_object() {
             (super_object.this(), super_object.proto(activation))
         } else {
             (self, Value::Object(self))
         };
-        match search_prototype(proto, name.into(), activation, this, false)? {
-            Some((value, _depth)) => Ok(value),
-            None => Ok(Value::Undefined),
-        }
+
+        let result = search_prototype(proto, name.into(), activation, this, call_resolve_fn)?;
+        Ok(result.map(|(value, _depth)| value))
     }
 
     /// Retrieve a named property from the object, or its prototype.
+    /// If the property couldn't be found, try to find and call a `__resolve` handler.
     pub fn get(
         self,
         name: impl Into<AvmString<'gc>>,
         activation: &mut Activation<'_, 'gc>,
     ) -> Result<Value<'gc>, Error<'gc>> {
-        // TODO: Extract logic to a `lookup` function.
-        let (this, proto) = if let Some(super_object) = self.as_super_object() {
-            (super_object.this(), super_object.proto(activation))
-        } else {
-            (self, Value::Object(self))
-        };
-        match search_prototype(proto, name.into(), activation, this, true)? {
-            Some((value, _depth)) => Ok(value),
-            None => Ok(Value::Undefined),
-        }
+        self.get_opt(name, activation, true)
+            .map(|v| v.unwrap_or(Value::Undefined))
     }
 
     /// Retrieve a non-virtual property from the object, or its prototype.
@@ -194,7 +216,7 @@ impl<'gc> Object<'gc> {
                 return Err(Error::PrototypeRecursionLimit);
             }
 
-            if let Some(value) = p.get_local_stored(name, activation, true) {
+            if let Some(value) = p.get_local_stored(name, activation) {
                 return Ok(value);
             }
 
@@ -206,18 +228,29 @@ impl<'gc> Object<'gc> {
     }
 
     /// Set a named property on this object, or its prototype.
+    #[inline]
     pub fn set(
         self,
         name: impl Into<AvmString<'gc>>,
-        value: Value<'gc>,
+        value: impl Into<Value<'gc>>,
         activation: &mut Activation<'_, 'gc>,
     ) -> Result<(), Error<'gc>> {
-        let name = name.into();
+        self.set_internal(name.into(), value.into(), activation)
+    }
+
+    /// Non-generic body of `set`, kept separate to avoid duplicating this large
+    /// function across every monomorphization of the outer wrapper.
+    #[inline(never)]
+    fn set_internal(
+        self,
+        name: AvmString<'gc>,
+        mut value: Value<'gc>,
+        activation: &mut Activation<'_, 'gc>,
+    ) -> Result<(), Error<'gc>> {
         if name.is_empty() {
             return Ok(());
         }
 
-        let mut value = value;
         let (this, mut proto) = if let Some(super_object) = self.as_super_object() {
             (super_object.this(), super_object.proto(activation))
         } else {
@@ -230,17 +263,14 @@ impl<'gc> Object<'gc> {
             // prototype chain for virtual setters.
             while let Value::Object(this_proto) = proto {
                 if this_proto.has_own_virtual(activation, name) {
-                    if let Some(setter) = this_proto.setter(name, activation) {
-                        if let Some(exec) = setter.as_executable() {
-                            let _ = exec.exec(
-                                ExecutionName::Static("[Setter]"),
-                                activation,
-                                this.into(),
-                                1,
-                                &[value],
-                                ExecutionReason::Special,
-                                setter,
-                            );
+                    let result = this_proto.call_setter(name, this.into(), value, activation);
+                    match result {
+                        Ok(_) => {}
+                        Err(Error::PropertyRecursionLimit) => {
+                            // Flash ignores it for compatibility with SWF<7.
+                        }
+                        Err(e) => {
+                            return Err(e);
                         }
                     }
                     return Ok(());
@@ -280,8 +310,10 @@ impl<'gc> Object<'gc> {
             }
         }
 
+        // 'special' method calls appear to skip the `__resolve` fallback logic
+        let call_resolve_fn = !matches!(reason, ExecutionReason::Special);
         let (method, depth) =
-            match search_prototype(Value::Object(self), name, activation, self, false)? {
+            match search_prototype(Value::Object(self), name, activation, self, call_resolve_fn)? {
                 Some((Value::Object(method), depth)) => (method, depth),
                 _ => return Ok(Value::Undefined),
             };
@@ -290,7 +322,7 @@ impl<'gc> Object<'gc> {
         // the method was found on the object's prototype.
         let depth = depth.max(1);
 
-        match method.as_executable() {
+        match method.as_function() {
             Some(exec) => exec.exec(
                 ExecutionName::Dynamic(name),
                 activation,
@@ -311,48 +343,38 @@ impl<'gc> Object<'gc> {
     /// they are already linked.
     ///
     /// Because ActionScript 2.0 added interfaces, this function cannot simply
-    /// check the prototype chain and call it a day. Each interface represents
-    /// a new, parallel prototype chain which also needs to be checked. You
-    /// can't implement interfaces within interfaces (fortunately), but if you
-    /// somehow could this would support that, too.
+    /// check the prototype chain and call it a day: each step in the chain has
+    /// its own attached 'interface tree' which also needs to be checked.
     pub fn is_instance_of(
-        &self,
+        self,
         activation: &mut Activation<'_, 'gc>,
-        constructor: Object<'gc>,
         prototype: Object<'gc>,
     ) -> Result<bool, Error<'gc>> {
-        let mut proto_stack = vec![];
-        if let Value::Object(p) = self.proto(activation) {
-            proto_stack.push(p);
-        }
+        // TODO(moulins): should we guard against infinite loops here?
+        // A recursive prototype and/or interface chain will hang Flash Player.
 
-        while let Some(this_proto) = proto_stack.pop() {
-            if Object::ptr_eq(this_proto, prototype) {
-                return Ok(true);
-            }
+        let mut interface_stack = smallvec::SmallVec::<[_; 4]>::new();
+        let mut this = self;
 
-            if let Value::Object(p) = this_proto.proto(activation) {
-                proto_stack.push(p);
-            }
+        while let Value::Object(this_proto) = this.proto(activation) {
+            interface_stack.push(this_proto);
 
-            if activation.swf_version() >= 7 {
-                for interface in this_proto.interfaces() {
-                    if Object::ptr_eq(interface, constructor) {
-                        return Ok(true);
-                    }
-
-                    if let Value::Object(o) = interface.get(istr!("prototype"), activation)? {
-                        proto_stack.push(o);
-                    }
+            while let Some(interface) = interface_stack.pop() {
+                if Object::ptr_eq(interface, prototype) {
+                    return Ok(true);
                 }
+
+                interface_stack.extend(interface.interfaces().iter().cloned());
             }
+
+            this = this_proto;
         }
 
         Ok(false)
     }
 
     /// Get the underlying XML node for this object, if it exists.
-    pub fn as_xml_node(&self) -> Option<XmlNode<'gc>> {
+    pub fn as_xml_node(self) -> Option<XmlNode<'gc>> {
         match self.native() {
             NativeObject::Xml(xml) => Some(xml.root()),
             NativeObject::XmlNode(xml_node) => Some(xml_node),
@@ -361,11 +383,10 @@ impl<'gc> Object<'gc> {
     }
 
     /// Check if this object is in the prototype chain of the specified test object.
-    pub fn is_prototype_of(
-        &self,
-        activation: &mut Activation<'_, 'gc>,
-        other: Object<'gc>,
-    ) -> bool {
+    pub fn is_prototype_of(self, activation: &mut Activation<'_, 'gc>, other: Object<'gc>) -> bool {
+        // TODO(moulins): should we guard against infinite loops here?
+        // A recursive prototype chain will hang Flash Player.
+
         let mut proto = other.proto(activation);
 
         while let Value::Object(proto_ob) = proto {
@@ -381,6 +402,48 @@ impl<'gc> Object<'gc> {
 
     pub fn ptr_eq(a: Object<'gc>, b: Object<'gc>) -> bool {
         std::ptr::eq(a.as_ptr(), b.as_ptr())
+    }
+
+    pub fn get_stored_property(
+        self,
+        activation: &mut Activation<'_, 'gc>,
+        name: AvmString<'gc>,
+    ) -> Option<Value<'gc>> {
+        let mut current_obj = Some(self);
+        while let Some(obj) = current_obj {
+            if obj.has_own_property(activation, name) {
+                if obj.has_own_virtual(activation, name) {
+                    // Ignore getters/setters
+                    return None;
+                }
+                return obj.get_local_stored(name, activation);
+            }
+            current_obj = match obj.proto(activation) {
+                Value::Object(o) => Some(o),
+                _ => None,
+            };
+        }
+        None
+    }
+
+    /// Checks if a property is virtual (a getter/setter) at the level where
+    /// it is defined in the prototype chain.
+    pub fn is_property_virtual(
+        self,
+        activation: &mut Activation<'_, 'gc>,
+        name: AvmString<'gc>,
+    ) -> bool {
+        let mut current_obj = Some(self);
+        while let Some(obj) = current_obj {
+            if obj.has_own_property(activation, name) {
+                return obj.has_own_virtual(activation, name);
+            }
+            current_obj = match obj.proto(activation) {
+                Value::Object(o) => Some(o),
+                _ => None,
+            };
+        }
+        false
     }
 }
 
@@ -399,7 +462,7 @@ pub fn search_prototype<'gc>(
     name: AvmString<'gc>,
     activation: &mut Activation<'_, 'gc>,
     this: Object<'gc>,
-    is_slash_path: bool,
+    call_resolve_fn: bool,
 ) -> Result<Option<(Value<'gc>, u8)>, Error<'gc>> {
     let mut depth = 0;
     let orig_proto = proto;
@@ -409,27 +472,23 @@ pub fn search_prototype<'gc>(
             return Err(Error::PrototypeRecursionLimit);
         }
 
-        if let Some(getter) = p.getter(name, activation) {
-            if let Some(exec) = getter.as_executable() {
-                let result = exec.exec(
-                    ExecutionName::Static("[Getter]"),
-                    activation,
-                    this.into(),
-                    1,
-                    &[],
-                    ExecutionReason::Special,
-                    getter,
-                );
-                let value = match result {
-                    Ok(v) => v,
-                    Err(Error::ThrownValue(e)) => return Err(Error::ThrownValue(e)),
-                    Err(_) => Value::Undefined,
-                };
-                return Ok(Some((value, depth)));
-            }
+        if let Some(result) = p.call_getter(name, this.into(), activation).transpose() {
+            match result {
+                Err(Error::PropertyRecursionLimit) => {
+                    // Flash falls back to local resolution for compatibility
+                    // with SWF<7.
+                }
+                // TODO Should we propagate all errors here?
+                Err(e @ Error::ThrownValue(_)) => return Err(e),
+                Err(e @ Error::FunctionRecursionLimit(_)) => return Err(e),
+                _ => {
+                    let value = result.unwrap_or(Value::Undefined);
+                    return Ok(Some((value, depth)));
+                }
+            };
         }
 
-        if let Some(value) = p.get_local_stored(name, activation, is_slash_path) {
+        if let Some(value) = p.get_local_stored(name, activation) {
             return Ok(Some((value, depth)));
         }
 
@@ -437,7 +496,7 @@ pub fn search_prototype<'gc>(
         depth += 1;
     }
 
-    if let Some(resolve) = find_resolve_method(orig_proto, activation)? {
+    if call_resolve_fn && let Some(resolve) = find_resolve_method(orig_proto, activation)? {
         let result = resolve.call(istr!("__resolve"), activation, this.into(), &[name.into()])?;
         return Ok(Some((result, 0)));
     }
@@ -457,8 +516,10 @@ pub fn find_resolve_method<'gc>(
             return Err(Error::PrototypeRecursionLimit);
         }
 
-        if let Some(value) = p.get_local_stored(istr!("__resolve"), activation, false) {
-            return Ok(Some(value.coerce_to_object(activation)));
+        let resolve = p.get_local_stored(istr!("__resolve"), activation);
+        // FP completely skips over primitives (but not over non-function objects).
+        if let Some(Value::Object(value)) = resolve {
+            return Ok(Some(value));
         }
 
         proto = p.proto(activation);

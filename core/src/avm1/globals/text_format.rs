@@ -1,12 +1,15 @@
 //! `TextFormat` impl
 
 use crate::avm1::object::NativeObject;
-use crate::avm1::property_decl::{define_properties_on, Declaration};
+use crate::avm1::parameters::{ParametersExt, UndefinedAs};
+use crate::avm1::property_decl::{
+    self, DeclContext, PropertyOrder, StaticDeclarations, SystemClass,
+};
 use crate::avm1::{Activation, ArrayBuilder, Error, Object, Value};
 use crate::display_object::{AutoSizeMode, EditText, TDisplayObject};
 use crate::ecma_conversions::round_to_even;
 use crate::html::TextFormat;
-use crate::string::{AvmString, StringContext, WStr};
+use crate::string::{AvmString, WStr};
 use gc_arena::Gc;
 use ruffle_macros::istr;
 
@@ -44,7 +47,15 @@ macro_rules! method {
     };
 }
 
-const PROTO_DECLS: &[Declaration] = declare_properties! {
+/// Defined on each new TextFormat by the constructor, see
+/// `define_instance_properties`.
+const INSTANCE_DECLS: StaticDeclarations = declare_static_properties! {
+    "getTextExtent" => method(method!(get_text_extent));
+};
+
+/// Defined lazily by the constructor, see
+/// [`property_decl::define_lazy_proto_properties`].
+const LAZY_PROTO_DECLS: StaticDeclarations = declare_static_properties! {
     "font" => property(getter!(font), setter!(set_font));
     "size" => property(getter!(size), setter!(set_size));
     "color" => property(getter!(color), setter!(set_color));
@@ -64,8 +75,19 @@ const PROTO_DECLS: &[Declaration] = declare_properties! {
     "display" => property(getter!(display), setter!(set_display));
     "kerning" => property(getter!(kerning), setter!(set_kerning));
     "letterSpacing" => property(getter!(letter_spacing), setter!(set_letter_spacing));
-    "getTextExtent" => method(method!(get_text_extent); DONT_ENUM | DONT_DELETE);
 };
+
+pub fn create_class<'gc>(
+    context: &mut DeclContext<'_, 'gc>,
+    super_proto: Object<'gc>,
+) -> SystemClass<'gc> {
+    context.native_class(
+        constructor,
+        None,
+        super_proto,
+        PropertyOrder::PrototypeFirst,
+    )
+}
 
 fn font<'gc>(activation: &mut Activation<'_, 'gc>, text_format: &TextFormat) -> Value<'gc> {
     text_format.font.as_ref().map_or(Value::Null, |font| {
@@ -509,11 +531,7 @@ fn get_text_extent<'gc>(
         .cloned()
         .unwrap_or(Value::Undefined)
         .coerce_to_string(activation)?;
-    let width = args
-        .get(1)
-        .cloned()
-        .map(|v| v.coerce_to_f64(activation))
-        .transpose()?;
+    let width = args.try_get_f64(activation, 1, UndefinedAs::None)?;
 
     let temp_edittext = EditText::new(
         activation.context,
@@ -526,10 +544,10 @@ fn get_text_extent<'gc>(
 
     temp_edittext.set_autosize(AutoSizeMode::Left, activation.context);
     temp_edittext.set_word_wrap(width.is_some(), activation.context);
-    temp_edittext.set_new_text_format(text_format.clone(), activation.context);
+    temp_edittext.set_new_text_format(text_format.clone());
     temp_edittext.set_text(&text, activation.context);
 
-    let result = Object::new(&activation.context.strings, None);
+    let result = Object::new_without_proto(activation.gc());
     let metrics = temp_edittext
         .layout_metrics()
         .expect("All text boxes should have at least one line at all times");
@@ -565,7 +583,7 @@ fn get_text_extent<'gc>(
 }
 
 /// `TextFormat` constructor
-pub fn constructor<'gc>(
+fn constructor<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Object<'gc>,
     args: &[Value<'gc>],
@@ -626,21 +644,32 @@ pub fn constructor<'gc>(
     text_format.right_margin = get_arg_as_i32(activation, args.get(10))?;
     text_format.indent = get_arg_as_i32(activation, args.get(11))?;
     text_format.leading = get_arg_as_i32(activation, args.get(12))?;
-    text_format.display = Some(crate::html::TextDisplay::Block);
-    this.set_native(
+    // Flash Player still converts the arguments above, but doesn't define
+    // anything if `this` already has native data (of any class).
+    let is_new = this.set_native(
         activation.gc(),
         NativeObject::TextFormat(Gc::new(activation.gc(), text_format.into())),
     );
+    if is_new {
+        define_instance_properties(activation, this);
+        property_decl::define_lazy_proto_properties_of(activation, this, LAZY_PROTO_DECLS);
+    }
     Ok(this.into())
 }
 
-/// `TextFormat.prototype` constructor
-pub fn create_proto<'gc>(
-    context: &mut StringContext<'gc>,
-    proto: Object<'gc>,
-    fn_proto: Object<'gc>,
-) -> Object<'gc> {
-    let object = Object::new(context, Some(proto));
-    define_properties_on(PROTO_DECLS, context, object, fn_proto);
-    object
+/// Defines `getTextExtent` on `object`, a newly created TextFormat.
+///
+/// Flash Player doesn't define it on the prototype, but on every TextFormat,
+/// as an ordinary property, with a new function object each time.
+pub fn define_instance_properties<'gc>(activation: &mut Activation<'_, 'gc>, object: Object<'gc>) {
+    let mut context = DeclContext::from_activation(activation);
+    context.define_properties_on(object, INSTANCE_DECLS(&context));
+}
+
+/// Defines the properties of TextFormat on `proto`, the prototype of a newly
+/// created TextFormat.
+///
+/// See [`property_decl::define_lazy_proto_properties`].
+pub fn define_lazy_proto_properties<'gc>(activation: &mut Activation<'_, 'gc>, proto: Object<'gc>) {
+    property_decl::define_lazy_proto_properties(activation, proto, LAZY_PROTO_DECLS);
 }

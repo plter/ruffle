@@ -1,66 +1,64 @@
+//! flash.net.FileReference object
+
 use std::cell::{Cell, RefCell};
 
 use crate::avm1::activation::Activation;
 use crate::avm1::error::Error;
-use crate::avm1::function::FunctionObject;
-use crate::avm1::globals::as_broadcaster::BroadcasterFunctions;
-use crate::avm1::property_decl::{define_properties_on, Declaration};
-use crate::avm1::{NativeObject, Object, Value};
+use crate::avm1::globals::date::Date;
+use crate::avm1::globals::object::define_listeners;
+use crate::avm1::property_decl::{DeclContext, PropertyOrder, StaticDeclarations, SystemClass};
+use crate::avm1::{Attribute, NativeObject, Object, Value};
 use crate::avm1_stub;
-use crate::backend::ui::{FileDialogResult, FileFilter};
-use crate::string::{AvmString, StringContext};
+use crate::backend::ui::{FileDialogSelection, FileFilter};
+use crate::string::AvmString;
 use gc_arena::barrier::unlock;
 use gc_arena::lock::Lock;
 use gc_arena::{Collect, Gc};
 use ruffle_macros::istr;
 use url::Url;
 
-// There are two undocumented functions in FileReference: convertToPPT and deleteConvertedPPT.
-// Until further reason is given, they will be unimplemented.
-// See:
-// ASSetPropFlags(flash.net.FileReference.prototype, null, 6, 1);
-// for(var k in flash.net.FileReference.prototype) {
-// 	trace(k);
-// }
-
 #[derive(Clone, Copy, Collect)]
 #[collect(no_drop)]
 pub struct FileReferenceObject<'gc>(Gc<'gc, FileReferenceData<'gc>>);
 
 impl<'gc> FileReferenceObject<'gc> {
-    pub fn init_from_dialog_result(
+    pub fn new(mc: &gc_arena::Mutation<'gc>) -> Self {
+        Self(Gc::new(mc, Default::default()))
+    }
+
+    pub fn post_data(self) -> Option<AvmString<'gc>> {
+        self.0.post_data.get()
+    }
+
+    pub fn init_from_file_selection(
         self,
         activation: &mut Activation<'_, 'gc>,
-        result: &dyn FileDialogResult,
+        result: &dyn FileDialogSelection,
     ) {
         let mc = activation.gc();
         let write = Gc::write(mc, self.0);
 
         self.0.is_initialised.set(true);
 
-        let date_proto = activation.context.avm1.prototypes().date_constructor;
+        let date_proto = activation.resolve_prototype([istr!("Date")]);
         if let Some(creation_time) = result.creation_time() {
-            if let Ok(Value::Object(obj)) = date_proto.construct(
-                activation,
-                &[(creation_time.timestamp_millis() as f64).into()],
-            ) {
-                unlock!(write, FileReferenceData, creation_date).set(Some(obj));
-            }
+            let date = Date::from_utc(creation_time);
+            let native = NativeObject::Date(Gc::new(mc, date.into()));
+            let obj = Object::new_with_native(activation.strings(), date_proto, native);
+            unlock!(write, FileReferenceData, creation_date).set(Some(obj));
         }
 
         if let Some(modification_time) = result.modification_time() {
-            if let Ok(Value::Object(obj)) = date_proto.construct(
-                activation,
-                &[(modification_time.timestamp_millis() as f64).into()],
-            ) {
-                unlock!(write, FileReferenceData, modification_date).set(Some(obj));
-            }
+            let date = Date::from_utc(modification_time);
+            let native = NativeObject::Date(Gc::new(mc, date.into()));
+            let obj = Object::new_with_native(activation.strings(), date_proto, native);
+            unlock!(write, FileReferenceData, modification_date).set(Some(obj));
         }
 
         let file_type = result.file_type().map(|s| AvmString::new_utf8(mc, s));
         unlock!(write, FileReferenceData, file_type).set(file_type);
 
-        let file_name = result.file_name().map(|s| AvmString::new_utf8(mc, s));
+        let file_name = Some(AvmString::new_utf8(mc, result.file_name()));
         unlock!(write, FileReferenceData, name).set(file_name);
 
         let creator = result.creator().map(|s| AvmString::new_utf8(mc, s));
@@ -90,21 +88,31 @@ pub struct FileReferenceData<'gc> {
     data: RefCell<Vec<u8>>,
 }
 
-const PROTO_DECLS: &[Declaration] = declare_properties! {
+const PROTO_DECLS: StaticDeclarations = declare_static_properties! {
+    "name" => property(name; DONT_ENUM);
+    "type" => property(file_type; DONT_ENUM);
+    "size" => property(size; DONT_ENUM);
+    "modificationDate" => property(modification_date; DONT_ENUM);
     "creationDate" => property(creation_date; DONT_ENUM);
     "creator" => property(creator; DONT_ENUM);
-    "modificationDate" => property(modification_date; DONT_ENUM);
-    "name" => property(name; DONT_ENUM);
     "postData" => property(post_data, set_post_data; DONT_ENUM);
-    "size" => property(size; DONT_ENUM);
-    "type" => property(file_type; DONT_ENUM);
     "browse" => method(browse; DONT_ENUM);
-    "cancel" => method(cancel; DONT_ENUM);
-    "download" => method(download; DONT_ENUM);
     "upload" => method(upload; DONT_ENUM);
+    "download" => method(download; DONT_ENUM);
+    "cancel" => method(cancel; DONT_ENUM);
 };
 
-const OBJECT_DECLS: &[Declaration] = declare_properties! {};
+const OBJECT_DECLS: StaticDeclarations = declare_static_properties! {};
+
+pub fn create_class<'gc>(
+    context: &mut DeclContext<'_, 'gc>,
+    super_proto: Object<'gc>,
+) -> SystemClass<'gc> {
+    let class = context.class(constructor, super_proto, PropertyOrder::PrototypeLast);
+    context.define_properties_on(class.proto, PROTO_DECLS(context));
+    context.define_properties_on(class.constr, OBJECT_DECLS(context));
+    class
+}
 
 pub fn creation_date<'gc>(
     _activation: &mut Activation<'_, 'gc>,
@@ -158,13 +166,14 @@ pub fn name<'gc>(
 }
 
 pub fn post_data<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Object<'gc>,
     _args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
     if let NativeObject::FileReference(file_ref) = this.native() {
         let post_data = file_ref.0.post_data.get();
-        return Ok(post_data.unwrap_or_else(|| istr!("")).into());
+
+        return Ok(post_data.map_or(Value::Undefined, Into::into));
     }
 
     Ok(Value::Undefined)
@@ -175,10 +184,17 @@ pub fn set_post_data<'gc>(
     this: Object<'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    let post_data = args
-        .get(0)
-        .unwrap_or(&Value::Undefined)
-        .coerce_to_string(activation)?;
+    let value = args.get(0).unwrap_or(&Value::Undefined);
+
+    if matches!(value, Value::Null) {
+        return Ok(Value::Undefined);
+    }
+
+    let post_data = value.coerce_to_string(activation)?;
+
+    if post_data.is_empty() {
+        return Ok(Value::Undefined);
+    }
 
     if let NativeObject::FileReference(file_ref) = this.native() {
         let write = Gc::write(activation.gc(), file_ref.0);
@@ -195,7 +211,7 @@ pub fn size<'gc>(
 ) -> Result<Value<'gc>, Error<'gc>> {
     if let NativeObject::FileReference(file_ref) = this.native() {
         let size = file_ref.0.size.get();
-        return Ok(size.map_or(Value::Undefined, Into::into));
+        return Ok(size.map_or(Value::Undefined, Value::from_u64_lossy));
     }
 
     Ok(Value::Undefined)
@@ -214,76 +230,109 @@ pub fn file_type<'gc>(
     Ok(Value::Undefined)
 }
 
+/// Read a filter field. Only honors own properties (not those inherited from
+/// the prototype) and invokes virtual getters defined via `Object.addProperty`.
+/// Per Flash, exceptions thrown from such a getter are silently swallowed and
+/// the field is treated as missing.
+fn get_own_filter_field<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    object: Object<'gc>,
+    name: AvmString<'gc>,
+) -> Option<Value<'gc>> {
+    if !object.has_own_property(activation, name) {
+        return None;
+    }
+
+    object.get(name, activation).ok()
+}
+
+fn parse_file_filter_array<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    array: Object<'gc>,
+) -> Result<Option<Vec<FileFilter>>, Error<'gc>> {
+    let length = array.length(activation)?;
+
+    // Empty array is not allowed
+    if length == 0 {
+        return Ok(None);
+    }
+
+    let mut filters = Vec::with_capacity(length as usize);
+
+    for i in 0..length {
+        let Value::Object(element) = array.get_element(activation, i) else {
+            // Method will abort if any non-Object elements are in the list
+            return Ok(None);
+        };
+
+        let (Some(description), Some(extension), mac_type) = (
+            get_own_filter_field(activation, element, istr!("description")),
+            get_own_filter_field(activation, element, istr!("extension")),
+            get_own_filter_field(activation, element, istr!("macType")),
+        ) else {
+            return Ok(None);
+        };
+
+        let description = description.coerce_to_string(activation)?.to_string();
+        let extensions = extension.coerce_to_string(activation)?.to_string();
+        let mac_type = match mac_type {
+            Some(v) => Some(v.coerce_to_string(activation)?.to_string()),
+            None => None,
+        };
+
+        // Empty strings are not allowed for desc / extension
+        if description.is_empty() || extensions.is_empty() {
+            return Ok(None);
+        }
+
+        filters.push(FileFilter {
+            description,
+            extensions,
+            mac_type,
+        });
+    }
+
+    Ok(Some(filters))
+}
+
+/// Parse the file filter argument used by `FileReference.browse` and
+/// `FileReferenceList.browse`.
+///
+/// Returns `Ok(Some(filters))` on success, or `Ok(None)` if `browse()` should
+/// bail out and return `false` without opening a dialog. Exceptions raised
+/// during property coercion are propagated.
+pub fn parse_file_filters<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    value: Option<Value<'gc>>,
+) -> Result<Option<Vec<FileFilter>>, Error<'gc>> {
+    match value {
+        Some(value) => match value.as_object_ignoring_clip() {
+            Some(array) => parse_file_filter_array(activation, array),
+            None => Ok(None),
+        },
+        None => Ok(Some(Vec::new())),
+    }
+}
+
 pub fn browse<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Object<'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    let file_filters = match args.get(0) {
-        Some(Value::Object(array)) => {
-            // Array of filter objects.
-            let length = array.length(activation)?;
+    if !matches!(this.native(), NativeObject::FileReference(_)) {
+        return Ok(Value::Undefined);
+    }
 
-            // Empty array is not allowed
-            if length == 0 {
-                return Ok(false.into());
-            }
-
-            let mut results = Vec::with_capacity(length as usize);
-
-            for i in 0..length {
-                if let Value::Object(element) = array.get_element(activation, i) {
-                    let mac_type = if let Some(val) =
-                        element.get_local_stored(istr!("macType"), activation, false)
-                    {
-                        Some(val.coerce_to_string(activation)?.to_string())
-                    } else {
-                        None
-                    };
-
-                    let description =
-                        element.get_local_stored(istr!("description"), activation, false);
-                    let extension = element.get_local_stored(istr!("extension"), activation, false);
-
-                    if let (Some(description), Some(extension)) = (description, extension) {
-                        let description = description.coerce_to_string(activation)?.to_string();
-
-                        let extensions = extension.coerce_to_string(activation)?.to_string();
-
-                        // Empty strings are not allowed for desc / extension
-                        if description.is_empty() || extensions.is_empty() {
-                            return Ok(false.into());
-                        }
-
-                        results.push(FileFilter {
-                            description,
-                            extensions,
-                            mac_type,
-                        });
-                    } else {
-                        return Ok(false.into());
-                    }
-                } else {
-                    // Method will abort if any non-Object elements are in the list
-                    return Ok(false.into());
-                }
-            }
-
-            results
-        }
-        None => Vec::new(),
-        _ => return Ok(Value::Undefined),
+    let file_filters = match parse_file_filters(activation, args.first().copied())? {
+        Some(filters) => filters,
+        None => return Ok(false.into()),
     };
 
     let dialog = activation.context.ui.display_file_open_dialog(file_filters);
 
     let result = match dialog {
         Some(dialog) => {
-            let process = activation.context.load_manager.select_file_dialog(
-                activation.context.player.clone(),
-                this,
-                dialog,
-            );
+            let process = crate::loader::select_file_dialog_avm1(activation.context, this, dialog);
 
             activation.context.navigator.spawn_future(process);
             true
@@ -333,12 +382,12 @@ pub fn download<'gc>(
         // Create and spawn dialog
         let dialog = activation.context.ui.display_file_save_dialog(
             file_name,
-            format!("Select location for download from {}", domain),
+            format!("Select location for download from {domain}"),
         );
         let result = match dialog {
             Some(dialog) => {
-                let process = activation.context.load_manager.download_file_dialog(
-                    activation.context.player.clone(),
+                let process = crate::loader::download_file_dialog(
+                    activation.context,
                     this,
                     dialog,
                     url_string,
@@ -387,12 +436,21 @@ pub fn upload<'gc>(
                 None => "file".to_string(),
             };
 
-            let process = activation.context.load_manager.upload_file(
-                activation.context.player.clone(),
+            let field_name = match args.get(1) {
+                Some(Value::Undefined | Value::Null) | None => "Filedata".to_string(),
+                Some(v) => v.coerce_to_string(activation)?.to_string(),
+            };
+
+            let post_data = file_reference.0.post_data.get().map(|s| s.to_string());
+
+            let process = crate::loader::upload_file(
+                activation.context,
                 this,
                 url_string,
                 file_reference.0.data.borrow().clone(),
                 file_name,
+                field_name,
+                post_data,
             );
 
             activation.context.navigator.spawn_future(process);
@@ -413,25 +471,10 @@ fn constructor<'gc>(
 ) -> Result<Value<'gc>, Error<'gc>> {
     this.set_native(
         activation.gc(),
-        NativeObject::FileReference(FileReferenceObject(Gc::new(
-            activation.gc(),
-            Default::default(),
-        ))),
+        NativeObject::FileReference(FileReferenceObject::new(activation.gc())),
     );
-    Ok(Value::Undefined)
-}
 
-pub fn create_constructor<'gc>(
-    context: &mut StringContext<'gc>,
-    proto: Object<'gc>,
-    fn_proto: Object<'gc>,
-    array_proto: Object<'gc>,
-    broadcaster_functions: BroadcasterFunctions<'gc>,
-) -> Object<'gc> {
-    let file_reference_proto = Object::new(context, Some(proto));
-    define_properties_on(PROTO_DECLS, context, file_reference_proto, fn_proto);
-    broadcaster_functions.initialize(context, file_reference_proto, array_proto);
-    let constructor = FunctionObject::native(context, constructor, fn_proto, file_reference_proto);
-    define_properties_on(OBJECT_DECLS, context, constructor, fn_proto);
-    constructor
+    define_listeners(activation, this, [], Attribute::empty());
+
+    Ok(Value::Undefined)
 }

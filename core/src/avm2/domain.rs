@@ -1,11 +1,11 @@
 //! Application Domains
 
-use std::cell::Ref;
+use std::cell::{Ref, RefMut};
 
 use crate::avm2::activation::Activation;
 use crate::avm2::bytearray::ByteArrayStorage;
 use crate::avm2::class::Class;
-use crate::avm2::error::{error, reference_error, Error};
+use crate::avm2::error::{Error, make_error_1065, make_error_1504};
 use crate::avm2::object::{ByteArrayObject, TObject};
 use crate::avm2::property_map::PropertyMap;
 use crate::avm2::script::Script;
@@ -13,29 +13,28 @@ use crate::avm2::value::Value;
 use crate::avm2::{Avm2, Multiname, QName};
 use crate::context::UpdateContext;
 use crate::string::AvmString;
-use gc_arena::{Collect, GcCell, GcWeakCell, Mutation};
-use ruffle_macros::istr;
+use gc_arena::barrier::unlock;
+use gc_arena::lock::{Lock, OnceLock, RefLock};
+use gc_arena::{Collect, Gc, GcWeak, Mutation};
 use ruffle_wstr::WStr;
 
 /// Represents a set of scripts and movies that share traits across different
 /// script-global scopes.
 #[derive(Copy, Clone, Collect)]
 #[collect(no_drop)]
-pub struct Domain<'gc>(GcCell<'gc, DomainData<'gc>>);
+pub struct Domain<'gc>(Gc<'gc, DomainData<'gc>>);
 
+/// Weak version of the Domain struct, used to mark children of a Domain when
+/// the egui feature is enabled
+#[allow(dead_code)]
 #[derive(Copy, Clone, Collect)]
 #[collect(no_drop)]
-pub struct DomainWeak<'gc>(GcWeakCell<'gc, DomainData<'gc>>);
+pub struct DomainWeak<'gc>(GcWeak<'gc, DomainData<'gc>>);
 
-#[derive(Clone, Collect)]
+#[derive(Collect)]
 #[collect(no_drop)]
 struct DomainData<'gc> {
-    /// A list of all exported definitions and the script that exported them.
-    defs: PropertyMap<'gc, Script<'gc>>,
-
-    /// A map of all Clasess defined in this domain. Used by ClassObject
-    /// to perform early interface resolution.
-    classes: PropertyMap<'gc, Class<'gc>>,
+    cell: RefLock<DomainDataMut<'gc>>,
 
     /// The parent domain.
     parent: Option<Domain<'gc>>,
@@ -46,18 +45,38 @@ struct DomainData<'gc> {
     /// to `None`. It is only optional to avoid an order-of-events problem in
     /// player globals setup (we need a global domain to put globals into, but
     /// that domain needs the bytearray global)
-    pub domain_memory: Option<ByteArrayObject<'gc>>,
+    domain_memory: Lock<Option<ByteArrayObject<'gc>>>,
 
-    pub default_domain_memory: Option<ByteArrayObject<'gc>>,
+    default_domain_memory: OnceLock<ByteArrayObject<'gc>>,
+}
+
+#[derive(Collect)]
+#[collect(no_drop)]
+struct DomainDataMut<'gc> {
+    /// A list of all exported definitions and the script that exported them.
+    defs: PropertyMap<'gc, Script<'gc>>,
+
+    /// A map of all Clasess defined in this domain. Used by ClassObject
+    /// to perform early interface resolution.
+    classes: PropertyMap<'gc, Class<'gc>>,
 
     /// All children of this domain. This is intended exclusively for
     /// use with `debug_ui`
+    #[cfg(feature = "egui")]
     children: Vec<DomainWeak<'gc>>,
 }
 
 const MIN_DOMAIN_MEMORY_LENGTH: usize = 1024;
 
 impl<'gc> Domain<'gc> {
+    fn cell(self) -> Ref<'gc, DomainDataMut<'gc>> {
+        Gc::as_ref(self.0).cell.borrow()
+    }
+
+    fn cell_mut(self, mc: &Mutation<'gc>) -> RefMut<'gc, DomainDataMut<'gc>> {
+        unlock!(Gc::write(mc, self.0), DomainData, cell).borrow_mut()
+    }
+
     /// Create a new domain with no parent.
     ///
     /// This is intended exclusively for creating the player globals domain,
@@ -67,40 +86,45 @@ impl<'gc> Domain<'gc> {
     /// You must initialize domain memory later on after the ByteArray class is
     /// instantiated but before user code runs.
     pub fn uninitialized_domain(mc: &Mutation<'gc>, parent: Option<Domain<'gc>>) -> Domain<'gc> {
-        let domain = Self(GcCell::new(
+        let this = Self(Gc::new(
             mc,
             DomainData {
-                defs: PropertyMap::new(),
-                classes: PropertyMap::new(),
+                cell: RefLock::new(DomainDataMut {
+                    defs: PropertyMap::new(),
+                    classes: PropertyMap::new(),
+                    #[cfg(feature = "egui")]
+                    children: Vec::new(),
+                }),
                 parent,
-                domain_memory: None,
-                default_domain_memory: None,
-                children: Vec::new(),
+                domain_memory: Default::default(),
+                default_domain_memory: Default::default(),
             },
         ));
+
+        #[cfg(feature = "egui")]
         if let Some(parent) = parent {
             parent
-                .0
-                .write(mc)
+                .cell_mut(mc)
                 .children
-                .push(DomainWeak(GcCell::downgrade(domain.0)));
+                .push(DomainWeak(Gc::downgrade(this.0)));
         }
-        domain
+        this
     }
 
     pub fn classes(&self) -> Ref<'_, PropertyMap<'gc, Class<'gc>>> {
-        Ref::map(self.0.read(), |r| &r.classes)
+        Ref::map(self.0.cell.borrow(), |r| &r.classes)
     }
 
     pub fn is_playerglobals_domain(&self, avm2: &Avm2<'gc>) -> bool {
-        std::ptr::eq(avm2.playerglobals_domain.0.as_ptr(), self.0.as_ptr())
+        std::ptr::eq(Gc::as_ptr(avm2.playerglobals_domain.0), Gc::as_ptr(self.0))
     }
 
-    pub fn children(&self, mc: &Mutation<'gc>) -> Vec<Domain<'gc>> {
+    #[cfg(feature = "egui")]
+    pub fn children(self, mc: &Mutation<'gc>) -> Vec<Domain<'gc>> {
         // Take this opportunity to clean up dead children.
         let mut output = Vec::new();
-        self.0.write(mc).children.retain(|child| {
-            if let Some(child_cell) = GcWeakCell::upgrade(&child.0, mc) {
+        self.cell_mut(mc).children.retain(|child| {
+            if let Some(child_cell) = GcWeak::upgrade(child.0, mc) {
                 output.push(Domain(child_cell));
                 true
             } else {
@@ -114,44 +138,46 @@ impl<'gc> Domain<'gc> {
     ///
     /// This function must not be called before the player globals have been
     /// fully allocated.
-    pub fn movie_domain(activation: &mut Activation<'_, 'gc>, parent: Domain<'gc>) -> Domain<'gc> {
-        let this = Self(GcCell::new(
-            activation.gc(),
+    pub fn movie_domain(context: &mut UpdateContext<'gc>, parent: Domain<'gc>) -> Domain<'gc> {
+        let domain_memory = Self::create_default_domain_memory(context);
+        let this = Self(Gc::new(
+            context.gc(),
             DomainData {
-                defs: PropertyMap::new(),
-                classes: PropertyMap::new(),
+                cell: RefLock::new(DomainDataMut {
+                    defs: PropertyMap::new(),
+                    classes: PropertyMap::new(),
+                    #[cfg(feature = "egui")]
+                    children: Vec::new(),
+                }),
                 parent: Some(parent),
-                domain_memory: None,
-                default_domain_memory: None,
-                children: Vec::new(),
+                domain_memory: Lock::new(Some(domain_memory)),
+                default_domain_memory: OnceLock::from(domain_memory),
             },
         ));
 
-        this.init_default_domain_memory(activation).unwrap();
-
-        parent
-            .0
-            .write(activation.gc())
-            .children
-            .push(DomainWeak(GcCell::downgrade(this.0)));
+        #[cfg(feature = "egui")]
+        {
+            parent
+                .cell_mut(context.gc())
+                .children
+                .push(DomainWeak(Gc::downgrade(this.0)));
+        }
 
         this
     }
 
     /// Get the parent of this domain
     pub fn parent_domain(self) -> Option<Domain<'gc>> {
-        self.0.read().parent
+        self.0.parent
     }
 
     /// Determine if something has been defined within the current domain (including parents)
     pub fn has_definition(self, name: QName<'gc>) -> bool {
-        let read = self.0.read();
-
-        if read.defs.contains_key(name) {
+        if self.cell().defs.contains_key(name) {
             return true;
         }
 
-        if let Some(parent) = read.parent {
+        if let Some(parent) = self.0.parent {
             return parent.has_definition(name);
         }
 
@@ -160,13 +186,11 @@ impl<'gc> Domain<'gc> {
 
     /// Determine if a class has been defined within the current domain (including parents)
     pub fn has_class(self, name: QName<'gc>) -> bool {
-        let read = self.0.read();
-
-        if read.classes.contains_key(name) {
+        if self.cell().classes.contains_key(name) {
             return true;
         }
 
-        if let Some(parent) = read.parent {
+        if let Some(parent) = self.0.parent {
             return parent.has_class(name);
         }
 
@@ -181,16 +205,14 @@ impl<'gc> Domain<'gc> {
         self,
         multiname: &Multiname<'gc>,
     ) -> Option<(QName<'gc>, Script<'gc>)> {
-        let read = self.0.read();
-
-        if let Some(name) = multiname.local_name() {
-            if let Some((ns, script)) = read.defs.get_with_ns_for_multiname(multiname) {
-                let qname = QName::new(ns, name);
-                return Some((qname, *script));
-            }
+        if let Some(name) = multiname.local_name()
+            && let Some((ns, script)) = self.cell().defs.get_with_ns_for_multiname(multiname)
+        {
+            let qname = QName::new(ns, name);
+            return Some((qname, *script));
         }
 
-        if let Some(parent) = read.parent {
+        if let Some(parent) = self.0.parent {
             return parent.get_defining_script(multiname);
         }
 
@@ -198,12 +220,11 @@ impl<'gc> Domain<'gc> {
     }
 
     fn get_class_inner(self, multiname: &Multiname<'gc>) -> Option<Class<'gc>> {
-        let read = self.0.read();
-        if let Some(class) = read.classes.get_for_multiname(multiname).copied() {
-            return Some(class);
+        if let Some(class) = self.cell().classes.get_for_multiname(multiname) {
+            return Some(*class);
         }
 
-        if let Some(parent) = read.parent {
+        if let Some(parent) = self.0.parent {
             return parent.get_class_inner(multiname);
         }
 
@@ -217,18 +238,19 @@ impl<'gc> Domain<'gc> {
     ) -> Option<Class<'gc>> {
         let class = self.get_class_inner(multiname);
 
-        if let Some(class) = class {
-            if let Some(param) = multiname.param() {
-                if let Some(param) = param {
-                    if let Some(resolved_param) = self.get_class(context, &param) {
-                        return Some(Class::with_type_param(context, class, Some(resolved_param)));
-                    }
-                    return None;
-                } else {
-                    return Some(Class::with_type_param(context, class, None));
+        if let Some(class) = class
+            && let Some(param) = multiname.param()
+        {
+            if let Some(param) = param {
+                if let Some(resolved_param) = self.get_class(context, &param) {
+                    return Some(Class::with_type_param(context, class, Some(resolved_param)));
                 }
+                return None;
+            } else {
+                return Some(Class::with_type_param(context, class, None));
             }
         }
+
         class
     }
 
@@ -242,14 +264,7 @@ impl<'gc> Domain<'gc> {
     ) -> Result<(QName<'gc>, Script<'gc>), Error<'gc>> {
         match self.get_defining_script(multiname) {
             Some(val) => Ok(val),
-            None => Err(Error::AvmError(reference_error(
-                activation,
-                &format!(
-                    "Error #1065: Variable {} is not defined.",
-                    multiname.local_name().unwrap_or(istr!("*"))
-                ),
-                1065,
-            )?)),
+            None => Err(make_error_1065(activation, multiname)),
         }
     }
 
@@ -270,44 +285,42 @@ impl<'gc> Domain<'gc> {
     pub fn get_defined_value_handling_vector(
         self,
         activation: &mut Activation<'_, 'gc>,
-        mut name: AvmString<'gc>,
+        name: AvmString<'gc>,
     ) -> Result<Value<'gc>, Error<'gc>> {
         // Special-case lookups of `Vector.<SomeType>` - these get internally converted
         // to a lookup of `Vector,` a lookup of `SomeType`, and `vector_class.apply(some_type_class)`
-        let mut type_name = None;
-        if (name.starts_with(WStr::from_units(b"__AS3__.vec::Vector.<"))
-            || name.starts_with(WStr::from_units(b"Vector.<")))
-            && name.ends_with(WStr::from_units(b">"))
-        {
-            let start = name.find(WStr::from_units(b".<")).unwrap();
+        if let Some(type_name) = vector_parameter_from_name(activation.gc(), name) {
+            let vector_class = activation.avm2().classes().generic_vector;
+            let parameter_value = self.get_defined_value_handling_vector(activation, type_name)?;
 
-            type_name = Some(AvmString::new(
-                activation.gc(),
-                &name[(start + 2)..(name.len() - 1)],
-            ));
-            name = AvmString::new_ascii_static(activation.gc(), b"__AS3__.vec::Vector");
+            return vector_class
+                .apply(activation, &[parameter_value])
+                .map(|obj| obj.into());
         }
-        // FIXME - is this the correct api version?
-        let api_version = activation.avm2().root_api_version;
-        let name = QName::from_qualified_name(name, api_version, activation.context);
 
-        let res = self.get_defined_value(activation, name);
+        // If we're not hitting the special-case, just call `get_defined_value`
 
-        if let Some(type_name) = type_name {
-            let type_class = self.get_defined_value_handling_vector(activation, type_name)?;
-            if let Ok(res) = res {
-                let class = res.as_object().ok_or_else(|| {
-                    Error::RustError(format!("Vector type {:?} was not an object", res).into())
-                })?;
-                return class.apply(activation, &[type_class]).map(|obj| obj.into());
-            }
-        }
-        res
+        let name = QName::from_qualified_name(name, activation.context);
+        self.get_defined_value(activation, name)
     }
 
-    pub fn get_defined_names(&self) -> Vec<QName<'gc>> {
-        self.0
-            .read()
+    pub fn has_defined_value_handling_vector(
+        self,
+        activation: &mut Activation<'_, 'gc>,
+        name: AvmString<'gc>,
+    ) -> bool {
+        if let Some(type_name) = vector_parameter_from_name(activation.gc(), name) {
+            // avmplus just checks if the type parameter exists, so we do the same
+            self.has_defined_value_handling_vector(activation, type_name)
+        } else {
+            let name = QName::from_qualified_name(name, activation.context);
+
+            self.get_defining_script(&name.into()).is_some()
+        }
+    }
+
+    pub fn get_defined_names(self) -> Vec<QName<'gc>> {
+        self.cell()
             .defs
             .iter()
             .map(|(name, namespace, _)| QName::new(namespace, name))
@@ -322,37 +335,38 @@ impl<'gc> Domain<'gc> {
             return;
         }
 
-        self.0.write(mc).defs.insert(name, script);
+        self.cell_mut(mc).defs.insert_at_end(name, script);
     }
 
     /// Export a class into the current application domain.
     ///
     /// This does nothing if the definition already exists in this domain or a parent.
-    pub fn export_class(&self, export_name: QName<'gc>, class: Class<'gc>, mc: &Mutation<'gc>) {
+    pub fn export_class(self, export_name: QName<'gc>, class: Class<'gc>, mc: &Mutation<'gc>) {
         if self.has_class(export_name) {
             return;
         }
-        self.0.write(mc).classes.insert(export_name, class);
+        self.cell_mut(mc).classes.insert_at_end(export_name, class);
     }
 
-    pub fn defs(&self) -> Ref<PropertyMap<'gc, Script<'gc>>> {
-        Ref::map(self.0.read(), |this| &this.defs)
+    pub fn defs(&self) -> Ref<'_, PropertyMap<'gc, Script<'gc>>> {
+        Ref::map(self.cell(), |this| &this.defs)
     }
 
     pub fn is_default_domain_memory(&self) -> bool {
-        let read = self.0.read();
-        let domain_memory_ptr = read.domain_memory.expect("Missing domain memory").as_ptr();
-        let default_domain_memory_ptr = read
+        let domain_memory_ptr = self.domain_memory().as_ptr();
+        let default_domain_memory_ptr = self
+            .0
             .default_domain_memory
+            .get()
             .expect("Missing default domain memory")
             .as_ptr();
         std::ptr::eq(domain_memory_ptr, default_domain_memory_ptr)
     }
 
-    pub fn domain_memory(&self) -> ByteArrayObject<'gc> {
+    pub fn domain_memory(self) -> ByteArrayObject<'gc> {
         self.0
-            .read()
             .domain_memory
+            .get()
             .expect("Domain must have valid memory at all times")
     }
 
@@ -361,59 +375,80 @@ impl<'gc> Domain<'gc> {
         activation: &mut Activation<'_, 'gc>,
         domain_memory: Option<ByteArrayObject<'gc>>,
     ) -> Result<(), Error<'gc>> {
-        let mut write = self.0.write(activation.gc());
         let memory = if let Some(domain_memory) = domain_memory {
             if domain_memory.storage().len() < MIN_DOMAIN_MEMORY_LENGTH {
-                return Err(Error::AvmError(error(
-                    activation,
-                    "Error #1504: End of file.",
-                    1504,
-                )?));
+                return Err(make_error_1504(activation));
             }
+
+            // We rely on negative indices into domain memory becoming positive
+            // indices greater than i32::MAX due to 2's complement. If the
+            // domain memory bytearray's length is never greater than i32::MAX,
+            // all such negative indices will always be out of bounds, allowing
+            // us to skip extra checks for indices being positive in the
+            // interpreter.
+
+            // However, this requires us to actually guarantee that all byte-
+            // arrays that are used as domain memory never have a length greater
+            // than i32::MAX.
+
+            // TODO: This check should be moved somewhere to bytearray code, and
+            // should throw Error #1000 from there instead of panicking.
+            if domain_memory.storage().len() > i32::MAX as usize {
+                panic!("Domain memory bytearray must not be larger than i32::MAX!");
+            }
+
             domain_memory
         } else {
-            write
-                .default_domain_memory
-                .expect("Default domain memory not initialized")
+            let memory = self.0.default_domain_memory.get();
+            *memory.expect("Default domain memory not initialized")
         };
-        write.domain_memory = Some(memory);
+        let write = Gc::write(activation.gc(), self.0);
+        unlock!(write, DomainData, domain_memory).set(Some(memory));
         Ok(())
+    }
+
+    fn create_default_domain_memory(context: &mut UpdateContext<'gc>) -> ByteArrayObject<'gc> {
+        let initial_data = vec![0; MIN_DOMAIN_MEMORY_LENGTH];
+        let storage = ByteArrayStorage::from_vec(context, initial_data);
+        ByteArrayObject::from_storage(context, storage)
     }
 
     /// Allocate the default domain memory for this domain, if it does not
     /// already exist.
     ///
     /// This function is only necessary to be called for domains created via
-    /// `global_domain`. It will do nothing on already fully-initialized
-    /// domains.
-    pub fn init_default_domain_memory(
-        self,
-        activation: &mut Activation<'_, 'gc>,
-    ) -> Result<(), Error<'gc>> {
-        let initial_data = vec![0; MIN_DOMAIN_MEMORY_LENGTH];
-        let storage = ByteArrayStorage::from_vec(initial_data);
+    /// `global_domain`. It will panic on already fully-initialized domains.
+    pub fn init_default_domain_memory(self, context: &mut UpdateContext<'gc>) {
+        let memory = Self::create_default_domain_memory(context);
 
-        let domain_memory = ByteArrayObject::from_storage(activation, storage)?;
-
-        let mut write = self.0.write(activation.gc());
-
-        assert!(
-            write.domain_memory.is_none(),
-            "Already initialized domain memory!"
-        );
-        assert!(
-            write.default_domain_memory.is_none(),
-            "Already initialized domain memory!"
-        );
-
-        write.domain_memory = Some(domain_memory);
-        write.default_domain_memory = Some(domain_memory);
-
-        Ok(())
+        let write = Gc::write(context.gc(), self.0);
+        match unlock!(write, DomainData, default_domain_memory).set(memory) {
+            Ok(_) => unlock!(write, DomainData, domain_memory).set(Some(memory)),
+            Err(_) => panic!("Already initialized domain memory!"),
+        };
     }
 
     pub fn as_ptr(self) -> *const DomainPtr {
-        self.0.as_ptr() as _
+        Gc::as_ptr(self.0) as _
+    }
+}
+
+/// Given a class name such as `Vector.<int>`, returns the Vector type
+/// parameter (`int`), or `None` if the class name does not represent a
+/// parametrized Vector class (e.g. `flash.display::MovieClip`).
+fn vector_parameter_from_name<'gc>(
+    mc: &Mutation<'gc>,
+    name: AvmString<'gc>,
+) -> Option<AvmString<'gc>> {
+    if (name.starts_with(WStr::from_units(b"__AS3__.vec::Vector.<"))
+        || name.starts_with(WStr::from_units(b"Vector.<")))
+        && name.ends_with(WStr::from_units(b">"))
+    {
+        let start = name.find(WStr::from_units(b".<")).unwrap();
+
+        Some(AvmString::new(mc, &name[(start + 2)..(name.len() - 1)]))
+    } else {
+        None
     }
 }
 
@@ -421,7 +456,7 @@ pub enum DomainPtr {}
 
 impl PartialEq for Domain<'_> {
     fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self.0.as_ptr(), other.0.as_ptr())
+        std::ptr::eq(Gc::as_ptr(self.0), Gc::as_ptr(other.0))
     }
 }
 

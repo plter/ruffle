@@ -1,24 +1,24 @@
 use crate::avm2::class::Class;
 use crate::avm2::error::{
-    make_error_1014, make_error_1021, make_error_1025, make_error_1032, make_error_1054,
-    make_error_1107, verify_error, Error1014Type,
+    Error1014Type, make_error_1011, make_error_1014, make_error_1015, make_error_1019,
+    make_error_1020, make_error_1021, make_error_1025, make_error_1026, make_error_1043,
+    make_error_1051, make_error_1054, make_error_1072, make_error_1078, make_error_1107,
+    make_error_1113, make_error_1124,
 };
 use crate::avm2::method::Method;
-use crate::avm2::multiname::Multiname;
-use crate::avm2::namespace::Namespace;
 use crate::avm2::op::{LookupSwitch, Op};
 use crate::avm2::script::TranslationUnit;
 use crate::avm2::{Activation, Error, QName};
-use crate::string::{AvmAtom, AvmString};
+use crate::string::AvmString;
 
 use gc_arena::{Collect, Gc};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use swf::avm2::read::Reader;
 use swf::avm2::types::{
-    Class as AbcClass, Index, MethodFlags as AbcMethodFlags, Multiname as AbcMultiname,
-    Namespace as AbcNamespace, Op as AbcOp,
+    Index, MethodFlags as AbcMethodFlags, Multiname as AbcMultiname, Op as AbcOp,
 };
-use swf::error::Error as AbcReadError;
+use swf::error::AbcParseError;
 
 #[derive(Collect)]
 #[collect(no_drop)]
@@ -84,11 +84,7 @@ pub fn verify_method<'gc>(
     use swf::extensions::ReadSwfExt;
 
     if body.code.is_empty() {
-        return Err(Error::AvmError(verify_error(
-            activation,
-            "Error #1043: Invalid code_length=0.",
-            1043,
-        )?));
+        return Err(make_error_1043(activation));
     }
 
     let activation_class = create_activation_class(activation, method)?;
@@ -107,35 +103,32 @@ pub fn verify_method<'gc>(
     while let Some(i) = worklist.pop() {
         reader.seek_absolute(&body.code, i as usize);
         loop {
-            let previous_position = reader.pos(&body.code) as i32;
+            let previous_position = reader.pos(&body.code);
 
             // We've already verified this chunk of code, let's not run the logic again
-            if matches!(
-                byte_info.get(previous_position as usize),
-                Some(ByteInfo::OpStart(_))
-            ) {
+            if matches!(byte_info.get(previous_position), Some(ByteInfo::OpStart(_))) {
                 break;
             }
 
             let op = match reader.read_op() {
                 Ok(op) => op,
 
-                Err(AbcReadError::InvalidData(_)) => {
-                    return Err(Error::AvmError(verify_error(
+                Err(AbcParseError::IllegalOpcode { opcode }) => {
+                    return Err(make_error_1011(
                         activation,
-                        "Error #1011: Method contained illegal opcode.",
-                        1011,
-                    )?));
+                        method,
+                        opcode,
+                        previous_position,
+                    ));
                 }
-                Err(AbcReadError::IoError(_)) => {
-                    return Err(Error::AvmError(verify_error(
-                        activation,
-                        "Error #1020: Code cannot fall off the end of a method.",
-                        1020,
-                    )?));
+                Err(AbcParseError::UnexpectedEof(_)) => {
+                    // Code flow continued past end of method
+                    return Err(make_error_1020(activation));
                 }
                 Err(_) => unreachable!(),
             };
+
+            let previous_position = previous_position as i32;
 
             if op_can_throw_error(&op) {
                 for (exception_index, exception) in body.exceptions.iter().enumerate() {
@@ -220,7 +213,7 @@ pub fn verify_method<'gc>(
                     }
                 }
 
-                AbcOp::LookupSwitch(ref lookup_switch) => {
+                AbcOp::LookupSwitch(lookup_switch) => {
                     check_target(&seen_targets, lookup_switch.default_offset, false)?;
                     let default_offset = lookup_switch.default_offset + previous_position;
 
@@ -369,7 +362,7 @@ pub fn verify_method<'gc>(
             // avmplus uses the first namespace, regardless of how many namespaces there are.
             let variable_name = QName::new(namespaces[0], name);
 
-            Some(Class::for_catch(activation, variable_name)?)
+            Some(Class::for_catch(activation, variable_name, target_class)?)
         };
 
         if !seen_exception_indices.contains(&exception_index) {
@@ -502,25 +495,16 @@ pub fn verify_method<'gc>(
                 jump_targets.insert(adjusted_result);
             }
             Op::LookupSwitch(lookup_switch) => {
-                let default_offset =
-                    adjust_jump_to_idx(i, lookup_switch.default_offset as i32, false)?;
+                for target in lookup_switch
+                    .case_offsets
+                    .iter()
+                    .chain(std::slice::from_ref(&lookup_switch.default_offset))
+                {
+                    let adjusted_target = adjust_jump_to_idx(i, target.get() as i32, false)?;
+                    target.set(adjusted_target);
 
-                jump_targets.insert(default_offset);
-
-                let mut case_offsets = Vec::with_capacity(lookup_switch.case_offsets.len());
-                for case in lookup_switch.case_offsets.iter() {
-                    let adjusted_case = adjust_jump_to_idx(i, *case as i32, false)?;
-                    case_offsets.push(adjusted_case);
-
-                    jump_targets.insert(adjusted_case);
+                    jump_targets.insert(adjusted_target);
                 }
-
-                let new_lookup_switch = LookupSwitch {
-                    default_offset,
-                    case_offsets: case_offsets.into_boxed_slice(),
-                };
-
-                *op = Op::LookupSwitch(Gc::new(mc, new_lookup_switch));
             }
             _ => {}
         }
@@ -530,9 +514,9 @@ pub fn verify_method<'gc>(
         activation,
         method,
         &mut verified_code,
-        &resolved_param_config,
-        &new_exceptions,
-        &jump_targets,
+        &mut new_exceptions,
+        resolved_param_config,
+        jump_targets,
     )?;
 
     Ok(VerifiedMethodInfo {
@@ -605,104 +589,13 @@ fn op_can_throw_error(op: &AbcOp) -> bool {
     )
 }
 
-fn pool_int<'gc>(
-    activation: &mut Activation<'_, 'gc>,
-    translation_unit: TranslationUnit<'gc>,
-    index: Index<i32>,
-) -> Result<i32, Error<'gc>> {
-    if index.0 == 0 {
-        return Err(make_error_1032(activation, 0));
-    }
-
-    translation_unit
-        .abc()
-        .constant_pool
-        .ints
-        .get(index.0 as usize - 1)
-        .cloned()
-        .ok_or_else(|| make_error_1032(activation, index.0))
-}
-
-fn pool_uint<'gc>(
-    activation: &mut Activation<'_, 'gc>,
-    translation_unit: TranslationUnit<'gc>,
-    index: Index<u32>,
-) -> Result<u32, Error<'gc>> {
-    if index.0 == 0 {
-        return Err(make_error_1032(activation, 0));
-    }
-
-    translation_unit
-        .abc()
-        .constant_pool
-        .uints
-        .get(index.0 as usize - 1)
-        .cloned()
-        .ok_or_else(|| make_error_1032(activation, index.0))
-}
-
-fn pool_double<'gc>(
-    activation: &mut Activation<'_, 'gc>,
-    translation_unit: TranslationUnit<'gc>,
-    index: Index<f64>,
-) -> Result<f64, Error<'gc>> {
-    if index.0 == 0 {
-        return Err(make_error_1032(activation, 0));
-    }
-
-    translation_unit
-        .abc()
-        .constant_pool
-        .doubles
-        .get(index.0 as usize - 1)
-        .cloned()
-        .ok_or_else(|| make_error_1032(activation, index.0))
-}
-
-fn pool_multiname<'gc>(
-    activation: &mut Activation<'_, 'gc>,
-    translation_unit: TranslationUnit<'gc>,
-    index: Index<AbcMultiname>,
-) -> Result<Gc<'gc, Multiname<'gc>>, Error<'gc>> {
-    // `Multiname::from_abc_index` will do constant pool range checks anyway, so
-    // don't perform an extra one here
-    translation_unit.pool_maybe_uninitialized_multiname(activation, index)
-}
-
-fn pool_string<'gc>(
-    activation: &mut Activation<'_, 'gc>,
-    translation_unit: TranslationUnit<'gc>,
-    index: Index<String>,
-) -> Result<AvmAtom<'gc>, Error<'gc>> {
-    if index.0 == 0 {
-        return Err(make_error_1032(activation, 0));
-    }
-
-    translation_unit.pool_string(index.0, activation.strings())
-}
-
-fn pool_class<'gc>(
-    activation: &mut Activation<'_, 'gc>,
-    translation_unit: TranslationUnit<'gc>,
-    index: Index<AbcClass>,
-) -> Result<Class<'gc>, Error<'gc>> {
-    translation_unit.load_class(index.0, activation)
-}
-
-fn pool_namespace<'gc>(
-    activation: &mut Activation<'_, 'gc>,
-    translation_unit: TranslationUnit<'gc>,
-    index: Index<AbcNamespace>,
-) -> Result<Namespace<'gc>, Error<'gc>> {
-    translation_unit.pool_namespace(activation, index)
-}
-
 fn lookup_class<'gc>(
     activation: &mut Activation<'_, 'gc>,
     translation_unit: TranslationUnit<'gc>,
     multiname_index: Index<AbcMultiname>,
 ) -> Result<Class<'gc>, Error<'gc>> {
-    let multiname = pool_multiname(activation, translation_unit, multiname_index)?;
+    let multiname =
+        translation_unit.pool_maybe_uninitialized_multiname(activation, multiname_index)?;
 
     if multiname.has_lazy_component() {
         // This matches FP's error message
@@ -744,10 +637,10 @@ fn translate_op<'gc>(
         | AbcOp::DecLocal { index }
         | AbcOp::DecLocalI { index }
         | AbcOp::IncLocal { index }
-        | AbcOp::IncLocalI { index } => {
-            if index >= max_locals {
-                return Err(make_error_1025(activation, index));
-            }
+        | AbcOp::IncLocalI { index }
+            if index >= max_locals =>
+        {
+            return Err(make_error_1025(activation, index));
         }
 
         AbcOp::HasNext2 {
@@ -760,25 +653,17 @@ fn translate_op<'gc>(
             } else if index_register >= max_locals {
                 return Err(make_error_1025(activation, index_register));
             } else if index_register == object_register {
-                return Err(Error::AvmError(verify_error(
-                    activation,
-                    "Error #1124: OP_hasnext2 requires object and index to be distinct registers.",
-                    1124,
-                )?));
+                return Err(make_error_1124(activation));
             }
         }
 
         // Misc opcode verification
         AbcOp::CallMethod { index, .. } => {
-            return Err(Error::AvmError(if index == 0 {
-                verify_error(activation, "Error #1072: Disp_id 0 is illegal.", 1072)?
+            return Err(if index == 0 {
+                make_error_1072(activation)
             } else {
-                verify_error(
-                    activation,
-                    "Error #1051: Illegal early binding access.",
-                    1051,
-                )?
-            }));
+                make_error_1051(activation)
+            });
         }
 
         AbcOp::FindDef { index } | AbcOp::GetLex { index } => {
@@ -786,71 +671,63 @@ fn translate_op<'gc>(
                 translation_unit.pool_maybe_uninitialized_multiname(activation, index)?;
 
             if multiname.has_lazy_component() {
-                return Err(Error::AvmError(verify_error(
-                    activation,
-                    "Error #1078: Illegal opcode/multiname combination.",
-                    1078,
-                )?));
+                return Err(make_error_1078(activation));
             }
         }
 
-        AbcOp::GetOuterScope { index } => {
-            if activation.outer().get(index as usize).is_none() {
-                return Err(Error::AvmError(verify_error(
-                    activation,
-                    "Error #1019: Getscopeobject  is out of bounds.",
-                    1019,
-                )?));
-            }
+        AbcOp::GetOuterScope { index } if activation.outer().get(index as usize).is_none() => {
+            return Err(make_error_1019(activation, None));
         }
 
         AbcOp::GetSlot { index }
         | AbcOp::SetSlot { index }
         | AbcOp::GetGlobalSlot { index }
-        | AbcOp::SetGlobalSlot { index } => {
-            if index == 0 {
-                return Err(Error::AvmError(verify_error(
-                    activation,
-                    "Error #1026: Slot 0 exceeds slotCount",
-                    1026,
-                )?));
-            }
+        | AbcOp::SetGlobalSlot { index }
+            if index == 0 =>
+        {
+            return Err(make_error_1026(activation, 0, None, None));
+        }
+
+        AbcOp::Dxns { .. } | AbcOp::DxnsLate if !method.sets_dxns() => {
+            return Err(make_error_1015(activation, method));
         }
 
         _ => {}
     }
 
     let op = match op {
-        AbcOp::PushByte { value } => Op::PushShort {
-            value: value as i8 as i16,
+        AbcOp::PushByte { value } => Op::PushInt {
+            value: value as i8 as i32,
         },
         AbcOp::PushDouble { value } => {
-            let value = pool_double(activation, translation_unit, value)?;
+            let value = translation_unit.pool_double_or_err(activation, value)?;
 
             Op::PushDouble { value }
         }
         AbcOp::PushFalse => Op::PushFalse,
         AbcOp::PushInt { value } => {
-            let value = pool_int(activation, translation_unit, value)?;
+            let value = translation_unit.pool_int_or_err(activation, value)?;
 
             Op::PushInt { value }
         }
         AbcOp::PushNamespace { value } => {
-            let namespace = pool_namespace(activation, translation_unit, value)?;
+            let namespace = translation_unit.pool_namespace(activation, value)?;
 
             Op::PushNamespace { namespace }
         }
         AbcOp::PushNaN => Op::PushDouble { value: f64::NAN },
         AbcOp::PushNull => Op::PushNull,
-        AbcOp::PushShort { value } => Op::PushShort { value },
+        AbcOp::PushShort { value } => Op::PushInt {
+            value: value as i32,
+        },
         AbcOp::PushString { value } => {
-            let string = pool_string(activation, translation_unit, value)?;
+            let string = translation_unit.pool_string_or_err(value, activation)?;
 
             Op::PushString { string }
         }
         AbcOp::PushTrue => Op::PushTrue,
         AbcOp::PushUint { value } => {
-            let value = pool_uint(activation, translation_unit, value)?;
+            let value = translation_unit.pool_uint_or_err(activation, value)?;
 
             Op::PushUint { value }
         }
@@ -861,13 +738,10 @@ fn translate_op<'gc>(
         AbcOp::SetLocal { index } => Op::SetLocal { index },
         AbcOp::Kill { index } => Op::Kill { index },
         AbcOp::Call { num_args } => Op::Call { num_args },
-        AbcOp::CallMethod { index, num_args } => Op::CallMethod {
-            index,
-            num_args,
-            push_return_value: true,
-        },
+        AbcOp::CallMethod { .. } => unreachable!(),
         AbcOp::CallProperty { index, num_args } => {
-            let multiname = pool_multiname(activation, translation_unit, index)?;
+            let multiname =
+                translation_unit.pool_maybe_uninitialized_multiname(activation, index)?;
 
             Op::CallProperty {
                 multiname,
@@ -875,7 +749,8 @@ fn translate_op<'gc>(
             }
         }
         AbcOp::CallPropLex { index, num_args } => {
-            let multiname = pool_multiname(activation, translation_unit, index)?;
+            let multiname =
+                translation_unit.pool_maybe_uninitialized_multiname(activation, index)?;
 
             Op::CallPropLex {
                 multiname,
@@ -883,16 +758,22 @@ fn translate_op<'gc>(
             }
         }
         AbcOp::CallPropVoid { index, num_args } => {
-            let multiname = pool_multiname(activation, translation_unit, index)?;
+            let multiname =
+                translation_unit.pool_maybe_uninitialized_multiname(activation, index)?;
 
             Op::CallPropVoid {
                 multiname,
                 num_args,
             }
         }
-        AbcOp::CallStatic { index, num_args } => Op::CallStatic { index, num_args },
+        AbcOp::CallStatic { index, num_args } => {
+            let method = translation_unit.load_method(index, false, activation)?;
+
+            Op::CallStatic { method, num_args }
+        }
         AbcOp::CallSuper { index, num_args } => {
-            let multiname = pool_multiname(activation, translation_unit, index)?;
+            let multiname =
+                translation_unit.pool_maybe_uninitialized_multiname(activation, index)?;
 
             Op::CallSuper {
                 multiname,
@@ -900,7 +781,8 @@ fn translate_op<'gc>(
             }
         }
         AbcOp::CallSuperVoid { index, num_args } => {
-            let multiname = pool_multiname(activation, translation_unit, index)?;
+            let multiname =
+                translation_unit.pool_maybe_uninitialized_multiname(activation, index)?;
 
             // CallSuperVoid is split into two ops
             return Ok((
@@ -918,37 +800,73 @@ fn translate_op<'gc>(
             return_type: resolved_return_type,
         },
         AbcOp::GetProperty { index } => {
-            let multiname = pool_multiname(activation, translation_unit, index)?;
+            let multiname =
+                translation_unit.pool_maybe_uninitialized_multiname(activation, index)?;
 
-            Op::GetProperty { multiname }
+            if !multiname.has_lazy_component() {
+                Op::GetPropertyStatic { multiname }
+            } else if multiname.has_lazy_name() && !multiname.has_lazy_ns() {
+                // The fast-path path usually doesn't activate when the public
+                // namespace isn't included in the multiname's namespace set.
+                // However, it does still activate when this Activation is
+                // running in interpreter mode
+                if multiname.valid_dynamic_name() || activation.is_interpreter() {
+                    Op::GetPropertyFast { multiname }
+                } else {
+                    Op::GetPropertySlow { multiname }
+                }
+            } else {
+                Op::GetPropertySlow { multiname }
+            }
         }
         AbcOp::SetProperty { index } => {
-            let multiname = pool_multiname(activation, translation_unit, index)?;
+            let multiname =
+                translation_unit.pool_maybe_uninitialized_multiname(activation, index)?;
 
-            Op::SetProperty { multiname }
+            if !multiname.has_lazy_component() {
+                Op::SetPropertyStatic { multiname }
+            } else if multiname.has_lazy_name() && !multiname.has_lazy_ns() {
+                // The fast-path path usually doesn't activate when the public
+                // namespace isn't included in the multiname's namespace set.
+                // However, it does still activate when this Activation is
+                // running in interpreter mode
+                if multiname.valid_dynamic_name() || activation.is_interpreter() {
+                    Op::SetPropertyFast { multiname }
+                } else {
+                    Op::SetPropertySlow { multiname }
+                }
+            } else {
+                Op::SetPropertySlow { multiname }
+            }
         }
         AbcOp::InitProperty { index } => {
-            let multiname = pool_multiname(activation, translation_unit, index)?;
+            let multiname =
+                translation_unit.pool_maybe_uninitialized_multiname(activation, index)?;
 
             Op::InitProperty { multiname }
         }
         AbcOp::DeleteProperty { index } => {
-            let multiname = pool_multiname(activation, translation_unit, index)?;
+            let multiname =
+                translation_unit.pool_maybe_uninitialized_multiname(activation, index)?;
 
             Op::DeleteProperty { multiname }
         }
         AbcOp::GetSuper { index } => {
-            let multiname = pool_multiname(activation, translation_unit, index)?;
+            let multiname =
+                translation_unit.pool_maybe_uninitialized_multiname(activation, index)?;
 
             Op::GetSuper { multiname }
         }
         AbcOp::SetSuper { index } => {
-            let multiname = pool_multiname(activation, translation_unit, index)?;
+            let multiname =
+                translation_unit.pool_maybe_uninitialized_multiname(activation, index)?;
 
             Op::SetSuper { multiname }
         }
         AbcOp::In => Op::In,
-        AbcOp::PushScope => Op::PushScope,
+        AbcOp::PushScope => Op::PushScope {
+            input_not_null: false,
+        },
         AbcOp::NewCatch { index } => Op::NewCatch {
             index: index.0 as usize,
         },
@@ -972,38 +890,47 @@ fn translate_op<'gc>(
             }
         }
         AbcOp::FindDef { index } => {
-            let multiname = pool_multiname(activation, translation_unit, index)?;
+            let multiname =
+                translation_unit.pool_maybe_uninitialized_multiname(activation, index)?;
             // Verifier guarantees that multiname was non-lazy
 
             Op::FindDef { multiname }
         }
         AbcOp::FindProperty { index } => {
-            let multiname = pool_multiname(activation, translation_unit, index)?;
+            let multiname =
+                translation_unit.pool_maybe_uninitialized_multiname(activation, index)?;
 
             Op::FindProperty { multiname }
         }
         AbcOp::FindPropStrict { index } => {
-            let multiname = pool_multiname(activation, translation_unit, index)?;
+            let multiname =
+                translation_unit.pool_maybe_uninitialized_multiname(activation, index)?;
 
             Op::FindPropStrict { multiname }
         }
         AbcOp::GetLex { index } => {
-            let multiname = pool_multiname(activation, translation_unit, index)?;
+            let multiname =
+                translation_unit.pool_maybe_uninitialized_multiname(activation, index)?;
 
-            // GetLex is split into two ops
+            // GetLex is split into two ops; multiname is guaranteed static
             return Ok((
                 Op::FindPropStrict { multiname },
-                Some(Op::GetProperty { multiname }),
+                Some(Op::GetPropertyStatic { multiname }),
             ));
         }
         AbcOp::GetDescendants { index } => {
-            let multiname = pool_multiname(activation, translation_unit, index)?;
+            let multiname =
+                translation_unit.pool_maybe_uninitialized_multiname(activation, index)?;
 
             Op::GetDescendants { multiname }
         }
         // Turn 1-based representation into 0-based representation
-        AbcOp::GetSlot { index } => Op::GetSlot { index: index - 1 },
-        AbcOp::SetSlot { index } => Op::SetSlot { index: index - 1 },
+        AbcOp::GetSlot { index } => Op::GetSlot {
+            index: index as usize - 1,
+        },
+        AbcOp::SetSlot { index } => Op::SetSlot {
+            index: index as usize - 1,
+        },
         AbcOp::GetGlobalSlot { index } => {
             let first_op = if activation.outer().is_empty() {
                 Op::GetScopeObject { index: 0 }
@@ -1012,13 +939,21 @@ fn translate_op<'gc>(
             };
 
             // GetGlobalSlot is split into two ops
-            return Ok((first_op, Some(Op::GetSlot { index })));
+            return Ok((
+                first_op,
+                Some(Op::GetSlot {
+                    index: index as usize - 1,
+                }),
+            ));
         }
-        AbcOp::SetGlobalSlot { index } => Op::SetGlobalSlot { index: index - 1 },
+        AbcOp::SetGlobalSlot { index } => Op::SetGlobalSlot {
+            index: index as usize - 1,
+        },
 
         AbcOp::Construct { num_args } => Op::Construct { num_args },
         AbcOp::ConstructProp { index, num_args } => {
-            let multiname = pool_multiname(activation, translation_unit, index)?;
+            let multiname =
+                translation_unit.pool_maybe_uninitialized_multiname(activation, index)?;
             // Verifier guarantees that multiname was non-lazy
 
             Op::ConstructProp {
@@ -1038,17 +973,17 @@ fn translate_op<'gc>(
                 // This results in this VerifyError being thrown upon
                 // encountering any `newactivation` op in the bytecode.
 
-                return Err(Error::AvmError(verify_error(
-                    activation,
-                    "Error #1113: OP_newactivation used in method without NEED_ACTIVATION flag.",
-                    1113,
-                )?));
+                return Err(make_error_1113(activation));
             }
         }
         AbcOp::NewObject { num_args } => Op::NewObject { num_args },
-        AbcOp::NewFunction { index } => Op::NewFunction { index },
+        AbcOp::NewFunction { index } => {
+            let method = translation_unit.load_method(index, true, activation)?;
+
+            Op::NewFunction { method }
+        }
         AbcOp::NewClass { index } => {
-            let class = pool_class(activation, translation_unit, index)?;
+            let class = translation_unit.load_class(index.0, activation)?;
             Op::NewClass { class }
         }
         AbcOp::ApplyType { num_types } => Op::ApplyType { num_types },
@@ -1062,7 +997,9 @@ fn translate_op<'gc>(
         AbcOp::CoerceU | AbcOp::ConvertU => Op::CoerceU,
         AbcOp::ConvertO => Op::ConvertO,
         AbcOp::ConvertS => Op::ConvertS,
-        AbcOp::Add => Op::Add,
+        AbcOp::Add => Op::Add {
+            inputs_integral: false,
+        },
         AbcOp::AddI => Op::AddI,
         AbcOp::BitAnd => Op::BitAnd,
         AbcOp::BitNot => Op::BitNot,
@@ -1084,7 +1021,9 @@ fn translate_op<'gc>(
         AbcOp::Negate => Op::Negate,
         AbcOp::NegateI => Op::NegateI,
         AbcOp::RShift => Op::RShift,
-        AbcOp::Subtract => Op::Subtract,
+        AbcOp::Subtract => Op::Subtract {
+            inputs_integral: false,
+        },
         AbcOp::SubtractI => Op::SubtractI,
         AbcOp::Swap => Op::Swap,
         AbcOp::URShift => Op::URShift,
@@ -1230,7 +1169,7 @@ fn translate_op<'gc>(
             register_name,
             register,
         } => {
-            let register_name = pool_string(activation, translation_unit, register_name)?;
+            let register_name = translation_unit.pool_string_or_err(register_name, activation)?;
 
             Op::Debug {
                 is_local_register,
@@ -1239,7 +1178,7 @@ fn translate_op<'gc>(
             }
         }
         AbcOp::DebugFile { file_name } => {
-            let file_name = pool_string(activation, translation_unit, file_name)?;
+            let file_name = translation_unit.pool_string_or_err(file_name, activation)?;
 
             Op::DebugFile { file_name }
         }
@@ -1251,18 +1190,18 @@ fn translate_op<'gc>(
         AbcOp::EscXAttr => Op::EscXAttr,
         AbcOp::EscXElem => Op::EscXElem,
         AbcOp::Dxns { index } => {
-            let string = pool_string(activation, translation_unit, index)?;
+            let string = translation_unit.pool_string_or_err(index, activation)?;
 
             Op::Dxns { string }
         }
         AbcOp::DxnsLate => Op::DxnsLate,
         AbcOp::LookupSwitch(lookup_switch) => {
             let created_lookup_switch = LookupSwitch {
-                default_offset: lookup_switch.default_offset as usize,
+                default_offset: Cell::new(lookup_switch.default_offset as usize),
                 case_offsets: lookup_switch
                     .case_offsets
                     .iter()
-                    .map(|o| *o as usize)
+                    .map(|o| Cell::new(*o as usize))
                     .collect(),
             };
 

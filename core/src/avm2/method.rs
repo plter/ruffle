@@ -1,21 +1,25 @@
 //! AVM2 methods
 
+use crate::avm2::Multiname;
 use crate::avm2::activation::Activation;
 use crate::avm2::class::Class;
-use crate::avm2::error::{make_error_1014, verify_error, Error, Error1014Type};
+use crate::avm2::error::{
+    Error, Error1014Type, make_error_1014, make_error_1027, make_error_1079, make_error_1107,
+};
+use crate::avm2::function::FunctionArgs;
+use crate::avm2::object::{ClassObject, FunctionObject};
 use crate::avm2::script::TranslationUnit;
-use crate::avm2::value::{abc_default_value, Value};
+use crate::avm2::value::{Value, ValueKey, abc_default_value};
 use crate::avm2::verify::VerifiedMethodInfo;
-use crate::avm2::Multiname;
 use crate::string::AvmString;
 use crate::tag_utils::SwfMovie;
-use gc_arena::barrier::{unlock, Write};
-use gc_arena::lock::RefLock;
-use gc_arena::{Collect, Gc};
+use gc_arena::barrier::{Write, unlock};
+use gc_arena::lock::{OnceLock, RefLock};
+use gc_arena::{Collect, Gc, Mutation};
 use std::borrow::Cow;
-use std::cell::Ref;
+use std::cell::RefMut;
+use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
 use swf::avm2::types::{
     AbcFile, Index, Method as AbcMethod, MethodBody as AbcMethodBody,
     MethodFlags as AbcMethodFlags, MethodParam as AbcMethodParam,
@@ -33,7 +37,7 @@ use swf::avm2::types::{
 pub type NativeMethodImpl = for<'gc> fn(
     &mut Activation<'_, 'gc>,
     Value<'gc>,
-    &[Value<'gc>],
+    FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>>;
 
 /// Configuration of a single parameter of a method,
@@ -67,7 +71,7 @@ impl<'gc> ParamConfig<'gc> {
     ) -> Result<Self, Error<'gc>> {
         let param_type_name = txunit.pool_multiname_static_any(activation, config.kind)?;
 
-        let default_value = if let Some(dv) = &config.default_value {
+        let default_value = if let Some(dv) = config.default_value {
             Some(abc_default_value(txunit, dv, activation)?)
         } else {
             None
@@ -121,7 +125,15 @@ struct MethodData<'gc> {
     return_type: Option<Gc<'gc, Multiname<'gc>>>,
 
     /// The resolved signature and return type.
-    resolved_info: RefLock<Option<ResolvedMethodInfo<'gc>>>,
+    resolved_info: OnceLock<ResolvedMethodInfo<'gc>>,
+
+    /// The class that this method is bound to.
+    association: OnceLock<MethodAssociation<'gc>>,
+
+    /// Bound methods associated with this `Method`.
+    ///
+    /// TODO: This should be a weak map
+    bound_methods: RefLock<HashMap<ValueKey<'gc>, FunctionObject<'gc>>>,
 
     /// Whether or not this method was declared as a free-standing function.
     ///
@@ -155,17 +167,18 @@ impl<'gc> Method<'gc> {
     pub fn from_method_index(
         txunit: TranslationUnit<'gc>,
         abc_method: Index<AbcMethod>,
-        native_method: Option<NativeMethodImpl>,
         is_function: bool,
         activation: &mut Activation<'_, 'gc>,
     ) -> Result<Self, Error<'gc>> {
+        let method_index = abc_method.0 as usize;
         let abc = txunit.abc();
-        let Some(method) = abc.methods.get(abc_method.0 as usize) else {
-            return Err(Error::AvmError(verify_error(
+
+        let Some(method) = abc.methods.get(method_index) else {
+            return Err(make_error_1027(
                 activation,
-                "Error #1027: Method_info exceeds method_count.",
-                1027,
-            )?));
+                abc_method,
+                abc.methods.len() as u32,
+            ));
         };
 
         let mut signature = Vec::new();
@@ -184,10 +197,33 @@ impl<'gc> Method<'gc> {
             }
         }
 
-        let method_kind = if let Some(native_method) = native_method {
-            MethodKind::Native(native_method)
+        let mut native_info = None;
+        if method.flags.contains(AbcMethodFlags::NATIVE) {
+            if txunit.domain().is_playerglobals_domain(activation.avm2()) {
+                let native_method = activation.avm2().native_method_table[method_index]
+                    .expect("Native method table is generated from playerglobals");
+
+                let fast_call = activation
+                    .avm2()
+                    .native_fast_call_list
+                    .contains(&method_index);
+
+                native_info = Some((native_method, fast_call));
+            } else {
+                // Native method in non-playerglobals code throws an error
+                return Err(make_error_1079(activation));
+            }
+        }
+
+        let method_kind = if let Some((native_method, fast_call)) = native_info {
+            MethodKind::Native {
+                native_method,
+                fast_call,
+            }
         } else {
-            MethodKind::Bytecode(RefLock::new(None))
+            MethodKind::Bytecode {
+                verified_info: OnceLock::new(),
+            }
         };
 
         Ok(Self(Gc::new(
@@ -200,7 +236,9 @@ impl<'gc> Method<'gc> {
                 method_kind,
                 signature,
                 return_type,
-                resolved_info: RefLock::new(None),
+                resolved_info: OnceLock::new(),
+                association: OnceLock::new(),
+                bound_methods: RefLock::new(HashMap::new()),
                 is_function,
                 is_unchecked: is_function && all_params_unchecked,
             },
@@ -208,16 +246,16 @@ impl<'gc> Method<'gc> {
     }
 
     /// Get the underlying ABC file.
-    pub fn abc(&self) -> Rc<AbcFile> {
+    pub fn abc(self) -> Rc<AbcFile> {
         self.0.txunit.abc()
     }
 
     /// Get the underlying translation unit this method was defined in.
-    pub fn translation_unit(&self) -> TranslationUnit<'gc> {
+    pub fn translation_unit(self) -> TranslationUnit<'gc> {
         self.0.txunit
     }
 
-    pub fn abc_method_index(&self) -> u32 {
+    pub fn abc_method_index(self) -> u32 {
         self.0.abc_method
     }
 
@@ -227,7 +265,7 @@ impl<'gc> Method<'gc> {
     }
 
     /// Get a reference to the SwfMovie this method came from.
-    pub fn owner_movie(&self) -> Arc<SwfMovie> {
+    pub fn owner_movie(self) -> SwfMovie<'gc> {
         self.0.txunit.movie()
     }
 
@@ -246,19 +284,19 @@ impl<'gc> Method<'gc> {
     pub fn verify(self, activation: &mut Activation<'_, 'gc>) -> Result<(), Error<'gc>> {
         // TODO: avmplus seems to eagerly verify some methods
 
-        let method_kind = &self.0.method_kind;
+        match &self.0.method_kind {
+            MethodKind::Bytecode { verified_info } if verified_info.get().is_none() => {
+                let info = crate::avm2::verify::verify_method(activation, self)?;
 
-        match method_kind {
-            MethodKind::Bytecode(verified_info) => {
-                let needs_verify = verified_info.borrow().is_none();
+                Gc::write(activation.gc(), self.0);
 
-                if needs_verify {
-                    method_kind.verify_bytecode(activation, self)?;
-                }
+                // SAFETY: We just triggered a write barrier on the Gc.
+                let verified_info = unsafe { Write::assume(verified_info) };
+                let _ = verified_info.unlock().set(info);
 
                 Ok(())
             }
-            _ => Ok(()),
+            MethodKind::Bytecode { .. } | MethodKind::Native { .. } => Ok(()),
         }
     }
 
@@ -267,29 +305,17 @@ impl<'gc> Method<'gc> {
         &self.0.signature
     }
 
-    pub fn resolved_param_config(&self) -> Ref<Vec<ResolvedParamConfig<'gc>>> {
-        let resolved_info = self.0.resolved_info.borrow();
-
-        Ref::map(resolved_info, |b| &b.as_ref().unwrap().param_config)
+    pub fn resolved_param_config(&self) -> &[ResolvedParamConfig<'gc>] {
+        &self.0.resolved_info.get().unwrap().param_config
     }
 
-    pub fn resolved_return_type(&self) -> Option<Class<'gc>> {
-        let resolved_info = self.0.resolved_info.borrow();
-
-        resolved_info.as_ref().unwrap().return_type
+    pub fn resolved_return_type(self) -> Option<Class<'gc>> {
+        self.0.resolved_info.get().unwrap().return_type
     }
 
-    pub fn is_info_resolved(self) -> bool {
-        let resolved_info = self.0.resolved_info.borrow();
-
-        resolved_info.is_some()
-    }
-
-    pub fn get_verified_info(&self) -> Ref<VerifiedMethodInfo<'gc>> {
+    pub fn get_verified_info(&self) -> &VerifiedMethodInfo<'gc> {
         match &self.0.method_kind {
-            MethodKind::Bytecode(verified_info) => {
-                Ref::map(verified_info.borrow(), |b| b.as_ref().unwrap())
-            }
+            MethodKind::Bytecode { verified_info } => verified_info.get().unwrap(),
             _ => panic!("get_verified_info should be called on a bytecode method"),
         }
     }
@@ -297,6 +323,10 @@ impl<'gc> Method<'gc> {
     /// Resolve the classes used in this method's signature and return type.
     #[inline(never)]
     pub fn resolve_info(self, activation: &mut Activation<'_, 'gc>) -> Result<(), Error<'gc>> {
+        if self.0.resolved_info.get().is_some() {
+            return Ok(());
+        }
+
         let param_config = resolve_param_config(activation, self.signature())?;
         let return_type = resolve_return_type(activation, self.return_type())?;
 
@@ -305,52 +335,140 @@ impl<'gc> Method<'gc> {
             return_type,
         };
 
-        *unlock!(
+        let _ = unlock!(
             Gc::write(activation.gc(), self.0),
             MethodData,
             resolved_info
         )
-        .borrow_mut() = Some(resolved_info);
+        .set(resolved_info);
 
         Ok(())
     }
 
     /// Get the name of this method.
-    pub fn method_name(&self) -> Cow<'_, str> {
+    pub fn method_name(&self) -> Option<Cow<'_, str>> {
         let name_index = self.method().name.0 as usize;
         if name_index == 0 {
-            return Cow::Borrowed("");
+            return None;
         }
 
-        self.0
-            .abc
-            .constant_pool
-            .strings
-            .get(name_index - 1)
-            .map(|s| String::from_utf8_lossy(s))
-            .unwrap_or(Cow::Borrowed(""))
+        Some(
+            self.0
+                .abc
+                .constant_pool
+                .strings
+                .get(name_index - 1)
+                .map(|s| String::from_utf8_lossy(s))
+                .unwrap_or(Cow::Borrowed("")),
+        )
     }
 
     /// Determine if a given method is variadic.
     ///
     /// Variadic methods shove excess parameters into a final register.
-    pub fn is_variadic(&self) -> bool {
+    pub fn is_variadic(self) -> bool {
         self.method()
             .flags
             .intersects(AbcMethodFlags::NEED_ARGUMENTS | AbcMethodFlags::NEED_REST)
     }
 
     /// Check if this method needs `arguments`.
-    pub fn needs_arguments_object(&self) -> bool {
+    pub fn needs_arguments_object(self) -> bool {
         self.method().flags.contains(AbcMethodFlags::NEED_ARGUMENTS)
+    }
+
+    /// Check if this method sets the default XML namespace (uses dxns/dxnslate opcodes).
+    /// Methods with this flag are allowed to use the dxns and dxnslate opcodes.
+    pub fn sets_dxns(self) -> bool {
+        self.method().flags.contains(AbcMethodFlags::SET_DXNS)
     }
 
     pub fn method_kind(&self) -> &MethodKind<'gc> {
         &self.0.method_kind
     }
 
-    pub fn return_type(&self) -> Option<Gc<'gc, Multiname<'gc>>> {
+    pub fn return_type(self) -> Option<Gc<'gc, Multiname<'gc>>> {
         self.0.return_type
+    }
+
+    /// Get the bound class that this method has been associated with, or
+    /// `None` if the method is associated as freestanding. This method will
+    /// panic if the method has not been associated yet.
+    pub fn bound_class(self) -> Option<Class<'gc>> {
+        self.method_association()
+            .expect("Association should be initialized")
+            .bound_class()
+    }
+
+    /// Get the superclass object used when this method is invoked using the
+    /// `callstatic` op.
+    pub fn default_superclass_object(self) -> Option<ClassObject<'gc>> {
+        self.method_association()
+            .expect("Association should be initialized")
+            .default_superclass_object()
+    }
+
+    /// Returns true if this method should be run in "interpreter mode". This
+    /// method will panic if the method has not been associated yet.
+    pub fn is_interpreted(self) -> bool {
+        self.method_association()
+            .expect("Association should be initialized")
+            .is_interpreted()
+    }
+
+    /// Get the `MethodAssociation` that this method is associated with, or
+    /// `None` if this method has not been associated yet.
+    pub fn method_association(self) -> Option<MethodAssociation<'gc>> {
+        self.0.association.get().copied()
+    }
+
+    /// Mark this method as associated with the given `MethodAssociation`.
+    pub fn associate(
+        self,
+        activation: &mut Activation<'_, 'gc>,
+        new_association: MethodAssociation<'gc>,
+    ) -> Result<(), Error<'gc>> {
+        // It is valid to associate a method if either:
+        //   1. It has not been associated yet
+        //   2. It has already been associated with a `bound_class` that is the
+        //      same as the `bound_class` of the new association
+
+        if let Some(association) = self.0.association.get() {
+            // `is_interpreted` does not matter and is not changed
+
+            // Ensure the bound class matches
+            if association.bound_class != new_association.bound_class {
+                return Err(make_error_1107(activation));
+            }
+        } else {
+            let write = Gc::write(activation.gc(), self.0);
+            let _ = unlock!(write, MethodData, association).set(new_association);
+        }
+
+        Ok(())
+    }
+
+    /// Check that this method has been associated as bound to a class. If it
+    /// isn't, return a VerifyError.
+    pub fn check_classbound(self, activation: &mut Activation<'_, 'gc>) -> Result<(), Error<'gc>> {
+        let has_bound_class = self
+            .0
+            .association
+            .get()
+            .is_some_and(|a| a.bound_class.is_some());
+
+        if !has_bound_class {
+            Err(make_error_1107(activation))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn bound_methods(
+        &self,
+        mc: &Mutation<'gc>,
+    ) -> RefMut<'_, HashMap<ValueKey<'gc>, FunctionObject<'gc>>> {
+        unlock!(Gc::write(mc, self.0), MethodData, bound_methods).borrow_mut()
     }
 
     pub fn is_function(self) -> bool {
@@ -363,7 +481,7 @@ impl<'gc> Method<'gc> {
     ///
     ///  * The method was declared as a free-standing function
     ///  * The function's parameters have no declared types or default values
-    pub fn is_unchecked(&self) -> bool {
+    pub fn is_unchecked(self) -> bool {
         self.0.is_unchecked
     }
 }
@@ -372,33 +490,79 @@ impl<'gc> Method<'gc> {
 #[derive(Collect)]
 #[collect(no_drop)]
 pub enum MethodKind<'gc> {
-    Bytecode(RefLock<Option<VerifiedMethodInfo<'gc>>>),
-
-    Native(#[collect(require_static)] NativeMethodImpl),
+    Bytecode {
+        verified_info: OnceLock<VerifiedMethodInfo<'gc>>,
+    },
+    Native {
+        #[collect(require_static)]
+        native_method: NativeMethodImpl,
+        fast_call: bool,
+    },
 }
 
-impl<'gc> MethodKind<'gc> {
-    /// If this MethodKind represents a bytecode method's info, verify it.
-    #[inline(never)]
-    pub fn verify_bytecode(
-        &self,
-        activation: &mut Activation<'_, 'gc>,
-        method: Method<'gc>,
-    ) -> Result<(), Error<'gc>> {
-        match self {
-            MethodKind::Bytecode(verified_info) => {
-                Gc::write(activation.gc(), method.0);
+/// The info this method is associated with. This includes the bound Class and
+/// whether the method should be run in interpreter mode. The association is
+/// used to ensure that, for example, a SWF cannot use `newfunction` to create
+/// a freestanding function for a method that is also class-bound, as this would
+/// break the verifier/optimizer. TODO: Add the ScopeChain to this struct
+#[derive(Clone, Collect, Copy)]
+#[collect(no_drop)]
+pub struct MethodAssociation<'gc> {
+    /// The class this method is bound to. Once set, this cannot be changed.
+    /// The method may only be called with a receiver that is an instance of
+    /// this class.
+    bound_class: Option<Class<'gc>>,
 
-                // SAFETY: We just triggered a write barrier on the Gc.
-                let verified_info = unsafe { Write::assume(verified_info) };
+    /// The superclass of the first ClassObject that this method was used in.
+    /// One method can be used in multiple ClassObjects, as long as they are all
+    /// derived from the same Class. Using the `callstatic` op on such a method
+    /// will call the method using the superclass object of the first
+    /// ClassObject that this method was used in.
+    ///
+    /// NOTE: This field is specifically for supporting the `callstatic` op. All
+    /// other ways to call this method will use the "correct" superclass object,
+    /// rather than this "default" one.
+    default_superclass_object: Option<ClassObject<'gc>>,
 
-                *verified_info.unlock().borrow_mut() =
-                    Some(crate::avm2::verify::verify_method(activation, method)?);
+    /// Whether this method should be run in "interpreter mode" (as opposed to
+    /// "JIT mode"). Most methods run in "JIT mode", except for class
+    /// initializer and script initializer methods, which always run in
+    /// "interpreter mode". See `Activation.is_interpreter` for more information.
+    is_interpreted: bool,
+}
 
-                Ok(())
-            }
-            MethodKind::Native(_) => Ok(()),
+impl<'gc> MethodAssociation<'gc> {
+    pub fn freestanding() -> Self {
+        Self {
+            bound_class: None,
+            // TODO seems like this should be `Object`?
+            default_superclass_object: None,
+            is_interpreted: false,
         }
+    }
+
+    pub fn classbound(
+        bound_class: Class<'gc>,
+        default_superclass_object: Option<ClassObject<'gc>>,
+        is_interpreted: bool,
+    ) -> Self {
+        Self {
+            bound_class: Some(bound_class),
+            default_superclass_object,
+            is_interpreted,
+        }
+    }
+
+    pub fn bound_class(self) -> Option<Class<'gc>> {
+        self.bound_class
+    }
+
+    pub fn default_superclass_object(self) -> Option<ClassObject<'gc>> {
+        self.default_superclass_object
+    }
+
+    pub fn is_interpreted(self) -> bool {
+        self.is_interpreted
     }
 }
 

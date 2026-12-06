@@ -1,6 +1,9 @@
 message-cant-embed =
     Ruffle 無法執行本頁面內嵌的 Flash。
     您可以嘗試在單獨的標籤頁中開啟檔案，以避免此問題。
+message-restored-from-bfcache =
+    您的瀏覽器從之前的會話中還原了此 Flash 內容。
+    若要重新開始，請重新載入頁面。
 panic-title = 發生了某些錯誤 :(
 more-info = 更多資訊
 run-anyway = 直接執行
@@ -82,6 +85,9 @@ error-csp-conflict =
     Ruffle 在嘗試初始化時遇到重大問題。
     此網頁伺服器的內容安全政策不允許執行所需的 「.wasm 」元件。
     如果您是伺服器管理員，請參閱 Ruffle wiki 以取得協助。
+error-url-invalid =
+    Ruffle 無法載入 Flash SWF 檔案。
+    最可能的原因是傳遞給 Ruffle 的 SWF 檔案網址無效。
 error-unknown =
     Ruffle 在嘗試顯示此 Flash 內容時遇到了重大問題。
     { $outdated ->

@@ -1,12 +1,12 @@
 //! Object representation for sounds
 
-use crate::avm2::activation::Activation;
-use crate::avm2::globals::slots::flash_media_id3info as id3_slots;
-use crate::avm2::object::script_object::ScriptObjectData;
-use crate::avm2::object::{ClassObject, Object, ObjectPtr, TObject};
 use crate::avm2::Avm2;
 use crate::avm2::Error;
 use crate::avm2::EventObject;
+use crate::avm2::activation::Activation;
+use crate::avm2::globals::slots::flash_media_id3info as id3_slots;
+use crate::avm2::object::script_object::ScriptObjectData;
+use crate::avm2::object::{ClassObject, Object, TObject};
 use crate::backend::audio::{AudioManager, SoundHandle};
 use crate::context::UpdateContext;
 use crate::display_object::SoundTransform;
@@ -14,10 +14,11 @@ use crate::string::AvmString;
 use core::fmt;
 use gc_arena::barrier::unlock;
 use gc_arena::{
+    Collect, DynamicRoot, Gc, GcWeak, Mutation, Rootable,
     lock::{Lock, RefLock},
-    Collect, Gc, GcWeak, Mutation,
 };
 use id3::{Tag, TagLike};
+use ruffle_common::utils::HasPrefixField;
 use std::cell::Cell;
 use std::io::Cursor;
 use swf::SoundInfo;
@@ -61,7 +62,20 @@ impl fmt::Debug for SoundObject<'_> {
     }
 }
 
-#[derive(Collect)]
+#[derive(Clone)]
+pub struct SoundObjectHandle(DynamicRoot<Rootable![SoundObjectData<'_>]>);
+
+impl SoundObjectHandle {
+    pub fn stash<'gc>(context: &UpdateContext<'gc>, this: SoundObject<'gc>) -> Self {
+        Self(context.dynamic_root.stash(context.gc(), this.0))
+    }
+
+    pub fn fetch<'gc>(&self, context: &UpdateContext<'gc>) -> SoundObject<'gc> {
+        SoundObject(context.dynamic_root.fetch(&self.0))
+    }
+}
+
+#[derive(Collect, HasPrefixField)]
 #[collect(no_drop)]
 #[repr(C, align(8))]
 pub struct SoundObjectData<'gc> {
@@ -77,10 +91,6 @@ pub struct SoundObjectData<'gc> {
     /// ID3Info Object
     id3: Lock<Option<Object<'gc>>>,
 }
-
-const _: () = assert!(std::mem::offset_of!(SoundObjectData, base) == 0);
-const _: () =
-    assert!(std::mem::align_of::<SoundObjectData>() == std::mem::align_of::<ScriptObjectData>());
 
 #[derive(Collect)]
 #[collect(no_drop)]
@@ -130,11 +140,7 @@ impl<'gc> SoundObject<'gc> {
     }
 
     /// Returns `true` if a `SoundChannel` should be returned back to the AVM2 caller.
-    pub fn play(
-        self,
-        queued: QueuedPlay<'gc>,
-        activation: &mut Activation<'_, 'gc>,
-    ) -> Result<bool, Error<'gc>> {
+    pub fn play(self, queued: QueuedPlay<'gc>, activation: &mut Activation<'_, 'gc>) -> bool {
         let mut sound_data = unlock!(
             Gc::write(activation.gc(), self.0),
             SoundObjectData,
@@ -146,29 +152,26 @@ impl<'gc> SoundObject<'gc> {
                 // Avoid to enqueue more unloaded sounds than the maximum allowed to be played
                 if queued_plays.len() >= AudioManager::MAX_SOUNDS {
                     tracing::warn!("Sound.play: too many unloaded sounds queued");
-                    return Ok(false);
+                    return false;
                 }
 
                 queued_plays.push(queued);
+
                 // We don't know the length yet, so return the `SoundChannel`
-                Ok(true)
+                true
             }
-            SoundData::Loaded { sound } => play_queued(queued, *sound, activation),
+            SoundData::Loaded { sound } => play_queued(queued, *sound, activation.context),
         }
     }
 
-    pub fn set_sound(
-        self,
-        context: &mut UpdateContext<'gc>,
-        sound: SoundHandle,
-    ) -> Result<(), Error<'gc>> {
+    pub fn set_sound(self, context: &mut UpdateContext<'gc>, sound: SoundHandle) {
         let mut sound_data =
             unlock!(Gc::write(context.gc(), self.0), SoundObjectData, sound_data).borrow_mut();
-        let mut activation = Activation::from_nothing(context);
+
         match &mut *sound_data {
             SoundData::NotLoaded { queued_plays } => {
                 for queued in std::mem::take(queued_plays) {
-                    play_queued(queued, sound, &mut activation)?;
+                    play_queued(queued, sound, context);
                 }
                 *sound_data = SoundData::Loaded { sound };
             }
@@ -177,7 +180,6 @@ impl<'gc> SoundObject<'gc> {
             }
         }
         self.set_loading_state(SoundLoadingState::Loaded);
-        Ok(())
     }
 
     pub fn id3(self) -> Option<Object<'gc>> {
@@ -269,56 +271,36 @@ impl<'gc> SoundObject<'gc> {
 fn play_queued<'gc>(
     queued: QueuedPlay<'gc>,
     sound: SoundHandle,
-    activation: &mut Activation<'_, 'gc>,
-) -> Result<bool, Error<'gc>> {
-    if let Some(duration) = activation.context.audio.get_sound_duration(sound) {
-        if queued.position > duration {
-            tracing::error!(
-                "Sound.play: position={} is greater than duration={}",
-                queued.position,
-                duration
-            );
-            return Ok(false);
-        }
-    }
-
-    if let Some(instance) = activation
-        .context
-        .start_sound(sound, &queued.sound_info, None, None)
+    context: &mut UpdateContext<'gc>,
+) -> bool {
+    if let Some(duration) = context.audio.get_sound_duration(sound)
+        && queued.position > duration.as_millis()
     {
-        if let Some(sound_transform) = queued.sound_transform {
-            activation
-                .context
-                .set_local_sound_transform(instance, sound_transform);
-        }
-
-        queued
-            .sound_channel
-            .as_sound_channel()
-            .unwrap()
-            .set_sound_instance(activation, instance);
-
-        activation
-            .context
-            .attach_avm2_sound_channel(instance, queued.sound_channel);
+        tracing::error!(
+            "Sound.play: position={} is greater than duration={}",
+            queued.position,
+            duration.as_millis()
+        );
+        return false;
     }
-    Ok(true)
+
+    if let Some(instance) = context.start_sound(
+        sound,
+        &queued.sound_info,
+        queued.sound_transform,
+        None,
+        None,
+    ) {
+        queued.sound_channel.set_sound_instance(context, instance);
+
+        context.attach_avm2_sound_channel(instance, queued.sound_channel);
+    }
+
+    true
 }
 
 impl<'gc> TObject<'gc> for SoundObject<'gc> {
     fn gc_base(&self) -> Gc<'gc, ScriptObjectData<'gc>> {
-        // SAFETY: Object data is repr(C), and a compile-time assert ensures
-        // that the ScriptObjectData stays at offset 0 of the struct- so the
-        // layouts are compatible
-
-        unsafe { Gc::cast(self.0) }
-    }
-
-    fn as_ptr(&self) -> *const ObjectPtr {
-        Gc::as_ptr(self.0) as *const ObjectPtr
-    }
-
-    fn as_sound_object(self) -> Option<SoundObject<'gc>> {
-        Some(self)
+        HasPrefixField::as_prefix_gc(self.0)
     }
 }

@@ -1,14 +1,15 @@
 //! Object representation for `flash.utils.Dictionary`
 
+use crate::avm2::Error;
 use crate::avm2::activation::Activation;
 use crate::avm2::dynamic_map::DynamicKey;
 use crate::avm2::object::script_object::ScriptObjectData;
-use crate::avm2::object::{ClassObject, Object, ObjectPtr, TObject};
+use crate::avm2::object::{ClassObject, Object, TObject};
 use crate::avm2::value::Value;
-use crate::avm2::Error;
 use crate::string::AvmString;
 use core::fmt;
 use gc_arena::{Collect, Gc, GcWeak, Mutation};
+use ruffle_common::utils::HasPrefixField;
 
 /// A class instance allocator that allocates Dictionary objects.
 pub fn dictionary_allocator<'gc>(
@@ -41,7 +42,7 @@ impl fmt::Debug for DictionaryObject<'_> {
     }
 }
 
-#[derive(Clone, Collect)]
+#[derive(Clone, Collect, HasPrefixField)]
 #[collect(no_drop)]
 #[repr(C, align(8))]
 pub struct DictionaryObjectData<'gc> {
@@ -49,19 +50,12 @@ pub struct DictionaryObjectData<'gc> {
     base: ScriptObjectData<'gc>,
 }
 
-const _: () = assert!(std::mem::offset_of!(DictionaryObjectData, base) == 0);
-const _: () = assert!(
-    std::mem::align_of::<DictionaryObjectData>() == std::mem::align_of::<ScriptObjectData>()
-);
-
 impl<'gc> DictionaryObject<'gc> {
     /// Retrieve a value in the dictionary's object space.
     pub fn get_property_by_object(self, name: Object<'gc>) -> Value<'gc> {
         self.base()
             .values()
-            .as_hashmap()
             .get(&DynamicKey::Object(name))
-            .cloned()
             .map(|v| v.value)
             .unwrap_or(Value::Undefined)
     }
@@ -79,29 +73,13 @@ impl<'gc> DictionaryObject<'gc> {
     }
 
     pub fn has_property_by_object(self, name: Object<'gc>) -> bool {
-        self.base()
-            .values()
-            .as_hashmap()
-            .get(&DynamicKey::Object(name))
-            .is_some()
+        self.base().values().contains_key(&DynamicKey::Object(name))
     }
 }
 
 impl<'gc> TObject<'gc> for DictionaryObject<'gc> {
     fn gc_base(&self) -> Gc<'gc, ScriptObjectData<'gc>> {
-        // SAFETY: Object data is repr(C), and a compile-time assert ensures
-        // that the ScriptObjectData stays at offset 0 of the struct- so the
-        // layouts are compatible
-
-        unsafe { Gc::cast(self.0) }
-    }
-
-    fn as_ptr(&self) -> *const ObjectPtr {
-        Gc::as_ptr(self.0) as *const ObjectPtr
-    }
-
-    fn as_dictionary_object(self) -> Option<DictionaryObject<'gc>> {
-        Some(self)
+        HasPrefixField::as_prefix_gc(self.0)
     }
 
     // Calling `setPropertyIsEnumerable` on a `Dictionary` has no effect -

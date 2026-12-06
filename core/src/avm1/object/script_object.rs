@@ -1,16 +1,19 @@
 use crate::avm1::activation::Activation;
 use crate::avm1::error::Error;
-use crate::avm1::function::{Executable, ExecutionName, ExecutionReason};
-use crate::avm1::object::{stage_object, NativeObject};
+use crate::avm1::function::{ExecutionName, ExecutionReason, FunctionObject};
+use crate::avm1::object::{NativeObject, stage_object};
 use crate::avm1::property::{Attribute, Property};
 use crate::avm1::property_map::{Entry, PropertyMap};
 use crate::avm1::{ObjectPtr, Value};
+use crate::context::UpdateContext;
 use crate::display_object::{DisplayObject, TDisplayObject as _};
 use crate::ecma_conversions::f64_to_wrapping_i32;
 use crate::string::{AvmString, StringContext};
-use core::fmt;
-use gc_arena::{Collect, GcCell, GcWeakCell, Mutation};
+use core::{fmt, mem};
+use gc_arena::lock::RefLock;
+use gc_arena::{Collect, DynamicRoot, Gc, GcWeak, Mutation, Rootable};
 use ruffle_macros::istr;
+use std::cell::Ref;
 
 use super::super_object::SuperObject;
 
@@ -32,20 +35,21 @@ impl<'gc> Watcher<'gc> {
     fn call(
         &self,
         activation: &mut Activation<'_, 'gc>,
+        property_id: u32,
         name: AvmString<'gc>,
         old_value: Value<'gc>,
         new_value: Value<'gc>,
         this: Object<'gc>,
     ) -> Result<Value<'gc>, Error<'gc>> {
         let args = [Value::String(name), old_value, new_value, self.user_data];
-        let exec = self.callback.as_executable().unwrap();
+        let exec = self.callback.as_function().unwrap();
         exec.exec(
             ExecutionName::Dynamic(name),
             activation,
             this.into(),
             0,
             &args,
-            ExecutionReason::Special,
+            ExecutionReason::PropertyCall { property_id },
             self.callback,
         )
     }
@@ -53,11 +57,11 @@ impl<'gc> Watcher<'gc> {
 
 #[derive(Copy, Clone, Collect)]
 #[collect(no_drop)]
-pub struct Object<'gc>(GcCell<'gc, ObjectData<'gc>>);
+pub struct Object<'gc>(Gc<'gc, RefLock<ObjectData<'gc>>>);
 
 #[derive(Copy, Clone, Collect)]
 #[collect(no_drop)]
-pub struct ObjectWeak<'gc>(GcWeakCell<'gc, ObjectData<'gc>>);
+pub struct ObjectWeak<'gc>(GcWeak<'gc, RefLock<ObjectData<'gc>>>);
 
 impl<'gc> ObjectWeak<'gc> {
     pub fn upgrade(self, mc: &Mutation<'gc>) -> Option<Object<'gc>> {
@@ -68,8 +72,22 @@ impl<'gc> ObjectWeak<'gc> {
 impl fmt::Debug for ObjectWeak<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ObjectWeak")
-            .field("ptr", &self.0.as_ptr())
+            .field("ptr", &GcWeak::as_ptr(self.0))
             .finish()
+    }
+}
+
+#[derive(Clone)]
+#[expect(clippy::type_complexity)]
+pub struct ObjectHandle(DynamicRoot<Rootable![RefLock<ObjectData<'_>>]>);
+
+impl ObjectHandle {
+    pub fn stash<'gc>(context: &UpdateContext<'gc>, this: Object<'gc>) -> Self {
+        Self(context.dynamic_root.stash(context.gc(), this.0))
+    }
+
+    pub fn fetch<'gc>(&self, context: &UpdateContext<'gc>) -> Object<'gc> {
+        Object(context.dynamic_root.fetch(&self.0))
     }
 }
 
@@ -78,89 +96,95 @@ impl fmt::Debug for ObjectWeak<'_> {
 struct ObjectData<'gc> {
     native: NativeObject<'gc>,
     properties: PropertyMap<'gc, Property<'gc>>,
-    interfaces: Vec<Object<'gc>>,
+    interfaces: Option<Vec<Object<'gc>>>,
     watchers: PropertyMap<'gc, Watcher<'gc>>,
 }
 
 impl fmt::Debug for Object<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Object")
-            .field("ptr", &self.0.as_ptr())
+            .field("ptr", &Gc::as_ptr(self.0))
             .finish()
     }
 }
 
 impl<'gc> Object<'gc> {
     pub fn as_weak(self) -> ObjectWeak<'gc> {
-        ObjectWeak(GcCell::downgrade(self.0))
+        ObjectWeak(Gc::downgrade(self.0))
     }
 
-    pub fn new(context: &StringContext<'gc>, proto: Option<Object<'gc>>) -> Self {
-        let object = Self(GcCell::new(
+    pub fn new(context: &StringContext<'gc>, proto: Option<impl Into<Value<'gc>>>) -> Self {
+        Self::new_impl(context, proto.map(Into::into), NativeObject::None)
+    }
+
+    pub fn new_with_native(
+        context: &StringContext<'gc>,
+        proto: Option<impl Into<Value<'gc>>>,
+        native: NativeObject<'gc>,
+    ) -> Self {
+        Self::new_impl(context, proto.map(Into::into), native)
+    }
+
+    fn new_impl(
+        context: &StringContext<'gc>,
+        proto: Option<Value<'gc>>,
+        native: NativeObject<'gc>,
+    ) -> Self {
+        let object = Self(Gc::new(
             context.gc(),
-            ObjectData {
-                native: NativeObject::None,
+            RefLock::new(ObjectData {
+                native,
                 properties: PropertyMap::new(),
-                interfaces: vec![],
+                interfaces: None,
                 watchers: PropertyMap::new(),
-            },
+            }),
         ));
         if let Some(proto) = proto {
             object.define_value(
                 context.gc(),
                 istr!(context, "__proto__"),
-                proto.into(),
+                proto,
                 Attribute::DONT_ENUM | Attribute::DONT_DELETE,
             );
         }
         object
     }
 
-    pub fn new_with_native(
-        context: &StringContext<'gc>,
-        proto: Option<Object<'gc>>,
-        native: NativeObject<'gc>,
-    ) -> Self {
-        let obj = Self::new(context, proto);
-        obj.set_native(context.gc(), native);
-        obj
-    }
-
     // Creates a Object, without assigning any __proto__ property.
     pub fn new_without_proto(gc_context: &Mutation<'gc>) -> Self {
-        Self(GcCell::new(
+        Self(Gc::new(
             gc_context,
-            ObjectData {
+            RefLock::new(ObjectData {
                 native: NativeObject::None,
                 properties: PropertyMap::new(),
-                interfaces: vec![],
+                interfaces: None,
                 watchers: PropertyMap::new(),
-            },
+            }),
         ))
     }
 
-    /// Gets the value of a data property on this object.
+    /// Gets the value of a data property on this object, ignoring attributes.
     ///
     /// Doesn't look up the prototype chain and ignores virtual properties, thus cannot cause
     /// any side-effects.
-    pub(super) fn get_data(
-        &self,
+    pub fn get_data(
+        self,
         name: AvmString<'gc>,
-        activation: &mut Activation<'_, 'gc>,
-    ) -> Value<'gc> {
+        activation: &Activation<'_, 'gc>,
+    ) -> Option<Value<'gc>> {
         self.0
-            .read()
+            .borrow()
             .properties
             .get(name, activation.is_case_sensitive())
-            .map_or(Value::Undefined, |property| property.data())
+            .map(|property| property.data())
     }
 
-    /// Sets a data property on this object.
+    /// Sets a data property on this object, ignoring attributes.
     ///
     /// Doesn't look up the prototype chain and ignores virtual properties, but still might
     /// call to watchers.
     pub fn set_data(
-        &self,
+        self,
         name: AvmString<'gc>,
         value: Value<'gc>,
         activation: &mut Activation<'_, 'gc>,
@@ -168,7 +192,7 @@ impl<'gc> Object<'gc> {
         // TODO: Call watchers.
         match self
             .0
-            .write(activation.gc())
+            .borrow_mut(activation.gc())
             .properties
             .entry(name, activation.is_case_sensitive())
         {
@@ -179,9 +203,9 @@ impl<'gc> Object<'gc> {
     }
 
     // TODO: Make an iterator?
-    pub fn own_properties(&self) -> Vec<(AvmString<'gc>, Value<'gc>)> {
+    pub fn own_properties(self) -> Vec<(AvmString<'gc>, Value<'gc>)> {
         self.0
-            .read()
+            .borrow()
             .properties
             .iter()
             .filter_map(|(k, p)| {
@@ -194,15 +218,15 @@ impl<'gc> Object<'gc> {
             .collect()
     }
 
-    /// Retrieve a named, non-virtual property from this object exclusively.
+    /// Retrieve a named, non-virtual property from this object exclusively, taking
+    /// attributes into account.
     ///
     /// This function should not inspect prototype chains. Instead, use
     /// `get_stored` to do ordinary property look-up and resolution.
     pub fn get_local_stored(
-        &self,
+        self,
         name: impl Into<AvmString<'gc>>,
         activation: &mut Activation<'_, 'gc>,
-        is_slash_path: bool,
     ) -> Option<Value<'gc>> {
         // TODO(moulins): can this special case be removed? (as `super` never has properties)
         if self.as_super_object().is_some() {
@@ -210,22 +234,22 @@ impl<'gc> Object<'gc> {
         }
 
         let name = name.into();
-        let read = self.0.read();
+        let read = self.0.borrow();
 
         read.properties
             .get(name, activation.is_case_sensitive())
             .filter(|property| property.allow_swf_version(activation.swf_version()))
             .map(|property| property.data())
             .or_else(|| {
-                read.native.as_display_object().and_then(|dobj| {
-                    stage_object::get_property(dobj, name, activation, is_slash_path)
-                })
+                read.native
+                    .as_display_object()
+                    .and_then(|dobj| stage_object::get_property(dobj, name, activation))
             })
     }
 
     /// Set a named property on the object.
     pub(super) fn set_local(
-        &self,
+        self,
         name: AvmString<'gc>,
         value: Value<'gc>,
         activation: &mut Activation<'_, 'gc>,
@@ -239,10 +263,13 @@ impl<'gc> Object<'gc> {
                 if name == istr!("length") {
                     let new_length = value.coerce_to_i32(activation)?;
                     let old_length = self.get_data(istr!("length"), activation);
-                    if let Value::Number(old_length) = old_length {
-                        for i in new_length.max(0)..f64_to_wrapping_i32(old_length) {
-                            self.delete_element(activation, i);
-                        }
+                    if let Some(Value::Number(old_length)) = old_length {
+                        delete_array_elements_in_range(
+                            self,
+                            activation,
+                            new_length.max(0),
+                            f64_to_wrapping_i32(old_length),
+                        );
                     }
                 } else if let Some(index) = parse_array_index(name) {
                     let length = self.length(activation)?;
@@ -256,52 +283,54 @@ impl<'gc> Object<'gc> {
                     stage_object::notify_property_change(dobj, name, value, activation)?;
                     // 'magic' display object properties (such as _x, _y, etc) take
                     // priority over properties in prototypes.
-                    if !self.has_own_property(activation, name) {
-                        if let Some(property) = activation
+                    if !self.has_own_property(activation, name)
+                        && let Some(property) = activation
                             .context
                             .avm1
                             .display_properties()
                             .get_by_name(name)
-                        {
-                            return property.set(activation, dobj, value);
-                        }
+                    {
+                        return property.set(activation, dobj, value);
                     }
                 }
             }
         }
 
-        let setter = match self
+        let (property_id, setter) = self
             .0
-            .write(activation.gc())
+            .borrow()
+            .properties
+            .get(name, activation.is_case_sensitive())
+            .map_or((0, None), |v| (v.id(), v.setter()));
+
+        if let Some(setter) = setter
+            && let Some(exec) = setter.as_function()
+            && let Err(Error::ThrownValue(e)) = exec.exec(
+                ExecutionName::Static("[Setter]"),
+                activation,
+                this.into(),
+                1,
+                &[value],
+                ExecutionReason::PropertyCall { property_id },
+                setter,
+            )
+        {
+            return Err(Error::ThrownValue(e));
+        }
+
+        match self
+            .0
+            .borrow_mut(activation.gc())
             .properties
             .entry(name, activation.is_case_sensitive())
         {
             Entry::Occupied(mut entry) => {
-                let entry = entry.get_mut();
-                entry.set_data(value);
-                entry.setter()
+                entry.get_mut().set_data(value);
             }
             Entry::Vacant(entry) => {
                 entry.insert(Property::new_stored(value, Attribute::empty()));
-                None
             }
         };
-
-        if let Some(setter) = setter {
-            if let Some(exec) = setter.as_executable() {
-                if let Err(Error::ThrownValue(e)) = exec.exec(
-                    ExecutionName::Static("[Setter]"),
-                    activation,
-                    this.into(),
-                    1,
-                    &[value],
-                    ExecutionReason::Special,
-                    setter,
-                ) {
-                    return Err(Error::ThrownValue(e));
-                }
-            }
-        }
 
         Ok(())
     }
@@ -355,48 +384,91 @@ impl<'gc> Object<'gc> {
         }
     }
 
-    /// Retrieve a getter defined on this object.
-    pub(super) fn getter(
-        &self,
+    /// Call a property getter defined on this object.
+    ///
+    /// Returns the value returned by the getter if the getter was present and
+    /// called.
+    pub(super) fn call_getter(
+        self,
         name: AvmString<'gc>,
+        this: Value<'gc>,
         activation: &mut Activation<'_, 'gc>,
-    ) -> Option<Object<'gc>> {
+    ) -> Result<Option<Value<'gc>>, Error<'gc>> {
         // TODO(moulins): is this special case necessary?
         if let Some(zuper) = self.as_super_object() {
-            return zuper.this().getter(name, activation);
+            return zuper.this().call_getter(name, this, activation);
         }
 
-        self.0
-            .read()
+        let (property_id, getter) = self
+            .0
+            .borrow()
             .properties
             .get(name, activation.is_case_sensitive())
             .filter(|property| property.allow_swf_version(activation.swf_version()))
-            .and_then(|property| property.getter())
+            .map_or((0, None), |v| (v.id(), v.getter()));
+
+        if let Some(getter) = getter
+            && let Some(exec) = getter.as_function()
+        {
+            Ok(Some(exec.exec(
+                ExecutionName::Static("[Getter]"),
+                activation,
+                this,
+                1,
+                &[],
+                ExecutionReason::PropertyCall { property_id },
+                getter,
+            )?))
+        } else {
+            Ok(None)
+        }
     }
 
-    /// Retrieve a setter defined on this object.
-    pub(super) fn setter(
-        &self,
+    /// Call a property setter defined on this object.
+    ///
+    /// Returns the value returned by the setter if the setter was present and
+    /// called.
+    pub(super) fn call_setter(
+        self,
         name: AvmString<'gc>,
+        this: Value<'gc>,
+        value: Value<'gc>,
         activation: &mut Activation<'_, 'gc>,
-    ) -> Option<Object<'gc>> {
+    ) -> Result<Option<Value<'gc>>, Error<'gc>> {
         // TODO(moulins): is this special case necessary?
         if let Some(zuper) = self.as_super_object() {
-            return zuper.this().setter(name, activation);
+            return zuper.this().call_setter(name, this, value, activation);
         }
 
-        self.0
-            .read()
+        let (property_id, setter) = self
+            .0
+            .borrow()
             .properties
             .get(name, activation.is_case_sensitive())
             .filter(|property| property.allow_swf_version(activation.swf_version()))
-            .and_then(|property| property.setter())
+            .map_or((0, None), |v| (v.id(), v.setter()));
+
+        if let Some(setter) = setter
+            && let Some(exec) = setter.as_function()
+        {
+            Ok(Some(exec.exec(
+                ExecutionName::Static("[Setter]"),
+                activation,
+                this,
+                1,
+                &[value],
+                ExecutionReason::PropertyCall { property_id },
+                setter,
+            )?))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Delete a named property from the object.
     ///
     /// Returns false if the property cannot be deleted.
-    pub fn delete(&self, activation: &mut Activation<'_, 'gc>, name: AvmString<'gc>) -> bool {
+    pub fn delete(self, activation: &mut Activation<'_, 'gc>, name: AvmString<'gc>) -> bool {
         // TODO(moulins): can this special case be removed (`super` never has properties to delete)
         if self.as_super_object().is_some() {
             // `super` cannot have properties deleted from it
@@ -405,14 +477,13 @@ impl<'gc> Object<'gc> {
 
         if let Entry::Occupied(mut entry) = self
             .0
-            .write(activation.gc())
+            .borrow_mut(activation.gc())
             .properties
             .entry(name, activation.is_case_sensitive())
+            && entry.get().can_delete()
         {
-            if entry.get().can_delete() {
-                entry.remove_entry();
-                return true;
-            }
+            entry.remove_entry();
+            return true;
         }
         false
     }
@@ -428,7 +499,7 @@ impl<'gc> Object<'gc> {
     /// especially if a property name conflicts with a built-in property, such
     /// as `__proto__`.
     pub fn add_property(
-        &self,
+        self,
         gc_context: &Mutation<'gc>,
         name: AvmString<'gc>,
         getter: Object<'gc>,
@@ -440,7 +511,7 @@ impl<'gc> Object<'gc> {
             return;
         }
 
-        match self.0.write(gc_context).properties.entry(name, false) {
+        match self.0.borrow_mut(gc_context).properties.entry(name, false) {
             Entry::Occupied(mut entry) => entry.get_mut().set_virtual(getter, setter),
             Entry::Vacant(entry) => entry.insert(Property::new_virtual(getter, setter, attributes)),
         }
@@ -457,7 +528,7 @@ impl<'gc> Object<'gc> {
     /// especially if a property name conflicts with a built-in property, such
     /// as `__proto__`.
     pub fn add_property_with_case(
-        &self,
+        self,
         activation: &mut Activation<'_, 'gc>,
         name: AvmString<'gc>,
         getter: Object<'gc>,
@@ -471,7 +542,7 @@ impl<'gc> Object<'gc> {
 
         match self
             .0
-            .write(activation.gc())
+            .borrow_mut(activation.gc())
             .properties
             .entry(name, activation.is_case_sensitive())
         {
@@ -482,7 +553,7 @@ impl<'gc> Object<'gc> {
 
     /// Calls the 'watcher' of a given property, if it exists.
     pub(super) fn call_watcher(
-        &self,
+        self,
         activation: &mut Activation<'_, 'gc>,
         name: AvmString<'gc>,
         value: &mut Value<'gc>,
@@ -494,21 +565,41 @@ impl<'gc> Object<'gc> {
         }
 
         let mut result = Ok(());
+
+        // We can watch built-in properties (like tabEnabled), so property_id
+        // might be 0 in that case.
+        // TODO How should we handle this situation? Add some tests.
+        let property_id = self
+            .0
+            .borrow()
+            .properties
+            .get(name, activation.is_case_sensitive())
+            .map(|p| p.id())
+            .unwrap_or_default();
+
         let watcher = self
             .0
-            .read()
+            .borrow()
             .watchers
             .get(name, activation.is_case_sensitive())
             .cloned();
+
         if let Some(watcher) = watcher {
             let old_value = self.get_stored(name, activation)?;
-            match watcher.call(activation, name, old_value, *value, this) {
+            match watcher.call(activation, property_id, name, old_value, *value, this) {
                 Ok(v) => *value = v,
-                Err(Error::ThrownValue(e)) => {
+                Err(e @ Error::ThrownValue(_)) => {
+                    // The watcher sets undefined when throwing.
                     *value = Value::Undefined;
-                    result = Err(Error::ThrownValue(e));
+                    result = Err(e);
                 }
-                Err(_) => *value = Value::Undefined,
+                Err(Error::PropertyRecursionLimit) => {
+                    // Just ignore the call on property recursion limit.
+                }
+                Err(e) => {
+                    // Propagate any other errors (e.g. stack overflow).
+                    result = Err(e);
+                }
             };
         }
 
@@ -519,7 +610,7 @@ impl<'gc> Object<'gc> {
     ///
     /// The property does not need to exist at the time of this being called.
     pub fn watch(
-        &self,
+        self,
         activation: &mut Activation<'_, 'gc>,
         name: AvmString<'gc>,
         callback: Object<'gc>,
@@ -530,7 +621,7 @@ impl<'gc> Object<'gc> {
             return;
         }
 
-        self.0.write(activation.gc()).watchers.insert(
+        self.0.borrow_mut(activation.gc()).watchers.insert(
             name,
             Watcher::new(callback, user_data),
             activation.is_case_sensitive(),
@@ -541,7 +632,7 @@ impl<'gc> Object<'gc> {
     ///
     /// The return value will indicate if there was a watcher present before this method was
     /// called.
-    pub fn unwatch(&self, activation: &mut Activation<'_, 'gc>, name: AvmString<'gc>) -> bool {
+    pub fn unwatch(self, activation: &mut Activation<'_, 'gc>, name: AvmString<'gc>) -> bool {
         //`super` cannot have properties defined on it
         // TODO(moulins): can this special case be removed? `super` can never have watched properties.
         if self.as_super_object().is_some() {
@@ -549,7 +640,7 @@ impl<'gc> Object<'gc> {
         }
 
         self.0
-            .write(activation.gc())
+            .borrow_mut(activation.gc())
             .watchers
             .remove(name, activation.is_case_sensitive())
             .is_some()
@@ -567,7 +658,7 @@ impl<'gc> Object<'gc> {
     /// especially if a property name conflicts with a built-in property, such
     /// as `__proto__`.
     pub fn define_value(
-        &self,
+        self,
         gc_context: &Mutation<'gc>,
         name: impl Into<AvmString<'gc>>,
         value: Value<'gc>,
@@ -578,7 +669,7 @@ impl<'gc> Object<'gc> {
             return;
         }
 
-        self.0.write(gc_context).properties.insert(
+        self.0.borrow_mut(gc_context).properties.insert(
             name.into(),
             Property::new_stored(value, attributes),
             true,
@@ -593,7 +684,7 @@ impl<'gc> Object<'gc> {
     /// Attributes can be set, cleared, or left as-is using the pairs of `set_`
     /// and `clear_attributes` parameters.
     pub fn set_attributes(
-        &self,
+        self,
         gc_context: &Mutation<'gc>,
         name: Option<AvmString<'gc>>,
         set_attributes: Attribute,
@@ -608,13 +699,18 @@ impl<'gc> Object<'gc> {
         match name {
             None => {
                 // Change *all* attributes.
-                for (_name, prop) in self.0.write(gc_context).properties.iter_mut() {
+                for (_name, prop) in self.0.borrow_mut(gc_context).properties.iter_mut() {
                     let new_atts = (prop.attributes() - clear_attributes) | set_attributes;
                     prop.set_attributes(new_atts);
                 }
             }
             Some(name) => {
-                if let Some(prop) = self.0.write(gc_context).properties.get_mut(name, false) {
+                if let Some(prop) = self
+                    .0
+                    .borrow_mut(gc_context)
+                    .properties
+                    .get_mut(name, false)
+                {
                     let new_atts = (prop.attributes() - clear_attributes) | set_attributes;
                     prop.set_attributes(new_atts);
                 }
@@ -623,20 +719,29 @@ impl<'gc> Object<'gc> {
     }
 
     /// Retrieve the `__proto__` of a given object.
+    /// (don't confuse this with `self.prototype()`!)
     ///
     /// The proto is another object used to resolve methods across a class of
     /// multiple objects. It should also be accessible as `__proto__` from
     /// `get`.
-    pub(super) fn proto(&self, activation: &mut Activation<'_, 'gc>) -> Value<'gc> {
+    pub(super) fn proto(self, activation: &mut Activation<'_, 'gc>) -> Value<'gc> {
         if let Some(zuper) = self.as_super_object() {
             return zuper.proto(activation);
         }
 
         self.get_data(istr!("__proto__"), activation)
+            .unwrap_or(Value::Undefined)
+    }
+
+    /// Retrieve the `prototype` of this object, as if it was a function.
+    /// (don't confuse this with `self.proto()`!)
+    pub fn prototype(self, activation: &Activation<'_, 'gc>) -> Option<Value<'gc>> {
+        // Ignore getters, __proto__, and SWF version attributes.
+        self.get_data(istr!("prototype"), activation)
     }
 
     /// Checks if the object has a given named property.
-    pub fn has_property(&self, activation: &mut Activation<'_, 'gc>, name: AvmString<'gc>) -> bool {
+    pub fn has_property(self, activation: &mut Activation<'_, 'gc>, name: AvmString<'gc>) -> bool {
         let dobj = match self.native_no_super() {
             // `super` forwards property membership tests to its underlying object.
             NativeObject::Super(zuper) => {
@@ -649,10 +754,10 @@ impl<'gc> Object<'gc> {
         if dobj.is_none_or(|o| !o.avm1_removed()) {
             if self.has_own_property(activation, name) {
                 return true;
-            } else if let Value::Object(proto) = self.proto(activation) {
-                if proto.has_property(activation, name) {
-                    return true;
-                }
+            } else if let Value::Object(proto) = self.proto(activation)
+                && proto.has_property(activation, name)
+            {
+                return true;
             }
         }
 
@@ -663,7 +768,7 @@ impl<'gc> Object<'gc> {
     /// Checks if the object has a given named property on itself (and not,
     /// say, the object's prototype or superclass)
     pub fn has_own_property(
-        &self,
+        self,
         activation: &mut Activation<'_, 'gc>,
         name: AvmString<'gc>,
     ) -> bool {
@@ -675,15 +780,15 @@ impl<'gc> Object<'gc> {
 
         // Note that `hasOwnProperty` does NOT return true for display object properties.
         self.0
-            .read()
+            .borrow()
             .properties
             .contains_key(name, activation.is_case_sensitive())
     }
 
     /// Checks if the object has a given named property on itself that is
     /// virtual.
-    pub(super) fn has_own_virtual(
-        &self,
+    pub(crate) fn has_own_virtual(
+        self,
         activation: &mut Activation<'_, 'gc>,
         name: AvmString<'gc>,
     ) -> bool {
@@ -694,7 +799,7 @@ impl<'gc> Object<'gc> {
         }
 
         self.0
-            .read()
+            .borrow()
             .properties
             .get(name, activation.is_case_sensitive())
             .is_some_and(|property| {
@@ -704,7 +809,7 @@ impl<'gc> Object<'gc> {
 
     /// Checks if a named property appears when enumerating the object.
     pub fn is_property_enumerable(
-        &self,
+        self,
         activation: &mut Activation<'_, 'gc>,
         name: AvmString<'gc>,
     ) -> bool {
@@ -715,7 +820,7 @@ impl<'gc> Object<'gc> {
         }
 
         self.0
-            .read()
+            .borrow()
             .properties
             .get(name, activation.is_case_sensitive())
             .is_some_and(|property| property.is_enumerable())
@@ -723,7 +828,7 @@ impl<'gc> Object<'gc> {
 
     /// Enumerate the object.
     pub fn get_keys(
-        &self,
+        self,
         activation: &mut Activation<'_, 'gc>,
         include_hidden: bool,
     ) -> Vec<AvmString<'gc>> {
@@ -747,7 +852,7 @@ impl<'gc> Object<'gc> {
         );
 
         // Then our own keys.
-        let read = self.0.read();
+        let read = self.0.borrow();
         out_keys.extend(read.properties.iter().filter_map(move |(k, p)| {
             if include_hidden || p.is_enumerable() {
                 Some(k)
@@ -765,54 +870,68 @@ impl<'gc> Object<'gc> {
     }
 
     /// Enumerate all interfaces implemented by this object.
-    pub(super) fn interfaces(&self) -> Vec<Object<'gc>> {
-        if self.as_super_object().is_some() {
-            // `super` does not implement interfaces
-            return vec![];
-        }
-
-        self.0.read().interfaces.clone()
+    pub(super) fn interfaces(self) -> Ref<'gc, [Object<'gc>]> {
+        Ref::map(self.0.borrow(), |this| match &this.interfaces {
+            Some(slice) => slice.as_slice(),
+            None => &[],
+        })
     }
 
     /// Set the interface list for this object. (Only useful for prototypes.)
-    pub fn set_interfaces(&self, gc_context: &Mutation<'gc>, iface_list: Vec<Object<'gc>>) {
+    /// Calling this a second time will have no effect.
+    pub fn set_interfaces(self, gc_context: &Mutation<'gc>, iface_list: Vec<Object<'gc>>) {
         if self.as_super_object().is_some() {
-            // `super` probably cannot have interfaces set on it
+            // `super` cannot have interfaces set on it
             return;
         }
 
-        self.0.write(gc_context).interfaces = iface_list;
+        let mut write = self.0.borrow_mut(gc_context);
+        write.interfaces.get_or_insert(iface_list);
     }
 
-    pub(super) fn native_no_super(&self) -> NativeObject<'gc> {
-        self.0.read().native
+    pub(super) fn native_no_super(self) -> NativeObject<'gc> {
+        self.0.borrow().native
     }
 
-    pub fn native(&self) -> NativeObject<'gc> {
-        match self.0.read().native {
+    pub fn native(self) -> NativeObject<'gc> {
+        match self.0.borrow().native {
             // TODO(moulins): can `super` point to another `super`?
             NativeObject::Super(zuper) => zuper.this().native(),
             native => native,
         }
     }
 
-    pub fn set_native(&self, mc: &Mutation<'gc>, native: NativeObject<'gc>) {
+    /// Sets the native data of this object, unless it already has some.
+    ///
+    /// Returns whether it was set, so that native constructors can skip
+    /// what Flash Player only does for objects that weren't native yet.
+    pub fn set_native(self, mc: &Mutation<'gc>, native: NativeObject<'gc>) -> bool {
         assert!(!matches!(native, NativeObject::None));
 
-        let old_native = self.0.read().native;
+        let old_native = self.0.borrow().native;
         match old_native {
             // TODO(moulins): can `super` point to another `super`?
             NativeObject::Super(zuper) => zuper.this().set_native(mc, native),
-            NativeObject::None => self.0.write(mc).native = native,
+            NativeObject::None => {
+                self.0.borrow_mut(mc).native = native;
+                true
+            }
+            // Trying to construct the same object twice (e.g. with `super()`) does nothing.
+            _ if mem::discriminant(&old_native) == mem::discriminant(&native) => false,
+            // FIXME: in FP, some native classes (e.g. Sound) appear to be constructible over
+            // display objects; we don't support this properly.
+            // See the `avm1/register_class_with_sound` test for an example.
             _ => {
-                // Trying to construct the same object twice (e.g. with `super()`) does nothing.
-                assert!(std::mem::discriminant(&old_native) == std::mem::discriminant(&native));
+                tracing::warn!(
+                    "AVM1: tried to call set_native on an-already constructed native Object"
+                );
+                false
             }
         }
     }
 
     /// Get the underlying super object, if it exists.
-    pub(super) fn as_super_object(&self) -> Option<SuperObject<'gc>> {
+    pub(super) fn as_super_object(self) -> Option<SuperObject<'gc>> {
         if let NativeObject::Super(zuper) = self.native_no_super() {
             Some(zuper)
         } else {
@@ -820,23 +939,34 @@ impl<'gc> Object<'gc> {
         }
     }
 
-    /// Get the underlying executable for this object, if it exists.
-    pub fn as_executable(&self) -> Option<Executable<'gc>> {
-        // Even though `super` calls the class constructor, it doesn't count as an executable.
+    /// Get the underlying function for this object, if it exists.
+    pub fn as_function(self) -> Option<FunctionObject<'gc>> {
+        // Even though `super` calls the class constructor, it doesn't count as a function.
         if let NativeObject::Function(func) = self.native_no_super() {
-            Some(func.as_executable())
+            Some(*func)
         } else {
             None
         }
     }
 
     /// Get the underlying stage object, if it exists, but doesn't follow `super` objects.
-    pub fn as_display_object_no_super(&self) -> Option<DisplayObject<'gc>> {
-        self.0.read().native.as_display_object()
+    pub fn as_display_object_no_super(self) -> Option<DisplayObject<'gc>> {
+        self.0.borrow().native.as_display_object()
+    }
+
+    /// Check if this object is a native array.
+    ///
+    /// This doesn't inspect the object's prototype chain, and so is unrelated to
+    /// `instanceof Array`.
+    ///
+    /// Note that many built-ins don't check this and instead treat any object as
+    /// array-like via its `length` and numeric properties.
+    pub fn is_native_array(self) -> bool {
+        matches!(self.native(), NativeObject::Array(_))
     }
 
     /// Get the underlying display node for this object, if it exists.
-    pub fn as_display_object(&self) -> Option<DisplayObject<'gc>> {
+    pub fn as_display_object(self) -> Option<DisplayObject<'gc>> {
         //`super` actually can be used to invoke MovieClip methods
         self.native().as_display_object()
     }
@@ -846,19 +976,20 @@ impl<'gc> Object<'gc> {
     }
 
     /// Gets the length of this object, as if it were an array.
-    pub fn length(&self, activation: &mut Activation<'_, 'gc>) -> Result<i32, Error<'gc>> {
+    pub fn length(self, activation: &mut Activation<'_, 'gc>) -> Result<i32, Error<'gc>> {
         // TODO(moulins): can this special case be removed? `super` should never have a length property
         if self.as_super_object().is_some() {
             return Ok(0);
         }
 
         self.get_data(istr!("length"), activation)
+            .unwrap_or(Value::Undefined)
             .coerce_to_i32(activation)
     }
 
     /// Sets the length of this object, as if it were an array.
     pub fn set_length(
-        &self,
+        self,
         activation: &mut Activation<'_, 'gc>,
         new_length: i32,
     ) -> Result<(), Error<'gc>> {
@@ -867,12 +998,15 @@ impl<'gc> Object<'gc> {
             return Ok(());
         }
 
-        if let NativeObject::Array(_) = self.native() {
+        if self.is_native_array() {
             let old_length = self.get_data(istr!("length"), activation);
-            if let Value::Number(old_length) = old_length {
-                for i in new_length.max(0)..f64_to_wrapping_i32(old_length) {
-                    self.delete_element(activation, i);
-                }
+            if let Some(Value::Number(old_length)) = old_length {
+                delete_array_elements_in_range(
+                    self,
+                    activation,
+                    new_length.max(0),
+                    f64_to_wrapping_i32(old_length),
+                );
             }
         }
 
@@ -880,7 +1014,7 @@ impl<'gc> Object<'gc> {
     }
 
     /// Checks if this object has an element, as if it were an array.
-    pub fn has_element(&self, activation: &mut Activation<'_, 'gc>, index: i32) -> bool {
+    pub fn has_element(self, activation: &mut Activation<'_, 'gc>, index: i32) -> bool {
         // TODO(moulins): can this special case be removed? (as `super` never has elements)
         if self.as_super_object().is_some() {
             return false;
@@ -891,7 +1025,7 @@ impl<'gc> Object<'gc> {
     }
 
     /// Gets a property of this object, as if it were an array.
-    pub fn get_element(&self, activation: &mut Activation<'_, 'gc>, index: i32) -> Value<'gc> {
+    pub fn get_element(self, activation: &mut Activation<'_, 'gc>, index: i32) -> Value<'gc> {
         // TODO(moulins): can this special case be removed? (as `super` never has elements to delete)
         if self.as_super_object().is_some() {
             return Value::Undefined;
@@ -899,11 +1033,12 @@ impl<'gc> Object<'gc> {
 
         let index_str = AvmString::new_utf8(activation.gc(), index.to_string());
         self.get_data(index_str, activation)
+            .unwrap_or(Value::Undefined)
     }
 
     /// Sets a property of this object, as if it were an array.
     pub fn set_element(
-        &self,
+        self,
         activation: &mut Activation<'_, 'gc>,
         index: i32,
         value: Value<'gc>,
@@ -925,7 +1060,7 @@ impl<'gc> Object<'gc> {
     }
 
     /// Deletes a property of this object as if it were an array.
-    pub fn delete_element(&self, activation: &mut Activation<'_, 'gc>, index: i32) -> bool {
+    pub fn delete_element(self, activation: &mut Activation<'_, 'gc>, index: i32) -> bool {
         // TODO(moulins): can this special case be removed? (as `super` never has elements to delete)
         if self.as_super_object().is_some() {
             return false;
@@ -933,6 +1068,52 @@ impl<'gc> Object<'gc> {
 
         let index_str = AvmString::new_utf8(activation.gc(), index.to_string());
         self.delete(activation, index_str)
+    }
+}
+
+/// Delete array elements in a length-truncation range using the cheaper iteration strategy.
+///
+/// When the range is smaller than the number of stored properties, deleting indices directly
+/// avoids enumerating every property. Otherwise, enumerating own properties avoids walking
+/// large numbers of absent indices in a sparse array.
+/// Flash Player does not use this optimization and visits every index in the truncated range.
+fn delete_array_elements_in_range<'gc>(
+    object: Object<'gc>,
+    activation: &mut Activation<'_, 'gc>,
+    start: i32,
+    end: i32,
+) {
+    if start >= end {
+        return;
+    }
+
+    let range = start..end;
+    let range_length = range.len();
+    let property_count = object.0.borrow().properties.len();
+
+    if range_length <= property_count {
+        for index in range {
+            object.delete_element(activation, index);
+        }
+    } else {
+        let keys = object
+            .0
+            .borrow()
+            .properties
+            .iter()
+            .map(|(key, _)| key)
+            .collect::<Vec<_>>();
+
+        for key in keys {
+            let Some(index) = super::parse_canonical_array_index(key.as_wstr()) else {
+                continue;
+            };
+
+            // Only delete properties whose names are canonical decimal indices.
+            if range.contains(&index) {
+                object.delete(activation, key);
+            }
+        }
     }
 }
 

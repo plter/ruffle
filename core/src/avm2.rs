@@ -1,39 +1,36 @@
 //! ActionScript Virtual Machine 2 (AS3) support
 
-use std::rc::Rc;
-
+use crate::avm2::bytearray::ObjectEncoding;
 use crate::avm2::class::{AllocatorFn, CustomConstructorFn};
 use crate::avm2::e4x::XmlSettings;
-use crate::avm2::error::{make_error_1014, make_error_1107, type_error, Error1014Type};
+use crate::avm2::error::{
+    Error1014Type, make_error_1014, make_error_1027, make_error_1047, make_error_1107,
+    make_error_2022, make_error_2023,
+};
+use crate::avm2::function::exec;
 use crate::avm2::globals::{
-    init_builtin_system_class_defs, init_builtin_system_classes, init_native_system_classes,
-    SystemClassDefs, SystemClasses,
+    SystemClassDefs, SystemClasses, init_builtin_system_class_defs, init_builtin_system_classes,
+    init_native_system_classes,
 };
 use crate::avm2::method::{Method, NativeMethodImpl};
+use crate::avm2::object::{FunctionObject, WorkerObject};
 use crate::avm2::scope::ScopeChain;
 use crate::avm2::script::{Script, TranslationUnit};
+use crate::avm2::stack::Stack;
 use crate::character::Character;
 use crate::context::UpdateContext;
-use crate::display_object::{DisplayObject, DisplayObjectWeak, MovieClip, TDisplayObject};
+use crate::display_object::{DisplayObject, MovieClip, TDisplayObject};
 use crate::string::{AvmString, StringContext};
 use crate::tag_utils::SwfMovie;
-use crate::PlayerRuntime;
+use crate::{PlayerMode, PlayerRuntime};
 
 use fnv::FnvHashMap;
 use gc_arena::lock::GcRefLock;
 use gc_arena::{Collect, Gc, Mutation};
-use std::sync::Arc;
-use swf::avm2::read::Reader;
+use ruffle_wstr::WStr;
 use swf::DoAbc2Flag;
-
-#[macro_export]
-macro_rules! avm_debug {
-    ($avm: expr, $($arg:tt)*) => (
-        if $avm.show_debug_output() {
-            tracing::debug!($($arg)*)
-        }
-    )
-}
+use swf::avm2::read::Reader;
+use swf::error::AbcParseError;
 
 pub mod activation;
 mod amf;
@@ -46,11 +43,13 @@ mod domain;
 mod dynamic_map;
 mod e4x;
 pub mod error;
+pub mod error_messages;
 mod events;
 mod filters;
 mod flv;
 mod function;
 pub mod globals;
+mod index;
 mod metadata;
 mod method;
 mod multiname;
@@ -67,7 +66,7 @@ mod scope;
 pub mod script;
 #[cfg(feature = "known_stubs")]
 pub mod specification;
-mod string;
+mod stack;
 mod stubs;
 mod traits;
 mod value;
@@ -77,18 +76,19 @@ mod vtable;
 
 pub use crate::avm2::activation::Activation;
 pub use crate::avm2::array::ArrayStorage;
-pub use crate::avm2::call_stack::{CallNode, CallStack};
+pub use crate::avm2::call_stack::CallStack;
 pub use crate::avm2::class::Class;
 #[allow(unused)] // For debug_ui
 pub use crate::avm2::domain::{Domain, DomainPtr};
 pub use crate::avm2::error::Error;
 pub use crate::avm2::flv::FlvValueAvm2Ext;
+pub use crate::avm2::function::FunctionArgs;
 pub use crate::avm2::globals::flash::ui::context_menu::make_context_menu_state;
 pub use crate::avm2::multiname::Multiname;
 pub use crate::avm2::namespace::{CommonNamespaces, Namespace};
 pub use crate::avm2::object::{
-    ArrayObject, BitmapDataObject, ClassObject, EventObject, Object, SoundChannelObject,
-    StageObject, TObject,
+    ArrayObject, BitmapDataObject, ClassObject, EventObject, LoaderInfoObject, Object,
+    SharedObjectObject, SoundChannelObject, Stage3DObject, StageObject, TObject,
 };
 pub use crate::avm2::qname::QName;
 pub use crate::avm2::value::Value;
@@ -99,8 +99,6 @@ use self::scope::Scope;
 
 const BROADCAST_WHITELIST: [&[u8]; 4] =
     [b"enterFrame", b"exitFrame", b"frameConstructed", b"render"];
-
-const PREALLOCATED_STACK_SIZE: usize = 120000;
 
 /// The state of an AVM2 interpreter.
 #[derive(Collect)]
@@ -114,7 +112,7 @@ pub struct Avm2<'gc> {
     pub player_runtime: PlayerRuntime,
 
     /// Values currently present on the operand stack.
-    stack: Vec<Value<'gc>>,
+    stack: Stack<'gc>,
 
     /// Scopes currently present of the scope stack.
     scope_stack: Vec<Scope<'gc>>,
@@ -140,6 +138,18 @@ pub struct Avm2<'gc> {
     /// However, it's not strictly defined which items end up there.
     toplevel_global_object: Option<Object<'gc>>,
 
+    /// The `Worker` whose runtime this `Avm2` instance represents — what
+    /// `Worker.current` returns from any AS3 code executed by this `Avm2`.
+    /// For the main `Avm2` this is the primordial worker; for an `Avm2`
+    /// owned by a background worker thread it will be that worker.
+    /// Populated during AVM2 initialization, once system classes are loaded,
+    /// and remains set for the rest of the worker's lifetime.
+    current_worker: Option<WorkerObject<'gc>>,
+
+    /// Workers with a state change whose `workerState` event hasn't been
+    /// dispatched yet.
+    pub pending_worker_updates: Vec<WorkerObject<'gc>>,
+
     /// Pre-created known namespaces.
     namespaces: Gc<'gc, CommonNamespaces<'gc>>,
 
@@ -155,6 +165,8 @@ pub struct Avm2<'gc> {
     #[collect(require_static)]
     native_custom_constructor_table: &'static [Option<CustomConstructorFn>],
 
+    native_fast_call_list: &'static [usize],
+
     /// A list of objects which are capable of receiving broadcasts.
     ///
     /// Certain types of events are "broadcast events" that are emitted on all
@@ -162,22 +174,13 @@ pub struct Avm2<'gc> {
     /// currently present on the display list. This list keeps track of that.
     broadcast_list: FnvHashMap<AvmString<'gc>, Vec<WeakObject<'gc>>>,
 
-    /// The list of 'orphan' objects - these objects have no parent,
-    /// so we need to manually run their frames in `run_all_phases_avm2` to match
-    /// Flash's behavior. Clips are added to this list with `add_orphan_movie`.
-    /// and are removed automatically by `cleanup_dead_orphans`.
-    ///
-    /// We store `DisplayObjectWeak`, since we don't want to keep these objects
-    /// alive if they would otherwise be garbage-collected. The movie will
-    /// stop ticking whenever garbage collection runs if there are no more
-    /// strong references around (this matches Flash's behavior).
-    orphan_objects: Rc<Vec<DisplayObjectWeak<'gc>>>,
-
     alias_to_class_map: FnvHashMap<AvmString<'gc>, ClassObject<'gc>>,
     class_to_alias_map: FnvHashMap<Class<'gc>, AvmString<'gc>>,
 
     #[collect(require_static)]
     pub xml_settings: XmlSettings,
+
+    pub default_bytearray_encoding: ObjectEncoding,
 
     /// The api version of our root movie clip. Note - this is used as the
     /// api version for swfs loaded via `Loader`, overriding the api version
@@ -187,10 +190,8 @@ pub struct Avm2<'gc> {
     #[collect(require_static)]
     pub root_api_version: ApiVersion,
 
-    #[cfg(feature = "avm_debug")]
-    pub debug_output: bool,
-
-    pub optimizer_enabled: bool,
+    #[collect(require_static)]
+    pub optimizer_settings: OptimizerSettings,
 }
 
 impl<'gc> Avm2<'gc> {
@@ -210,7 +211,7 @@ impl<'gc> Avm2<'gc> {
         Self {
             player_version,
             player_runtime,
-            stack: Vec::with_capacity(PREALLOCATED_STACK_SIZE),
+            stack: Stack::new(mc),
             scope_stack: Vec::new(),
             call_stack: GcRefLock::new(mc, CallStack::new().into()),
             playerglobals_domain,
@@ -218,6 +219,8 @@ impl<'gc> Avm2<'gc> {
             system_classes: None,
             system_class_defs: None,
             toplevel_global_object: None,
+            current_worker: None,
+            pending_worker_updates: Vec::new(),
 
             namespaces: Gc::new(mc, namespaces),
 
@@ -225,29 +228,25 @@ impl<'gc> Avm2<'gc> {
             native_instance_allocator_table: Default::default(),
             native_call_handler_table: Default::default(),
             native_custom_constructor_table: Default::default(),
+            native_fast_call_list: Default::default(),
             broadcast_list: Default::default(),
-
-            orphan_objects: Default::default(),
 
             alias_to_class_map: Default::default(),
             class_to_alias_map: Default::default(),
 
             xml_settings: XmlSettings::new_default(),
+            default_bytearray_encoding: ObjectEncoding::Amf3,
 
             // Set the lowest version for now - this will be overridden when we set our movie
             root_api_version: ApiVersion::AllVersions,
 
-            #[cfg(feature = "avm_debug")]
-            debug_output: false,
-
-            optimizer_enabled: true,
+            optimizer_settings: OptimizerSettings::enable_all(),
         }
     }
 
-    pub fn load_player_globals(context: &mut UpdateContext<'gc>) -> Result<(), Error<'gc>> {
+    pub fn load_player_globals(context: &mut UpdateContext<'gc>) {
         let globals = context.avm2.playerglobals_domain;
-        let mut activation = Activation::from_domain(context, globals);
-        globals::load_playerglobal(&mut activation, globals)
+        globals::load_playerglobal(context, globals);
     }
 
     pub fn playerglobals_domain(&self) -> Domain<'gc> {
@@ -272,6 +271,16 @@ impl<'gc> Avm2<'gc> {
         self.toplevel_global_object
     }
 
+    /// Returns the `Worker` whose runtime this `Avm2` instance represents.
+    /// For the main `Avm2` this is the primordial worker; for an `Avm2`
+    /// owned by a background worker thread this is that worker.
+    ///
+    /// Panics if called before AVM2 initialization is complete.
+    pub fn current_worker(&self) -> WorkerObject<'gc> {
+        self.current_worker
+            .expect("current worker should be initialized before any AVM2 code runs")
+    }
+
     pub fn register_class_alias(&mut self, name: AvmString<'gc>, class_object: ClassObject<'gc>) {
         self.alias_to_class_map.insert(name, class_object);
         self.class_to_alias_map
@@ -292,89 +301,39 @@ impl<'gc> Avm2<'gc> {
         script: Script<'gc>,
         context: &mut UpdateContext<'gc>,
     ) -> Result<(), Error<'gc>> {
-        let mut init_activation = Activation::from_script(context, script)?;
+        let (method, global_object, domain) = script.init();
 
-        let mc = init_activation.gc();
+        let scope = ScopeChain::new(domain);
+        // Script `global` classes extend Object
+        let bound_superclass = Some(context.avm2.classes().object);
 
-        let (method, _globals, _domain) = script.init();
-        init_activation.avm2().push_global_init(mc, script);
-        let result = init_activation.run_actions(method);
-        init_activation.avm2().pop_call(mc);
+        // Provide a callee object if necessary
+        let callee = if method.needs_arguments_object() {
+            Some(FunctionObject::from_method(
+                context,
+                method,
+                scope,
+                Some(global_object.into()),
+                bound_superclass,
+            ))
+        } else {
+            None
+        };
 
-        init_activation.cleanup();
+        // TODO can we skip creating this temporary Activation?
+        let mut activation = Activation::from_nothing(context);
 
-        result.map(|_| {})
-    }
+        exec(
+            method,
+            scope,
+            global_object.into(),
+            bound_superclass,
+            FunctionArgs::empty(),
+            &mut activation,
+            callee,
+        )?;
 
-    fn orphan_objects_mut(&mut self) -> &mut Vec<DisplayObjectWeak<'gc>> {
-        Rc::make_mut(&mut self.orphan_objects)
-    }
-
-    /// Adds a `MovieClip` to the orphan list. In AVM2, movies advance their
-    /// frames even when they are not on a display list. Unfortunately,
-    /// multiple SWFS rely on this behavior, so we need to match Flash's
-    /// behavior. This should not be called manually - `movie_clip` will
-    /// call it when necessary.
-    pub fn add_orphan_obj(&mut self, dobj: DisplayObject<'gc>) {
-        // Note: comparing pointers is correct because GcWeak keeps its allocation alive,
-        // so the pointers can't overlap by accident.
-        if self
-            .orphan_objects
-            .iter()
-            .all(|d| !std::ptr::eq(d.as_ptr(), dobj.as_ptr()))
-        {
-            self.orphan_objects_mut().push(dobj.downgrade());
-        }
-    }
-
-    pub fn each_orphan_obj(
-        context: &mut UpdateContext<'gc>,
-        mut f: impl FnMut(DisplayObject<'gc>, &mut UpdateContext<'gc>),
-    ) {
-        // Clone the Rc before iterating over it. Any modifications must go through
-        // `Rc::make_mut` in `orphan_objects_mut`, which will leave this `Rc` unmodified.
-        // This ensures that any orphan additions/removals done by `f` will not affect
-        // the iteration in this method.
-        let orphan_objs: Rc<_> = context.avm2.orphan_objects.clone();
-
-        for orphan in orphan_objs.iter() {
-            if let Some(dobj) = valid_orphan(*orphan, context.gc()) {
-                f(dobj, context);
-            }
-        }
-    }
-
-    /// Called at the end of `run_all_phases_avm2` - removes any movies
-    /// that have been garbage collected, or are no longer orphans
-    /// (they've since acquired a parent).
-    pub fn cleanup_dead_orphans(context: &mut UpdateContext<'gc>) {
-        context.avm2.orphan_objects_mut().retain(|d| {
-            if let Some(dobj) = valid_orphan(*d, context.gc_context) {
-                // All clips that become orphaned (have their parent removed, or start out with no parent)
-                // get added to the orphan list. However, there's a distinction between clips
-                // that are removed from a RemoveObject tag, and clips that are removed from ActionScript.
-                //
-                // Clips removed from a RemoveObject tag only stay on the orphan list until the end
-                // of the frame - this lets them run a framescript (with 'this.parent == null')
-                // before they're removed. After that, they're removed from the orphan list,
-                // and will not be run in any way.
-                //
-                // Clips removed from ActionScript stay on the orphan list, and will be run
-                // indefinitely (if there are no remaining strong references, they will eventually
-                // be garbage collected).
-                //
-                // To detect this, we check 'placed_by_script'. This flag get set to 'true'
-                // for objects constructed from ActionScript, and for objects moved around
-                // in the timeline (add/remove child, swap depths) by ActionScript. A
-                // RemoveObject tag will only affect objects instantiated by the timeline,
-                // which have not been moved in the displaylist by ActionScript. Therefore,
-                // any orphan we see that has 'placed_by_script()' should stay on the orphan
-                // list, because it was not removed by a RemoveObject tag.
-                dobj.placed_by_script()
-            } else {
-                false
-            }
-        });
+        Ok(())
     }
 
     /// Dispatch an event on an object.
@@ -414,20 +373,8 @@ impl<'gc> Avm2<'gc> {
         simulate_dispatch: bool,
     ) -> bool {
         let mut activation = Activation::from_nothing(context);
-        match events::dispatch_event(&mut activation, target, event, simulate_dispatch) {
-            Err(err) => {
-                let event_name = event.event().event_type();
 
-                tracing::error!(
-                    "Encountered AVM2 error when dispatching `{}` event: {:?}",
-                    event_name,
-                    err,
-                );
-                // TODO: push the error onto `loaderInfo.uncaughtErrorEvents`
-                false
-            }
-            Ok(handled) => handled,
-        }
+        events::dispatch_event(&mut activation, target, event, simulate_dispatch)
     }
 
     /// Add an object to the broadcast list.
@@ -459,6 +406,15 @@ impl<'gc> Avm2<'gc> {
         }
 
         bucket.push(object.downgrade());
+    }
+
+    /// Applies pending worker state changes and dispatches their
+    /// `workerState` events. Workers queued by those event handlers are left
+    /// for the next call.
+    pub fn update_pending_workers(context: &mut UpdateContext<'gc>) {
+        for worker in std::mem::take(&mut context.avm2.pending_worker_updates) {
+            worker.update_state(context);
+        }
     }
 
     /// Dispatch an event on all objects in the current execution list.
@@ -499,20 +455,12 @@ impl<'gc> Avm2<'gc> {
                 .get(i)
                 .copied();
 
-            if let Some(object) = object.and_then(|obj| obj.upgrade(context.gc())) {
+            if let Some(object) = object.and_then(|obj| obj.upgrade(context.gc()))
+                && object.is_of_type(on_type.inner_class_definition())
+            {
                 let mut activation = Activation::from_nothing(context);
 
-                if object.is_of_type(on_type.inner_class_definition()) {
-                    if let Err(err) = events::dispatch_event(&mut activation, object, event, false)
-                    {
-                        tracing::error!(
-                            "Encountered AVM2 error when broadcasting `{}` event: {:?}",
-                            event_name,
-                            err,
-                        );
-                        // TODO: push the error onto `loaderInfo.uncaughtErrorEvents`
-                    }
-                }
+                events::broadcast_event(&mut activation, object, event);
             }
         }
         // Once we're done iterating, remove dead weak references from the list.
@@ -524,41 +472,20 @@ impl<'gc> Avm2<'gc> {
             .retain(|x| x.upgrade(context.gc_context).is_some());
     }
 
-    pub fn run_stack_frame_for_callable(
-        callable: Object<'gc>,
-        receiver: Value<'gc>,
-        args: &[Value<'gc>],
-        domain: Domain<'gc>,
-        context: &mut UpdateContext<'gc>,
-    ) -> Result<(), String> {
-        let mut evt_activation = Activation::from_domain(context, domain);
-        Value::from(callable)
-            .call(&mut evt_activation, receiver, args)
-            .map_err(|e| format!("{e:?}"))?;
-
-        Ok(())
-    }
-
     pub fn lookup_class_for_character(
         activation: &mut Activation<'_, 'gc>,
         movie_clip: MovieClip<'gc>,
         domain: Domain<'gc>,
-        name: QName<'gc>,
+        name: AvmString<'gc>,
         id: u16,
     ) -> Result<ClassObject<'gc>, Error<'gc>> {
-        let movie = movie_clip.movie().clone();
+        let movie = movie_clip.movie();
 
         let class_object = domain
-            .get_defined_value(activation, name)?
+            .get_defined_value_handling_vector(activation, name)?
             .as_object()
             .and_then(|o| o.as_class_object())
-            .ok_or_else(|| {
-                make_error_1014(
-                    activation,
-                    Error1014Type::ReferenceError,
-                    name.to_qualified_name(activation.gc()),
-                )
-            })?;
+            .ok_or_else(|| make_error_1014(activation, Error1014Type::ReferenceError, name))?;
 
         let class = class_object.inner_class_definition();
 
@@ -576,11 +503,7 @@ impl<'gc> Avm2<'gc> {
                 // The class must extend DisplayObject to ensure that events
                 // can properly be dispatched to them
                 if !class.has_class_in_chain(activation.avm2().class_defs().display_object) {
-                    return Err(Error::AvmError(type_error(
-                        activation,
-                        &format!("Error #2022: Class {}$ must inherit from DisplayObject to link to a symbol.", name.to_qualified_name(activation.gc())),
-                        2022,
-                    )?));
+                    return Err(make_error_2022(activation, class));
                 }
             }
         } else if movie_clip.avm2_class().is_none() {
@@ -589,14 +512,7 @@ impl<'gc> Avm2<'gc> {
             // ClassObject is going to be the class of the MC. Ensure it
             // subclasses Sprite.
             if !class.has_class_in_chain(activation.avm2().class_defs().sprite) {
-                return Err(Error::AvmError(type_error(
-                    activation,
-                    &format!(
-                        "Error #2023: Class {}$ must inherit from Sprite to link to the root.",
-                        name.to_qualified_name(activation.gc())
-                    ),
-                    2023,
-                )?));
+                return Err(make_error_2023(activation, class));
             }
         }
 
@@ -610,11 +526,18 @@ impl<'gc> Avm2<'gc> {
         name: Option<AvmString<'gc>>,
         flags: DoAbc2Flag,
         domain: Domain<'gc>,
-        movie: Arc<SwfMovie>,
+        movie: SwfMovie<'gc>,
     ) -> Result<Option<Script<'gc>>, Error<'gc>> {
         let mut reader = Reader::new(data);
         let abc = match reader.read() {
             Ok(abc) => abc,
+            Err(AbcParseError::MethodInfoOutOfBounds {
+                method_count,
+                method_index,
+            }) => {
+                let mut activation = Activation::from_nothing(context);
+                return Err(make_error_1027(&mut activation, method_index, method_count));
+            }
             Err(_) => {
                 let mut activation = Activation::from_nothing(context);
                 return Err(make_error_1107(&mut activation));
@@ -625,6 +548,10 @@ impl<'gc> Avm2<'gc> {
         // Make sure we have the correct domain for code that tries to access it
         // using `activation.domain()`
         activation.set_outer(ScopeChain::new(domain));
+
+        if abc.scripts.is_empty() {
+            return Err(make_error_1047(&mut activation));
+        }
 
         let num_scripts = abc.scripts.len();
         let tunit = TranslationUnit::from_abc(abc, domain, name, movie, activation.gc());
@@ -644,7 +571,7 @@ impl<'gc> Avm2<'gc> {
         context: &mut UpdateContext<'gc>,
         data: &[u8],
         domain: Domain<'gc>,
-        movie: Arc<SwfMovie>,
+        movie: SwfMovie<'gc>,
     ) {
         let mut reader = Reader::new(data);
         let abc = match reader.read() {
@@ -713,98 +640,21 @@ impl<'gc> Avm2<'gc> {
     }
 
     /// Pushes an executable on the call stack
-    pub fn push_call(&self, mc: &Mutation<'gc>, method: Method<'gc>, class: Option<Class<'gc>>) {
-        self.call_stack.borrow_mut(mc).push(method, class)
-    }
-
-    /// Pushes script initializer (global init) on the call stack
-    pub fn push_global_init(&self, mc: &Mutation<'gc>, script: Script<'gc>) {
-        self.call_stack.borrow_mut(mc).push_global_init(script)
+    pub fn push_call(&self, mc: &Mutation<'gc>, method: Method<'gc>) {
+        self.call_stack.borrow_mut(mc).push(method)
     }
 
     /// Pops an executable off the call stack
-    pub fn pop_call(&self, mc: &Mutation<'gc>) -> Option<CallNode<'gc>> {
-        self.call_stack.borrow_mut(mc).pop()
+    pub fn pop_call(&self, mc: &Mutation<'gc>) {
+        self.call_stack.borrow_mut(mc).pop();
     }
 
     pub fn call_stack(&self) -> GcRefLock<'gc, CallStack<'gc>> {
         self.call_stack
     }
 
-    // See: https://doc.rust-lang.org/std/vec/struct.Vec.html#method.push_within_capacity
-    #[inline(always)]
-    fn push_internal(&mut self, value: Value<'gc>) {
-        let stack = &mut self.stack;
-
-        if stack.len() == stack.capacity() {
-            panic!("Native stack underflow");
-        }
-
-        unsafe {
-            let end = stack.as_mut_ptr().add(stack.len());
-            std::ptr::write(end, value);
-            stack.set_len(stack.len() + 1);
-        }
-    }
-
-    /// Push a value onto the operand stack.
-    #[inline(always)]
-    fn push(&mut self, value: Value<'gc>) {
-        avm_debug!(self, "Stack push {}: {value:?}", self.stack.len());
-
-        self.push_internal(value);
-    }
-
-    /// Retrieve the top-most value on the operand stack.
-    #[inline(always)]
-    fn pop(&mut self) -> Value<'gc> {
-        let value = self.stack.pop().expect("Native stack underflow");
-
-        avm_debug!(self, "Stack pop {}: {value:?}", self.stack.len());
-
-        value
-    }
-
-    /// Peek the n-th value from the end of the operand stack.
-    #[inline(always)]
-    fn peek(&self, index: usize) -> Value<'gc> {
-        let value = self.stack[self.stack.len() - index - 1];
-
-        avm_debug!(self, "Stack peek {}: {value:?}", self.stack.len());
-
-        value
-    }
-
-    #[inline(always)]
-    fn stack_at(&self, index: usize) -> Value<'gc> {
-        let value = self.stack[index];
-
-        avm_debug!(self, "Stack peek {}: {value:?}", index);
-
-        value
-    }
-
-    #[inline(always)]
-    fn set_stack_at(&mut self, index: usize, value: Value<'gc>) {
-        avm_debug!(self, "Stack poke {}: {value:?}", index);
-
-        self.stack[index] = value;
-    }
-
-    fn pop_args(&mut self, arg_count: u32) -> Vec<Value<'gc>> {
-        let mut args = vec![Value::Undefined; arg_count as usize];
-        for arg in args.iter_mut().rev() {
-            *arg = self.pop();
-        }
-        args
-    }
-
-    fn stack_slice(&mut self, start: usize, len: usize) -> &[Value<'gc>] {
-        &self.stack[start..start + len]
-    }
-
-    fn truncate_stack(&mut self, size: usize) {
-        self.stack.truncate(size);
+    pub fn capture_call_stack(&self) -> CallStack<'gc> {
+        self.call_stack.borrow().capture()
     }
 
     fn push_scope(&mut self, scope: Scope<'gc>) {
@@ -815,25 +665,6 @@ impl<'gc> Avm2<'gc> {
         self.scope_stack.pop();
     }
 
-    #[cfg(feature = "avm_debug")]
-    #[inline]
-    pub fn show_debug_output(&self) -> bool {
-        self.debug_output
-    }
-
-    #[cfg(not(feature = "avm_debug"))]
-    pub const fn show_debug_output(&self) -> bool {
-        false
-    }
-
-    #[cfg(feature = "avm_debug")]
-    pub fn set_show_debug_output(&mut self, visible: bool) {
-        self.debug_output = visible;
-    }
-
-    #[cfg(not(feature = "avm_debug"))]
-    pub const fn set_show_debug_output(&self, _visible: bool) {}
-
     /// Gets the public namespace, versioned based on the current root SWF.
     /// See `AvmCore::findPublicNamespace()`
     /// https://github.com/adobe/avmplus/blob/858d034a3bd3a54d9b70909386435cf4aec81d21/core/AvmCore.cpp#L5809C25-L5809C25
@@ -841,26 +672,60 @@ impl<'gc> Avm2<'gc> {
         self.namespaces.public_for(self.root_api_version)
     }
 
-    pub fn optimizer_enabled(&self) -> bool {
-        self.optimizer_enabled
+    pub fn optimizer_settings(&self) -> OptimizerSettings {
+        self.optimizer_settings
     }
 
-    pub fn set_optimizer_enabled(&mut self, value: bool) {
-        self.optimizer_enabled = value;
+    pub fn set_optimizer_settings(&mut self, settings: OptimizerSettings) {
+        self.optimizer_settings = settings;
+    }
+
+    // Report an uncaught AVM2 error.
+    // TODO should the `display_object` parameter be optional or not?
+    #[cold]
+    #[inline(never)]
+    pub fn uncaught_error(
+        activation: &mut Activation<'_, 'gc>,
+        _display_object: Option<DisplayObject<'gc>>,
+        error: Error<'gc>,
+        extra_info: &str,
+    ) {
+        // Flash Player traces uncaught errors, but when trace is disabled
+        // (e.g. release mode), FP doesn't stringify the error for the second
+        // time, which is observable.
+        if activation.context.player_mode == PlayerMode::Debug {
+            let stringified = error.to_string(activation);
+            activation.context.avm_trace(&stringified);
+        }
+
+        // This will print the properly formatted error
+        let stringified = error.to_string(activation);
+        tracing::error!("{}: {}", extra_info, stringified);
+
+        // TODO: push the error onto `loaderInfo.uncaughtErrorEvents`
     }
 }
 
-/// If the provided `DisplayObjectWeak` should have frames run, returns
-/// Some(clip) with an upgraded `MovieClip`.
-/// If this returns `None`, the entry should be removed from the orphan list.
-fn valid_orphan<'gc>(
-    dobj: DisplayObjectWeak<'gc>,
-    mc: &Mutation<'gc>,
-) -> Option<DisplayObject<'gc>> {
-    if let Some(dobj) = dobj.upgrade(mc) {
-        if dobj.parent().is_none() {
-            return Some(dobj);
+#[derive(Clone, Copy)]
+pub struct OptimizerSettings {
+    pub early_binding_enabled: bool,
+    pub dse_enabled: bool,
+}
+
+impl OptimizerSettings {
+    pub fn enable_all() -> Self {
+        OptimizerSettings {
+            early_binding_enabled: true,
+            dse_enabled: true,
         }
     }
-    None
+}
+
+pub trait Avm2StrRepresentable: Sized {
+    fn from_avm2_str(s: &WStr) -> Option<Self>;
+
+    fn as_avm2_str<'gc>(
+        &self,
+        context: &impl crate::string::HasStringContext<'gc>,
+    ) -> AvmString<'gc>;
 }

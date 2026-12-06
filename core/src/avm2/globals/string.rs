@@ -1,21 +1,23 @@
 //! `String` impl
 
+use std::num::NonZero;
+
 use ruffle_macros::istr;
 
 use crate::avm2::activation::Activation;
-use crate::avm2::object::TObject;
+use crate::avm2::function::FunctionArgs;
 use crate::avm2::parameters::ParametersExt;
 use crate::avm2::regexp::{RegExp, RegExpFlags};
 use crate::avm2::value::Value;
-use crate::avm2::Error;
 use crate::avm2::{ArrayObject, ArrayStorage};
+use crate::avm2::{Error, TObject};
 use crate::string::{AvmString, WString};
 
 pub fn string_constructor<'gc>(
     activation: &mut Activation<'_, 'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    let string_value = match args.get(0) {
+    let string_value = match args.get_optional(0) {
         Some(arg) => arg.coerce_to_string(activation)?,
         None => istr!(""),
     };
@@ -26,9 +28,9 @@ pub fn string_constructor<'gc>(
 pub fn call_handler<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    match args.get(0) {
+    match args.get_optional(0) {
         Some(arg) => arg.coerce_to_string(activation).map(Into::into),
         None => Ok(istr!("").into()),
     }
@@ -38,10 +40,10 @@ pub fn call_handler<'gc>(
 pub fn get_length<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     if let Value::String(s) = this {
-        return Ok(s.len().into());
+        return Ok(Value::from_usize_lossy(s.len()));
     }
 
     Ok(Value::Undefined)
@@ -51,11 +53,11 @@ pub fn get_length<'gc>(
 pub fn char_at<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     if let Value::String(s) = this {
         // This function takes Number, so if we use get_i32 instead of get_f64, the value may overflow.
-        let n = args.get_f64(activation, 0)?;
+        let n = args.get_f64(0);
 
         if n < 0.0 {
             return Ok(istr!("").into());
@@ -75,13 +77,13 @@ pub fn char_at<'gc>(
 
 /// Implements `String.charCodeAt`
 pub fn char_code_at<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     if let Value::String(s) = this {
         // This function takes Number, so if we use coerce_to_i32 instead of coerce_to_number, the value may overflow.
-        let n = args.get_f64(activation, 0)?;
+        let n = args.get_f64(0);
 
         if n < 0.0 {
             return Ok(f64::NAN.into());
@@ -99,7 +101,7 @@ pub fn char_code_at<'gc>(
 pub fn concat<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let mut ret = this.coerce_to_string(activation)?;
 
@@ -115,7 +117,7 @@ pub fn concat<'gc>(
 pub fn from_char_code<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let mut out = WString::with_capacity(args.len(), false);
     for arg in args {
@@ -129,17 +131,21 @@ pub fn from_char_code<'gc>(
 pub fn index_of<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.coerce_to_string(activation)?;
 
-    let pattern = args.get_string(activation, 0)?;
+    let Some(pattern) = args.try_get_string(0) else {
+        return Ok((-1).into());
+    };
 
-    let start_index = args.get_i32(activation, 1)?.max(0) as usize;
+    let start_index = string_index(args.get_f64(1), this.len());
 
     this.slice(start_index..)
         .and_then(|s| s.find(&pattern))
-        .map(|i| Ok((i + start_index).into()))
+        .map(|i| i + start_index)
+        .map(Value::from_usize_lossy)
+        .map(Ok)
         .unwrap_or_else(|| Ok((-1).into())) // Out of range or not found
 }
 
@@ -147,23 +153,29 @@ pub fn index_of<'gc>(
 pub fn last_index_of<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.coerce_to_string(activation)?;
 
-    let pattern = args.get_string(activation, 0)?;
+    let Some(pattern) = args.try_get_string(0) else {
+        return Ok((-1).into());
+    };
 
-    let start_index = args.get_i32(activation, 1)?;
-
-    let start_index = match usize::try_from(start_index) {
-        Ok(n) => n + pattern.len(),
-        Err(_) => return Ok((-1).into()), // Bail out on negative indices.
+    let start_index = match args.get_f64(1) {
+        float if float.is_nan() => this.len(),
+        f64::INFINITY => this.len(),
+        f64::NEG_INFINITY => return Ok((-1).into()),
+        float => match usize::try_from(float as i32) {
+            Ok(n) => n + pattern.len(),
+            Err(_) => return Ok((-1).into()), // Bail out on negative indices.
+        },
     };
 
     this.slice(..start_index)
         .unwrap_or(&this)
         .rfind(&pattern)
-        .map(|i| Ok(i.into()))
+        .map(Value::from_usize_lossy)
+        .map(Ok)
         .unwrap_or_else(|| Ok((-1).into())) // Not found
 }
 
@@ -172,11 +184,26 @@ pub fn last_index_of<'gc>(
 pub fn locale_compare<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.coerce_to_string(activation)?;
 
-    let other = args.get_string(activation, 0)?;
+    let other_value = args.get_value(0);
+
+    if activation.caller_movie_or_root().version() < 11 {
+        match other_value {
+            Value::Null | Value::Undefined => {
+                if this.is_empty() {
+                    return Ok(Value::Integer(1));
+                } else {
+                    return Ok(Value::Integer(0));
+                }
+            }
+            _ => {}
+        };
+    }
+
+    let other = other_value.coerce_to_string(activation)?;
 
     for (tc, oc) in this.iter().zip(other.iter()) {
         let res = (tc as i32) - (oc as i32);
@@ -200,14 +227,14 @@ pub fn locale_compare<'gc>(
 pub fn match_internal<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.coerce_to_string(activation)?;
 
     let pattern = args.get_value(0);
 
     let regexp_class = activation.avm2().classes().regexp;
-    let pattern = if pattern.is_of_type(activation, regexp_class.inner_class_definition()) {
+    let pattern = if pattern.is_of_type(regexp_class.inner_class_definition()) {
         pattern
     } else {
         let string = pattern.coerce_to_string(activation)?;
@@ -225,7 +252,7 @@ pub fn match_internal<'gc>(
                 if regexp.last_index() == last {
                     break;
                 }
-                storage.push(AvmString::new(activation.gc(), &this[result.range()]).into());
+                storage.push(activation.strings().substring(this, result.range()).into());
                 last = regexp.last_index();
             }
             regexp.set_last_index(0);
@@ -233,20 +260,33 @@ pub fn match_internal<'gc>(
                 regexp.set_last_index(1);
             }
 
-            return Ok(ArrayObject::from_storage(activation, storage).into());
+            return Ok(ArrayObject::from_storage(activation.context, storage).into());
         } else {
             let old = regexp.last_index();
             regexp.set_last_index(0);
-            if let Some(result) = regexp.exec(this) {
-                let substrings = result.groups().map(|range| &this[range.unwrap_or(0..0)]);
 
-                let mut storage = ArrayStorage::new(0);
-                for substring in substrings {
-                    storage.push(AvmString::new(activation.gc(), substring).into());
-                }
+            if let Some(result) = regexp.exec(this) {
+                let storage = result
+                    .groups()
+                    .map(|range| {
+                        range.map_or(Value::Undefined, |range| {
+                            activation.strings().substring(this, range).into()
+                        })
+                    })
+                    .collect();
+
                 regexp.set_last_index(old);
 
-                return Ok(ArrayObject::from_storage(activation, storage).into());
+                let array = ArrayObject::from_storage(activation.context, storage);
+
+                array.set_dynamic_property(
+                    istr!("index"),
+                    Value::from_usize_lossy(result.start()),
+                    activation.gc(),
+                );
+                array.set_dynamic_property(istr!("input"), this.into(), activation.gc());
+
+                return Ok(array.into());
             } else {
                 regexp.set_last_index(old);
                 // If the pattern parameter is a String or a non-global regular expression
@@ -263,7 +303,7 @@ pub fn match_internal<'gc>(
 pub fn replace<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.coerce_to_string(activation)?;
     let pattern = args.get_value(0);
@@ -276,7 +316,7 @@ pub fn replace<'gc>(
     {
         // Replacement is either a function or treatable as string.
         if let Some(f) = replacement.as_object().and_then(|o| o.as_function_object()) {
-            return Ok(RegExp::replace_fn(regexp, activation, this, &f)?.into());
+            return Ok(RegExp::replace_fn(regexp, activation, this, f)?.into());
         } else {
             let replacement = replacement.coerce_to_string(activation)?;
             return Ok(RegExp::replace_string(regexp, activation, this, replacement)?.into());
@@ -289,8 +329,12 @@ pub fn replace<'gc>(
         let mut ret = WString::from(&this[..position]);
         // Replacement is either a function or treatable as string.
         if let Some(f) = replacement.as_object().and_then(|o| o.as_function_object()) {
-            let args = [pattern.into(), position.into(), this.into()];
-            let v = f.call(activation, Value::Null, &args)?;
+            let args = &[
+                pattern.into(),
+                Value::from_usize_lossy(position),
+                this.into(),
+            ];
+            let v = f.call(activation, Value::Null, FunctionArgs::from_slice(args))?;
             ret.push_str(v.coerce_to_string(activation)?.as_wstr());
         } else {
             let replacement = replacement.coerce_to_string(activation)?;
@@ -308,14 +352,14 @@ pub fn replace<'gc>(
 pub fn search<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.coerce_to_string(activation)?;
 
     let pattern = args.get_value(0);
 
     let regexp_class = activation.avm2().classes().regexp;
-    let pattern = if pattern.is_of_type(activation, regexp_class.inner_class_definition()) {
+    let pattern = if pattern.is_of_type(regexp_class.inner_class_definition()) {
         pattern
     } else {
         let string = pattern.coerce_to_string(activation)?;
@@ -346,14 +390,14 @@ pub fn search<'gc>(
 pub fn slice<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.coerce_to_string(activation)?;
 
-    let start_index = args.get_f64(activation, 0)?;
+    let start_index = args.get_f64(0);
     let start_index = string_wrapping_index(start_index, this.len());
 
-    let end_index = args.get_f64(activation, 1)?;
+    let end_index = args.get_f64(1);
     let end_index = string_wrapping_index(end_index, this.len());
 
     if start_index < end_index {
@@ -370,7 +414,7 @@ pub fn slice<'gc>(
 pub fn split<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.coerce_to_string(activation)?;
 
@@ -381,12 +425,16 @@ pub fn split<'gc>(
         limit => limit.coerce_to_u32(activation)? as usize,
     };
 
+    let Some(limit) = NonZero::new(limit) else {
+        return Ok(ArrayObject::empty(activation.context).into());
+    };
+
     if let Some(mut regexp) = delimiter
         .as_object()
         .as_ref()
         .and_then(|o| o.as_regexp_mut(activation.gc()))
     {
-        return Ok(regexp.split(activation, this, limit).into());
+        return Ok(regexp.split(activation.context, this, limit).into());
     }
 
     let delimiter = delimiter.coerce_to_string(activation)?;
@@ -395,32 +443,36 @@ pub fn split<'gc>(
         // When using an empty delimiter, Str::split adds an extra beginning and trailing item, but Flash does not.
         // e.g., split("foo", "") returns ["", "f", "o", "o", ""] in Rust but ["f, "o", "o"] in Flash.
         // Special case this to match Flash's behavior.
-        this.iter()
-            .take(limit)
-            .map(|c| Value::from(activation.strings().make_char(c)))
-            .collect()
+        if this.is_empty() {
+            // Empty string with empty delimiter should return [""]
+            std::iter::once(activation.strings().empty()).collect()
+        } else {
+            this.iter()
+                .take(limit.get())
+                .map(|c| activation.strings().make_char(c))
+                .collect()
+        }
     } else {
-        this.split(&delimiter)
-            .take(limit)
-            .map(|c| Value::from(AvmString::new(activation.gc(), c)))
+        this.split_dependent(activation.strings(), delimiter.as_wstr())
+            .take(limit.get())
             .collect()
     };
 
-    Ok(ArrayObject::from_storage(activation, storage).into())
+    Ok(ArrayObject::from_storage(activation.context, storage).into())
 }
 
 /// Implements `String.substr`
 pub fn substr<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.coerce_to_string(activation)?;
 
-    let start_index = args.get_f64(activation, 0)?;
+    let start_index = args.get_f64(0);
     let start_index = string_wrapping_index(start_index, this.len());
 
-    let len = args.get_f64(activation, 1)?;
+    let len = args.get_f64(1);
 
     let len = if len.is_nan() {
         0.0
@@ -456,14 +508,14 @@ pub fn substr<'gc>(
 pub fn substring<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.coerce_to_string(activation)?;
 
-    let start_index = args.get_f64(activation, 0)?;
+    let start_index = args.get_f64(0);
     let mut start_index = string_index(start_index, this.len());
 
-    let end_index = args.get_f64(activation, 1)?;
+    let end_index = args.get_f64(1);
     let mut end_index = string_index(end_index, this.len());
 
     if end_index < start_index {
@@ -480,7 +532,7 @@ pub fn substring<'gc>(
 pub fn to_lower_case<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.coerce_to_string(activation)?;
 
@@ -497,7 +549,7 @@ pub fn to_lower_case<'gc>(
 pub fn to_upper_case<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.coerce_to_string(activation)?;
 

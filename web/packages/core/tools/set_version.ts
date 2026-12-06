@@ -2,6 +2,7 @@ import { replaceInFileSync } from "replace-in-file";
 import childProcess from "child_process";
 import fs from "fs";
 import path from "path";
+import { fileURLToPath } from "url";
 
 let buildDate = new Date().toISOString();
 let versionNumber = process.env["npm_package_version"] ?? "";
@@ -18,12 +19,8 @@ try {
 }
 
 let versionName;
-if (versionChannel === "stable") {
+if (versionChannel === "stable" || versionNumber?.includes(versionChannel)) {
     versionName = versionNumber;
-} else if (versionChannel === "nightly") {
-    // TODO Try to include the build date in
-    //      the version and drop this branch.
-    versionName = `${versionNumber} nightly ${buildDate.substring(0, 10)}`;
 } else {
     versionName = `${versionChannel} ${versionNumber}`;
 }
@@ -34,13 +31,15 @@ interface VersionInformation {
     version_channel: string;
     build_date: string;
     commitHash: string;
-    build_id: string;
+    version4: string;
     firefox_extension_id: string;
 }
 
 let versionSeal: VersionInformation;
 
 if (process.env["ENABLE_VERSION_SEAL"] === "true") {
+    const __filename = fileURLToPath(import.meta.url);
+    const __dirname = path.dirname(__filename);
     const sealFile = path.resolve(__dirname, "../../../version_seal.json");
     if (fs.existsSync(sealFile)) {
         console.log("Using version seal");
@@ -62,7 +61,7 @@ if (process.env["ENABLE_VERSION_SEAL"] === "true") {
             version_channel: versionChannel,
             build_date: buildDate,
             commitHash: commitHash,
-            build_id: process.env["BUILD_ID"] ?? "",
+            version4: process.env["VERSION4"] ?? "",
             firefox_extension_id: firefoxExtensionId,
         };
 

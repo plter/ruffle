@@ -1,12 +1,13 @@
 //! `flash.display.Stage` builtin/prototype
 
+use crate::avm2::Error;
 use crate::avm2::activation::Activation;
 use crate::avm2::error::make_error_2008;
-use crate::avm2::object::{TObject, VectorObject};
+use crate::avm2::function::FunctionArgs;
+use crate::avm2::object::VectorObject;
 use crate::avm2::parameters::ParametersExt;
 use crate::avm2::value::Value;
 use crate::avm2::vector::VectorStorage;
-use crate::avm2::Error;
 use crate::avm2_stub_getter;
 use crate::display_object::{
     StageDisplayState, TDisplayObject, TDisplayObjectContainer, TInteractiveObject,
@@ -18,7 +19,7 @@ use swf::Color;
 pub fn get_align<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let align = activation.context.stage.align();
     let mut s = WString::with_capacity(4, false);
@@ -47,9 +48,9 @@ pub fn get_align<'gc>(
 pub fn set_align<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    let align = args.get_string(activation, 0)?.parse().unwrap_or_default();
+    let align = args.get_string(activation, 0).parse().unwrap_or_default();
     activation
         .context
         .stage
@@ -61,7 +62,7 @@ pub fn set_align<'gc>(
 pub fn get_browser_zoom_factor<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -85,7 +86,7 @@ pub fn get_browser_zoom_factor<'gc>(
 pub fn get_color<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -99,14 +100,14 @@ pub fn get_color<'gc>(
 
 /// Implement `color`'s setter
 pub fn set_color<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(dobj) = this.as_display_object().and_then(|this| this.as_stage()) {
-        let color = Color::from_rgb(args.get_u32(activation, 0)?, 255);
+        let color = Color::from_rgb(args.get_u32(0), 255);
         dobj.set_background_color(Some(color));
     }
 
@@ -117,7 +118,7 @@ pub fn set_color<'gc>(
 pub fn get_contents_scale_factor<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -141,7 +142,7 @@ pub fn get_contents_scale_factor<'gc>(
 pub fn get_display_state<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let display_state = AvmString::new_utf8(
         activation.gc(),
@@ -154,9 +155,9 @@ pub fn get_display_state<'gc>(
 pub fn set_display_state<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    if let Ok(mut display_state) = args.get_string(activation, 0)?.parse() {
+    if let Ok(mut display_state) = args.get_string(activation, 0).parse() {
         // It's not entirely clear why when setting to FullScreen, desktop flash player at least will
         // set its value to FullScreenInteractive. Overriding until flash logic is clearer.
         if display_state == StageDisplayState::FullScreen {
@@ -176,15 +177,14 @@ pub fn set_display_state<'gc>(
 pub fn get_focus<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     Ok(activation
         .context
         .focus_tracker
         .get()
         .map(|o| o.as_displayobject())
-        .and_then(|focus_dobj| focus_dobj.object2().as_object())
-        .map(|o| o.into())
+        .map(|focus_dobj| focus_dobj.object2_or_null())
         .unwrap_or(Value::Null))
 }
 
@@ -192,10 +192,10 @@ pub fn get_focus<'gc>(
 pub fn set_focus<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let focus = activation.context.focus_tracker;
-    match args.try_get_object(activation, 0) {
+    match args.try_get_object(0) {
         None => focus.set(None, activation.context),
         Some(obj) => {
             let dobj = obj
@@ -214,7 +214,7 @@ pub fn set_focus<'gc>(
 pub fn get_frame_rate<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let mut frame_rate = *activation.context.frame_rate;
     if frame_rate < 0.0 {
@@ -228,10 +228,10 @@ pub fn get_frame_rate<'gc>(
 pub fn set_frame_rate<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     if !activation.context.forced_frame_rate {
-        let new_frame_rate = args.get_f64(activation, 0)?.clamp(0.01, 1000.0);
+        let new_frame_rate = args.get_f64(0).clamp(0.01, 1000.0);
         *activation.context.frame_rate = new_frame_rate;
     }
 
@@ -241,7 +241,7 @@ pub fn set_frame_rate<'gc>(
 pub fn get_show_default_context_menu<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     Ok(activation.context.stage.show_menu().into())
 }
@@ -249,7 +249,7 @@ pub fn get_show_default_context_menu<'gc>(
 pub fn set_show_default_context_menu<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let show_default_context_menu = args.get_bool(0);
     activation
@@ -263,11 +263,11 @@ pub fn set_show_default_context_menu<'gc>(
 pub fn get_scale_mode<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let scale_mode = AvmString::new_utf8(
         activation.gc(),
-        activation.context.stage.scale_mode().to_string(),
+        activation.context.stage.scale_mode().to_avm_string(),
     );
     Ok(scale_mode.into())
 }
@@ -276,9 +276,9 @@ pub fn get_scale_mode<'gc>(
 pub fn set_scale_mode<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    if let Ok(scale_mode) = args.get_string(activation, 0)?.parse() {
+    if let Ok(scale_mode) = args.get_string(activation, 0).parse() {
         activation
             .context
             .stage
@@ -293,7 +293,7 @@ pub fn set_scale_mode<'gc>(
 pub fn get_stage_focus_rect<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -308,7 +308,7 @@ pub fn get_stage_focus_rect<'gc>(
 pub fn set_stage_focus_rect<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -324,7 +324,7 @@ pub fn set_stage_focus_rect<'gc>(
 pub fn get_stage_width<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -339,7 +339,7 @@ pub fn get_stage_width<'gc>(
 pub fn set_stage_width<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     // For some reason this value is settable but it does nothing.
     Ok(Value::Undefined)
@@ -349,7 +349,7 @@ pub fn set_stage_width<'gc>(
 pub fn get_stage_height<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -364,7 +364,7 @@ pub fn get_stage_height<'gc>(
 pub fn set_stage_height<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     // For some reason this value is settable but it does nothing.
     Ok(Value::Undefined)
@@ -374,7 +374,7 @@ pub fn set_stage_height<'gc>(
 pub fn get_allows_full_screen<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     avm2_stub_getter!(activation, "flash.display.Stage", "allowsFullScreen");
     Ok(true.into())
@@ -384,7 +384,7 @@ pub fn get_allows_full_screen<'gc>(
 pub fn get_allows_full_screen_interactive<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     avm2_stub_getter!(
         activation,
@@ -398,7 +398,7 @@ pub fn get_allows_full_screen_interactive<'gc>(
 pub fn get_quality<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let quality = activation.context.stage.quality().into_avm_str();
     Ok(AvmString::new_utf8(activation.gc(), quality).into())
@@ -408,10 +408,10 @@ pub fn get_quality<'gc>(
 pub fn set_quality<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     // Invalid values result in no change.
-    if let Ok(quality) = args.get_string(activation, 0)?.parse() {
+    if let Ok(quality) = args.get_string(activation, 0).parse() {
         activation
             .context
             .stage
@@ -424,21 +424,17 @@ pub fn set_quality<'gc>(
 pub fn get_stage3ds<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(stage) = this.as_display_object().and_then(|this| this.as_stage()) {
         let storage = VectorStorage::from_values(
-            stage
-                .stage3ds()
-                .iter()
-                .map(|obj| Value::Object(*obj))
-                .collect(),
+            stage.stage3ds().iter().map(|s| (*s).into()).collect(),
             false,
             Some(activation.avm2().classes().stage3d.inner_class_definition()),
         );
-        let stage3ds = VectorObject::from_vector(storage, activation)?;
+        let stage3ds = VectorObject::from_vector(storage, activation);
         return Ok(stage3ds.into());
     }
     Ok(Value::Undefined)
@@ -448,7 +444,7 @@ pub fn get_stage3ds<'gc>(
 pub fn invalidate<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -462,7 +458,7 @@ pub fn invalidate<'gc>(
 pub fn get_full_screen_height<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     avm2_stub_getter!(activation, "flash.display.Stage", "fullScreenHeight");
     Ok(768.into())
@@ -472,7 +468,7 @@ pub fn get_full_screen_height<'gc>(
 pub fn get_full_screen_width<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     avm2_stub_getter!(activation, "flash.display.Stage", "fullScreenWidth");
     Ok(1024.into())
@@ -481,7 +477,7 @@ pub fn get_full_screen_width<'gc>(
 pub fn set_tab_children<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -489,13 +485,13 @@ pub fn set_tab_children<'gc>(
         // TODO FP actually refers here to the original root,
         //      even if it has been removed.
         //      See the test tab_ordering_stage_tab_children_remove_root.
-        if let Some(root) = stage.root_clip() {
-            if let Some(root) = root.as_container() {
-                // Stage's tabChildren setter just propagates the value to the AVM2 root.
-                // It does not affect the value of tabChildren of the stage, which is always true.
-                let value = args.get_bool(0);
-                root.set_tab_children(activation.context, value);
-            }
+        if let Some(root) = stage.root_clip()
+            && let Some(root) = root.as_container()
+        {
+            // Stage's tabChildren setter just propagates the value to the AVM2 root.
+            // It does not affect the value of tabChildren of the stage, which is always true.
+            let value = args.get_bool(0);
+            root.set_tab_children(activation.context, value);
         }
     }
 

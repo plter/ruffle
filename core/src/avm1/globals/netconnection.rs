@@ -1,12 +1,12 @@
-use crate::avm1::function::FunctionObject;
-use crate::avm1::globals::shared_object::{deserialize_value, serialize};
-use crate::avm1::object::Object;
-use crate::avm1::property_decl::{define_properties_on, Declaration};
-use crate::avm1::{Activation, ActivationIdentifier, Error, ExecutionReason, NativeObject, Value};
+use crate::avm1::amf::{Amf0ReferenceCache, deserialize_value, serialize_net_connection};
+use crate::avm1::property_decl::{DeclContext, PropertyOrder, StaticDeclarations, SystemClass};
+use crate::avm1::{
+    Activation, ActivationIdentifier, Error, ExecutionReason, NativeObject, Object, Value,
+};
 use crate::avm1_stub;
 use crate::context::UpdateContext;
 use crate::net_connection::{NetConnectionHandle, NetConnections, ResponderCallback};
-use crate::string::{AvmString, StringContext};
+use crate::string::AvmString;
 use flash_lso::packet::Header;
 use flash_lso::types::ObjectId;
 use flash_lso::types::Value as AMFValue;
@@ -14,8 +14,6 @@ use gc_arena::{Collect, Gc};
 use ruffle_macros::istr;
 use ruffle_wstr::WStr;
 use std::cell::Cell;
-use std::collections::BTreeMap;
-use std::rc::Rc;
 
 #[derive(Clone, Debug, Collect)]
 #[collect(require_static)]
@@ -28,19 +26,19 @@ struct NetConnectionData {
 pub struct NetConnection<'gc>(Gc<'gc, NetConnectionData>);
 
 impl<'gc> NetConnection<'gc> {
-    pub fn handle(&self) -> Option<NetConnectionHandle> {
+    pub fn handle(self) -> Option<NetConnectionHandle> {
         self.0.handle.get()
     }
 
-    pub fn set_handle(&self, handle: Option<NetConnectionHandle>) -> Option<NetConnectionHandle> {
+    pub fn set_handle(self, handle: Option<NetConnectionHandle>) -> Option<NetConnectionHandle> {
         self.0.handle.replace(handle)
     }
 
     pub fn cast(value: Value<'gc>) -> Option<Self> {
-        if let Value::Object(object) = value {
-            if let NativeObject::NetConnection(net_connection) = object.native() {
-                return Some(net_connection);
-            }
+        if let Value::Object(object) = value
+            && let NativeObject::NetConnection(net_connection) = object.native()
+        {
+            return Some(net_connection);
         }
         None
     }
@@ -59,13 +57,13 @@ impl<'gc> NetConnection<'gc> {
             ActivationIdentifier::root("[NetConnection connect]"),
             root_clip,
         );
-        let constructor = activation.context.avm1.prototypes().object_constructor;
+        let constructor = activation.prototypes().object_constructor;
         let event = constructor
             .construct(&mut activation, &[])?
-            .coerce_to_object(&mut activation);
+            .coerce_to_object_or_bare(&mut activation)?;
         let code = AvmString::new_utf8(activation.gc(), code);
-        event.set(istr!("code"), code.into(), &mut activation)?;
-        event.set(istr!("level"), istr!("status").into(), &mut activation)?;
+        event.set(istr!("code"), code, &mut activation)?;
+        event.set(istr!("level"), istr!("status"), &mut activation)?;
         this.call_method(
             istr!("onStatus"),
             &[event.into()],
@@ -117,14 +115,8 @@ impl<'gc> NetConnection<'gc> {
             ResponderCallback::Result => istr!("onResult"),
             ResponderCallback::Status => istr!("onStatus"),
         };
-        let reader = flash_lso::read::Reader::default();
-        let mut reference_cache = BTreeMap::default();
-        let value = deserialize_value(
-            &mut activation,
-            message,
-            &reader.amf0_decoder,
-            &mut reference_cache,
-        );
+        let mut reference_cache = Amf0ReferenceCache::default();
+        let value = deserialize_value(&mut activation, message, &mut reference_cache);
         responder.call_method(
             method_name,
             &[value],
@@ -151,16 +143,26 @@ pub fn constructor<'gc>(
     Ok(Value::Undefined)
 }
 
-const PROTO_DECLS: &[Declaration] = declare_properties! {
-    "isConnected" => property(is_connected);
+const PROTO_DECLS: StaticDeclarations = declare_static_properties! {
     "protocol" => property(protocol);
-    "uri" => property(uri);
-
-    "addHeader" => method(add_header; DONT_ENUM | DONT_DELETE);
-    "call" => method(call; DONT_ENUM | DONT_DELETE);
-    "close" => method(close; DONT_ENUM | DONT_DELETE);
     "connect" => method(connect; DONT_ENUM | DONT_DELETE);
+    "close" => method(close; DONT_ENUM | DONT_DELETE);
+    "call" => method(call; DONT_ENUM | DONT_DELETE);
+    "addHeader" => method(add_header; DONT_ENUM | DONT_DELETE);
+
+        // TODO Looks like isConnected & uri are not built-in properties.
+    "isConnected" => property(is_connected);
+    "uri" => property(uri);
 };
+
+pub fn create_class<'gc>(
+    context: &mut DeclContext<'_, 'gc>,
+    super_proto: Object<'gc>,
+) -> SystemClass<'gc> {
+    let class = context.class(constructor, super_proto, PropertyOrder::PrototypeFirst);
+    context.define_properties_on(class.proto, PROTO_DECLS(context));
+    class
+}
 
 fn is_connected<'gc>(
     activation: &mut Activation<'_, 'gc>,
@@ -231,7 +233,7 @@ fn add_header<'gc>(
         .unwrap_or(&Value::Bool(true))
         .as_bool(activation.swf_version());
 
-    let value = serialize(activation, *args.get(2).unwrap_or(&Value::Null));
+    let value = serialize_net_connection(activation, *args.get(2).unwrap_or(&Value::Null));
 
     if let Some(handle) = net_connection.handle() {
         activation.context.net_connections.set_header(
@@ -239,7 +241,7 @@ fn add_header<'gc>(
             Header {
                 name: name.to_string(),
                 must_understand,
-                value: Rc::new(value),
+                value,
             },
         );
     }
@@ -262,18 +264,23 @@ fn call<'gc>(
         .coerce_to_string(activation)?;
     let mut arguments = Vec::new();
 
-    for arg in &args[2..] {
-        arguments.push(Rc::new(serialize(activation, *arg)));
+    if args.len() > 2 {
+        for arg in &args[2..] {
+            arguments.push(serialize_net_connection(activation, *arg));
+        }
     }
 
     if let Some(handle) = net_connection.handle() {
         if let Some(responder) = args.get(1) {
-            let responder = responder.coerce_to_object(activation);
+            let responder = responder.coerce_to_object_or_bare(activation)?;
             NetConnections::send_avm1(
                 activation.context,
                 handle,
                 command.to_string(),
-                AMFValue::StrictArray(ObjectId::INVALID, arguments),
+                AMFValue::StrictArray {
+                    id: ObjectId::INVALID,
+                    values: arguments,
+                },
                 responder,
             );
         } else {
@@ -281,7 +288,10 @@ fn call<'gc>(
                 activation.context,
                 handle,
                 command.to_string(),
-                AMFValue::StrictArray(ObjectId::INVALID, arguments),
+                AMFValue::StrictArray {
+                    id: ObjectId::INVALID,
+                    values: arguments,
+                },
             );
         }
     }
@@ -294,10 +304,10 @@ fn close<'gc>(
     this: Object<'gc>,
     _args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    if let Some(net_connection) = NetConnection::cast(this.into()) {
-        if let Some(previous_handle) = net_connection.set_handle(None) {
-            NetConnections::close(activation.context, previous_handle, true);
-        }
+    if let Some(net_connection) = NetConnection::cast(this.into())
+        && let Some(previous_handle) = net_connection.set_handle(None)
+    {
+        NetConnections::close(activation.context, previous_handle, true);
     }
     Ok(Value::Undefined)
 }
@@ -307,17 +317,16 @@ fn connect<'gc>(
     this: Object<'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    if matches!(
-        args.get(0),
-        None | Some(Value::Undefined) | Some(Value::Null)
-    ) {
+    if matches!(args.get(0), None | Some(Value::Undefined | Value::Null)) {
         NetConnections::connect_to_local(activation.context, this);
         return Ok(Value::Undefined);
     }
 
     let url = args[0].coerce_to_string(activation)?;
-    if url.starts_with(WStr::from_units(b"http://"))
-        || url.starts_with(WStr::from_units(b"https://"))
+    let url_lower = url.to_ascii_lowercase();
+
+    if url_lower.starts_with(WStr::from_units(b"http://"))
+        || url_lower.starts_with(WStr::from_units(b"https://"))
     {
         // HTTP(S) is for Flash Remoting, which is just POST requests to the URL.
         NetConnections::connect_to_flash_remoting(activation.context, this, url.to_string());
@@ -331,22 +340,4 @@ fn connect<'gc>(
     }
 
     Ok(Value::Undefined)
-}
-
-pub fn create_proto<'gc>(
-    context: &mut StringContext<'gc>,
-    proto: Object<'gc>,
-    fn_proto: Object<'gc>,
-) -> Object<'gc> {
-    let object = Object::new(context, Some(proto));
-    define_properties_on(PROTO_DECLS, context, object, fn_proto);
-    object
-}
-
-pub fn create_class<'gc>(
-    context: &mut StringContext<'gc>,
-    netconnection_proto: Object<'gc>,
-    fn_proto: Object<'gc>,
-) -> Object<'gc> {
-    FunctionObject::native(context, constructor, fn_proto, netconnection_proto)
 }

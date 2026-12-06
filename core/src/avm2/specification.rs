@@ -1,7 +1,7 @@
 use crate::avm2::dynamic_map::DynamicKey;
 use crate::avm2::function::BoundMethod;
 use crate::avm2::method::{Method, ParamConfig};
-use crate::avm2::object::TObject;
+use crate::avm2::object::TObject as _;
 use crate::avm2::traits::{Trait, TraitKind};
 use crate::avm2::{Activation, Avm2, ClassObject, QName, Value};
 use crate::context::UpdateContext;
@@ -12,13 +12,14 @@ use serde::Serialize;
 use std::borrow::Cow;
 use std::fs::File;
 use std::path::Path;
-use std::process::exit;
 
+// This function is used in macros and they require such signature with &bool.
+#[allow(clippy::trivially_copy_pass_by_ref)]
 fn is_false(b: &bool) -> bool {
     !(*b)
 }
 
-fn escape_string(string: &AvmString) -> String {
+fn escape_string(string: AvmString) -> String {
     let mut output = "".to_string();
     output.push('\"');
 
@@ -46,7 +47,7 @@ fn escape_string(string: &AvmString) -> String {
 }
 
 fn format_value(value: &Value) -> Option<String> {
-    match value {
+    match value.normalize() {
         Value::Undefined => None,
         Value::Null => Some("null".to_string()),
         Value::Bool(value) => Some(value.to_string()),
@@ -115,7 +116,7 @@ struct VariableInfo {
 impl VariableInfo {
     pub fn from_value<'gc>(value: Value<'gc>, activation: &mut Activation<'_, 'gc>) -> Self {
         Self {
-            type_info: match value {
+            type_info: match value.normalize() {
                 Value::Bool(_) => Some("Boolean".to_string()),
                 Value::Number(_) => Some("Number".to_string()),
                 Value::Integer(_) => Some("int".to_string()),
@@ -154,7 +155,7 @@ struct FunctionInfo {
 }
 
 impl FunctionInfo {
-    pub fn from_method(method: &Method, stubbed: bool) -> Self {
+    pub fn from_method(method: Method, stubbed: bool) -> Self {
         Self {
             returns: method
                 .return_type()
@@ -275,34 +276,24 @@ impl Definition {
             .expect("inner_class_definition should be an i_class");
 
         if i_class.is_final() {
-            definition
-                .classinfo
-                .get_or_insert_with(Default::default)
-                .is_final = true;
+            definition.classinfo.get_or_insert_default().is_final = true;
         }
         if !i_class.is_sealed() {
-            definition
-                .classinfo
-                .get_or_insert_with(Default::default)
-                .dynamic = true;
+            definition.classinfo.get_or_insert_default().dynamic = true;
         }
         if let Some(super_name) = i_class
             .super_class_name()
             .as_ref()
             .and_then(|n| n.local_name())
+            && &super_name != b"Object"
         {
-            if &super_name != b"Object" {
-                definition
-                    .classinfo
-                    .get_or_insert_with(Default::default)
-                    .extends = Some(super_name.to_string());
-            }
+            definition.classinfo.get_or_insert_default().extends = Some(super_name.to_string());
         }
 
         let prototype = class_object.prototype();
         let prototype_base = prototype.base();
         let prototype_values = prototype_base.values();
-        for (key, value) in prototype_values.as_hashmap().iter() {
+        for (key, value) in prototype_values.iter() {
             let name = match key {
                 DynamicKey::String(name) => *name,
                 DynamicKey::Uint(key) => AvmString::new_utf8(activation.gc(), key.to_string()),
@@ -311,24 +302,46 @@ impl Definition {
                 }
             };
             if &name != b"constructor" {
-                Self::add_prototype_value(
-                    &name,
-                    value.value,
-                    &mut definition.prototype,
-                    activation,
-                );
+                Self::add_prototype_value(name, value.value, &mut definition.prototype, activation);
+            }
+        }
+
+        // Some builtin classes (e.g. `Error`) construct their prototype as a typed
+        // instance of their own class, so that assignments like `prototype.name =
+        // "Error"` in the static initializer resolve through the VTable to a slot
+        // rather than the dynamic property map walked above. Walk those slots too,
+        // so such properties aren't misreported as unimplemented.
+        if prototype.instance_class() == i_class {
+            for class_trait in i_class.traits() {
+                if !class_trait.name().namespace().is_public_unnamed() {
+                    continue;
+                }
+                if let TraitKind::Slot { default_value, .. } = class_trait.kind() {
+                    let trait_name = class_trait.name().local_name();
+                    if let Ok(current_value) =
+                        Value::from(prototype).get_public_property(trait_name, activation)
+                        && !current_value.strict_eq(default_value)
+                    {
+                        Self::add_prototype_value(
+                            trait_name,
+                            current_value,
+                            &mut definition.prototype,
+                            activation,
+                        );
+                    }
+                }
             }
         }
 
         Self::fill_traits(
             activation.avm2(),
-            &c_class.traits(),
+            c_class.traits(),
             &mut definition.static_traits,
             stubs,
         );
         Self::fill_traits(
             activation.avm2(),
-            &i_class.traits(),
+            i_class.traits(),
             &mut definition.instance_traits,
             stubs,
         );
@@ -337,7 +350,7 @@ impl Definition {
     }
 
     fn add_prototype_value<'gc>(
-        name: &AvmString<'gc>,
+        name: AvmString<'gc>,
         value: Value<'gc>,
         output: &mut Option<TraitList>,
         activation: &mut Activation<'_, 'gc>,
@@ -346,19 +359,16 @@ impl Definition {
             if let Some(function_object) = object.as_function_object() {
                 let executable = function_object.executable();
 
-                output.get_or_insert_with(Default::default).function.insert(
+                output.get_or_insert_default().function.insert(
                     name.to_string(),
                     FunctionInfo::from_bound_method(executable, false),
                 );
             }
         } else {
-            output
-                .get_or_insert_with(Default::default)
-                .variables
-                .insert(
-                    name.to_string(),
-                    VariableInfo::from_value(value, activation),
-                );
+            output.get_or_insert_default().variables.insert(
+                name.to_string(),
+                VariableInfo::from_value(value, activation),
+            );
         }
     }
 
@@ -369,7 +379,7 @@ impl Definition {
         stubs: &ClassStubs,
     ) {
         for class_trait in traits {
-            if !class_trait.name().namespace().is_public()
+            if !class_trait.name().namespace().is_public_unnamed()
                 && !class_trait
                     .name()
                     .namespace()
@@ -380,34 +390,43 @@ impl Definition {
             let trait_name = class_trait.name().local_name().to_string();
             match class_trait.kind() {
                 TraitKind::Slot {
-                    type_name,
+                    slot_type,
                     default_value,
                     ..
                 } => {
-                    output
-                        .get_or_insert_with(Default::default)
-                        .variables
-                        .insert(
-                            trait_name,
-                            VariableInfo {
-                                type_info: type_name
-                                    .and_then(|m| m.local_name())
-                                    .map(|n| n.to_string()),
-                                value: format_value(default_value),
-                                stubbed: false,
-                            },
-                        );
+                    output.get_or_insert_default().variables.insert(
+                        trait_name,
+                        VariableInfo {
+                            type_info: slot_type.get_local_name().map(|n| n.to_string()),
+                            value: format_value(default_value),
+                            stubbed: false,
+                        },
+                    );
+                }
+                TraitKind::Const {
+                    slot_type,
+                    default_value,
+                    ..
+                } => {
+                    output.get_or_insert_default().constants.insert(
+                        trait_name,
+                        VariableInfo {
+                            type_info: slot_type.get_local_name().map(|n| n.to_string()),
+                            value: format_value(default_value),
+                            stubbed: false,
+                        },
+                    );
                 }
                 TraitKind::Method { method, .. } => {
                     let stubbed = stubs.has_method(&trait_name);
                     output
-                        .get_or_insert_with(Default::default)
+                        .get_or_insert_default()
                         .function
-                        .insert(trait_name, FunctionInfo::from_method(method, stubbed));
+                        .insert(trait_name, FunctionInfo::from_method(*method, stubbed));
                 }
                 TraitKind::Getter { method, .. } => {
                     let stubbed = stubs.has_getter(&trait_name);
-                    output.get_or_insert_with(Default::default).getter.insert(
+                    output.get_or_insert_default().getter.insert(
                         trait_name,
                         VariableInfo {
                             type_info: Some(
@@ -424,7 +443,7 @@ impl Definition {
                 }
                 TraitKind::Setter { method, .. } => {
                     let stubbed = stubs.has_setter(&trait_name);
-                    output.get_or_insert_with(Default::default).setter.insert(
+                    output.get_or_insert_default().setter.insert(
                         trait_name,
                         VariableInfo {
                             type_info: Some(
@@ -442,31 +461,11 @@ impl Definition {
                     );
                 }
                 TraitKind::Class { .. } => {}
-                TraitKind::Const {
-                    type_name,
-                    default_value,
-                    ..
-                } => {
-                    output
-                        .get_or_insert_with(Default::default)
-                        .constants
-                        .insert(
-                            trait_name,
-                            VariableInfo {
-                                type_info: type_name
-                                    .and_then(|m| m.local_name())
-                                    .map(|n| n.to_string()),
-                                value: format_value(default_value),
-                                stubbed: false,
-                            },
-                        );
-                }
             }
         }
     }
 }
 
-#[allow(unreachable_code, unused_variables, clippy::diverging_sub_expression)]
 pub fn capture_specification(context: &mut UpdateContext, output: &Path) {
     let stubs = crate::stub::get_known_stubs();
 
@@ -503,18 +502,14 @@ pub fn capture_specification(context: &mut UpdateContext, output: &Path) {
 
                 let namespace_stubs = ClassStubs::for_class(&namespace_uri, &stubs);
                 let definition = definitions.entry(namespace_uri.into()).or_default();
-                let instance_traits = definition
-                    .instance_traits
-                    .get_or_insert_with(Default::default);
+                let instance_traits = definition.instance_traits.get_or_insert_default();
                 let fn_info =
                     FunctionInfo::from_bound_method(executable, namespace_stubs.has_method(&name));
                 instance_traits.function.insert(name.into(), fn_info);
             }
         } else {
             let definition = definitions.entry(namespace_uri.into()).or_default();
-            let instance_traits = definition
-                .instance_traits
-                .get_or_insert_with(Default::default);
+            let instance_traits = definition.instance_traits.get_or_insert_default();
             instance_traits.constants.insert(
                 name.into(),
                 VariableInfo::from_value(value, &mut activation),
@@ -523,5 +518,4 @@ pub fn capture_specification(context: &mut UpdateContext, output: &Path) {
     }
     serde_json::to_writer_pretty(&File::create(output).unwrap(), &definitions).unwrap();
     tracing::info!("Wrote stub report to {output:?}");
-    exit(0);
 }

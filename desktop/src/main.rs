@@ -18,11 +18,14 @@ mod preferences;
 #[cfg(feature = "tracy")]
 mod tracy;
 mod util;
-mod embed;
+#[cfg(windows)]
+mod windows;
 
 use crate::preferences::GlobalPreferences;
 use anyhow::{Context, Error};
 use app::App;
+#[cfg(feature = "shell-completions")]
+use clap::CommandFactory;
 use clap::Parser;
 use cli::Opt;
 use rfd::MessageDialogResult;
@@ -58,21 +61,19 @@ static RUFFLE_VERSION: &str = concat!(
     ")"
 );
 
-fn init() {
-    // When linked with the windows subsystem windows won't automatically attach
-    // to the console of the parent process, so we do it explicitly. This fails
-    // silently if the parent has no console.
-    #[cfg(windows)]
-    unsafe {
-        use winapi::um::wincon::{AttachConsole, ATTACH_PARENT_PROCESS};
-        AttachConsole(ATTACH_PARENT_PROCESS);
+fn truncate_to_line_boundary(text: String, max_len: usize) -> String {
+    if text.len() <= max_len {
+        return text;
     }
-
-    let prev_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        prev_hook(info);
-        panic_hook(info);
-    }));
+    let mut truncated = String::with_capacity(max_len + 10);
+    for line in text.lines() {
+        if truncated.len() + line.len() > max_len {
+            break;
+        }
+        truncated.push_str(line);
+        truncated.push('\n');
+    }
+    format!("{truncated}[...]")
 }
 
 fn panic_hook(info: &PanicHookInfo) {
@@ -82,18 +83,8 @@ fn panic_hook(info: &PanicHookInfo) {
         }
     });
 
-    // [NA] Let me just point out that PanicInfo::message() exists but isn't stable and that sucks.
-    let panic_text = info.to_string();
-    let message = if let Some(text) = panic_text.strip_prefix("panicked at '") {
-        let location = info.location().map(|l| l.to_string()).unwrap_or_default();
-        if let Some(text) = text.strip_suffix(&format!("', {location}")) {
-            text.trim()
-        } else {
-            text.trim()
-        }
-    } else {
-        panic_text.trim()
-    };
+    let message = info.payload_as_str().unwrap_or("panic occurred");
+
     if rfd::MessageDialog::new()
         .set_level(rfd::MessageLevel::Error)
         .set_title("Ruffle")
@@ -107,8 +98,14 @@ fn panic_hook(info: &PanicHookInfo) {
         .show()
         == MessageDialogResult::Yes
     {
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        let panic_text = format!("```\n{info}\n\nStack trace:\n{backtrace}\n```");
+
+        // The URL cannot be too long.
+        let panic_text = truncate_to_line_boundary(panic_text, 2048);
+
         let mut params = vec![
-            ("panic_text", info.to_string()),
+            ("panic_text", panic_text),
             ("platform", "Desktop app".to_string()),
             ("operating_system", os_info::get().to_string()),
             ("ruffle_version", RUFFLE_VERSION.to_string()),
@@ -135,23 +132,24 @@ fn panic_hook(info: &PanicHookInfo) {
         if !extra_info.is_empty() {
             params.push(("extra_info", extra_info.join("\n")));
         }
-        if let Ok(url) = Url::parse_with_params("https://github.com/ruffle-rs/ruffle/issues/new?assignees=&labels=bug&template=crash_report.yml", &params) {
+        if let Ok(url) = Url::parse_with_params(
+            "https://github.com/ruffle-rs/ruffle/issues/new?assignees=&labels=bug&template=crash_report.yml",
+            &params,
+        ) {
             let _ = webbrowser::open(url.as_str());
         }
     }
 }
 
-fn shutdown() {
-    // Without explicitly detaching the console cmd won't redraw it's prompt.
-    #[cfg(windows)]
-    unsafe {
-        winapi::um::wincon::FreeConsole();
-    }
-}
+fn main() -> Result<(), Error> {
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        prev_hook(info);
+        panic_hook(info);
+    }));
 
-#[tokio::main]
-async fn main() -> Result<(), Error> {
-    init();
+    #[cfg(windows)]
+    let _console = windows::Console::attach();
 
     let port = embed::internal_server::start_internal_server();
 
@@ -193,17 +191,15 @@ async fn main() -> Result<(), Error> {
 
     subscriber.init();
 
-    let result = App::new(preferences)
-        .await
-        .and_then(|(mut app, event_loop)| {
-            event_loop.run_app(&mut app).context("Event loop failure")
-        });
+    let result = App::new(preferences).and_then(|(mut app, event_loop)| {
+        event_loop.run_app(&mut app).context("Event loop failure")
+    });
 
     #[cfg(windows)]
     if let Err(error) = &result {
         eprintln!("{:?}", error)
     }
-    shutdown();
+
     result
 }
 

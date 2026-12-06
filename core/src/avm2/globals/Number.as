@@ -36,6 +36,80 @@ package {
         [API("680")]
         public static const LOG10E:Number = 0.4342944819032518;
 
+        [API("680")]
+        [Ruffle(FastCall)]
+        public static native function abs(x:Number):Number;
+
+        [API("680")]
+        [Ruffle(FastCall)]
+        public static native function acos(x:Number):Number;
+
+        [API("680")]
+        [Ruffle(FastCall)]
+        public static native function asin(x:Number):Number;
+
+        [API("680")]
+        [Ruffle(FastCall)]
+        public static native function atan(x:Number):Number;
+
+        [API("680")]
+        [Ruffle(FastCall)]
+        public static native function atan2(y:Number, x:Number):Number;
+
+        [API("680")]
+        [Ruffle(FastCall)]
+        public static native function ceil(x:Number):Number;
+
+        [API("680")]
+        [Ruffle(FastCall)]
+        public static native function cos(x:Number):Number;
+
+        [API("680")]
+        [Ruffle(FastCall)]
+        public static native function exp(x:Number):Number;
+
+        [API("680")]
+        [Ruffle(FastCall)]
+        public static native function floor(x:Number):Number;
+
+        [API("680")]
+        [Ruffle(FastCall)]
+        public static native function log(x:Number):Number;
+
+        // NOTE: See the the comment in Math.as for why max and min are marked as FastCall
+
+        [API("680")]
+        [Ruffle(FastCall)]
+        public static native function max(x:Number = NEGATIVE_INFINITY, y:Number = NEGATIVE_INFINITY, ...rest):Number;
+
+        [API("680")]
+        [Ruffle(FastCall)]
+        public static native function min(x:Number = POSITIVE_INFINITY, y:Number = POSITIVE_INFINITY, ...rest):Number;
+
+        [API("680")]
+        [Ruffle(FastCall)]
+        public static native function pow(x:Number, y:Number):Number;
+
+        [API("680")]
+        [Ruffle(FastCall)]
+        public static native function random():Number;
+
+        [API("680")]
+        [Ruffle(FastCall)]
+        public static native function round(x:Number):Number;
+
+        [API("680")]
+        [Ruffle(FastCall)]
+        public static native function sin(x:Number):Number;
+
+        [API("680")]
+        [Ruffle(FastCall)]
+        public static native function sqrt(x:Number):Number;
+
+        [API("680")]
+        [Ruffle(FastCall)]
+        public static native function tan(x:Number):Number;
+
         {
             prototype.toExponential = function(digits:* = 0):String {
                 var self:Number = this;
@@ -63,7 +137,7 @@ package {
                 }
 
                 if (!(this is Number)) {
-                    throw new TypeError("Error #1004: Method Number.prototype.toString was invoked on an incompatible object.", 1004);
+                    Error.throwError(TypeError, 1004, "Number.prototype.toString");
                 }
 
                 var self:Number = this;
@@ -78,7 +152,7 @@ package {
                 }
 
                 if (!(this is Number)) {
-                    throw new TypeError("Error #1004: Method Number.prototype.valueOf was invoked on an incompatible object.", 1004);
+                    Error.throwError(TypeError, 1004, "Number.prototype.valueOf");
                 }
 
                 return this;
@@ -97,11 +171,22 @@ package {
             // this AS-defined method does nothing
         }
 
-        AS3 native function toExponential(digits:* = 0):String;
+        // mode 0: toExponential
+        // mode 1: toFixed
+        // mode 2: toPrecision
+        private static native function _convert(n:Number, digits:int, mode:int):String;
 
-        AS3 native function toFixed(digits:* = 0):String;
+        AS3 function toExponential(digits:* = 0):String {
+            return Number._convert(this, int(digits), 0);
+        }
 
-        AS3 native function toPrecision(digits:* = 0):String;
+        AS3 function toFixed(digits:* = 0):String {
+            return Number._convert(this, int(digits), 1);
+        }
+
+        AS3 function toPrecision(digits:* = 0):String {
+            return Number._convert(this, int(digits), 2);
+        }
 
         AS3 native function toString(radix:* = 10):String;
 

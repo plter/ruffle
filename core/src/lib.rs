@@ -10,17 +10,14 @@ mod display_object;
 pub use display_object::{StageAlign, StageDisplayState, StageScaleMode};
 
 #[macro_use]
-extern crate smallvec;
-
-#[macro_use]
 extern crate num_derive;
 
 #[macro_use]
 mod avm1;
 mod avm2;
+mod avm_rng;
 mod binary_data;
 pub mod bitmap;
-pub mod buffer;
 mod character;
 pub mod context;
 pub mod context_menu;
@@ -28,29 +25,29 @@ mod drawing;
 mod ecma_conversions;
 pub mod events;
 pub mod focus_tracker;
-mod font;
+pub mod font;
 mod frame_lifecycle;
+pub mod fte;
 mod html;
 mod input;
 mod library;
 pub mod limits;
 pub mod loader;
 mod local_connection;
-mod locale;
 mod net_connection;
+mod orphan_manager;
 pub mod pixel_bender;
 mod player;
-mod prelude;
-pub mod sandbox;
+mod shared_object;
 pub mod socket;
 mod streams;
 pub mod string;
 mod system_properties;
 pub mod tag_utils;
+mod tessellation_cache;
 pub mod timer;
 mod types;
 mod vminterface;
-mod xml;
 
 pub mod backend;
 pub mod compatibility_rules;
@@ -63,11 +60,20 @@ pub mod stub;
 
 pub use context_menu::ContextMenuItem;
 pub use events::PlayerEvent;
-pub use font::DefaultFont;
 pub use indexmap;
 pub use loader::LoadBehavior;
-pub use player::{Player, PlayerBuilder, PlayerRuntime, StaticCallstack};
+pub use player::{Player, PlayerBuilder, PlayerMode, PlayerRuntime, StaticCallstack, TickMode};
+pub use ruffle_common::duration::FloatDuration;
 pub use ruffle_render::backend::ViewportDimensions;
 pub use swf;
 pub use swf::Color;
 pub use ttf_parser;
+
+/// The newest Flash Player version known to Ruffle.
+pub const NEWEST_PLAYER_VERSION: u8 = 51;
+
+/// The default Flash Player version that Ruffle will emulate.
+pub const DEFAULT_PLAYER_VERSION: u8 = 32;
+
+/// Path to the raw playerglobal ABC, for use as an `asc.jar` import library.
+pub const PLAYERGLOBAL_ABC_PATH: &str = env!("RUFFLE_PLAYERGLOBAL_ABC_PATH");

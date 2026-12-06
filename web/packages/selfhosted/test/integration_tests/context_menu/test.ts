@@ -1,14 +1,16 @@
 /* eslint-disable @typescript-eslint/no-unused-expressions */
 
 import {
-    getTraceOutput,
+    assertNoMoreTraceOutput,
+    clearTraceOutput,
+    expectTraceOutput,
     injectRuffleAndWait,
     openTest,
     playAndMonitor,
 } from "../../utils.js";
 import { expect, use } from "chai";
 import chaiHtml from "chai-html";
-import { Key } from "webdriverio";
+import { Key, type ButtonNames } from "webdriverio";
 
 use(chaiHtml);
 
@@ -21,11 +23,9 @@ async function supportsClipboardReadText(): Promise<boolean> {
     });
 }
 
-async function focusFlashInput(player: ChainablePromiseElement) {
+async function focusFlashInput(player: WebdriverIO.Element) {
     await player.click({ x: 10 - 200, y: 110 - 200 });
-    expect(await getTraceOutput(browser, player)).to.equal(
-        "onMouseDown()\nonMouseUp()\n",
-    );
+    await expectTraceOutput(browser, player, ["onMouseDown()", "onMouseUp()"]);
 }
 
 async function focusHtmlInput() {
@@ -35,18 +35,18 @@ async function focusHtmlInput() {
     });
 }
 
-async function openContextMenu(player: ChainablePromiseElement) {
+async function openContextMenu(player: WebdriverIO.Element) {
     await player.click({ x: 10 - 200, y: 10 - 200, button: "right" });
 }
 
-async function openContextMenuOnInput(player: ChainablePromiseElement) {
+async function openContextMenuOnInput(player: WebdriverIO.Element) {
     await player.click({ x: 10 - 200, y: 110 - 200, button: "right" });
 }
 
 async function clickContextMenuEntry(
-    player: ChainablePromiseElement,
+    player: WebdriverIO.Element,
     text: string,
-    button: string = "left",
+    button: ButtonNames = "left",
 ) {
     const contextMenu = await player.shadow$("#context-menu");
     const item = await contextMenu.$(`.menu-item[data-text="${text}"]`);
@@ -57,83 +57,78 @@ describe("Context Menu", () => {
     it("load the test", async () => {
         await openTest(browser, "integration_tests/context_menu");
         await injectRuffleAndWait(browser);
-        const player = await browser.$("<ruffle-object>");
-        await playAndMonitor(browser, player, "Loaded!\n");
+        const player = await browser.$("<ruffle-object>").getElement();
+        await playAndMonitor(browser, player, ["Loaded!"]);
 
         // Dismiss hardware acceleration modal in Chrome
         await player.click();
         await player.click();
-        await getTraceOutput(browser, player);
+        await clearTraceOutput(browser, player);
 
         // Chrome requires this
         browser.setPermissions({ name: "clipboard-read" }, "granted");
     });
 
     it("clicking out of context menu does not fire events", async () => {
-        const player = await browser.$("#objectElement");
+        const player = await browser.$("#objectElement").getElement();
 
         await player.click({ x: 10 - 200, y: 10 - 200 });
 
-        expect(await getTraceOutput(browser, player)).to.equal(
-            "onMouseDown()\nonMouseUp()\n",
-        );
+        await expectTraceOutput(browser, player, [
+            "onMouseDown()",
+            "onMouseUp()",
+        ]);
 
         await player.click({ x: 20 - 200, y: 20 - 200, button: "right" });
         await player.click({ x: 10 - 200, y: 10 - 200 });
         await player.click({ x: 10 - 200, y: 10 - 200 });
 
         // Only one click should be logged.
-        expect(await getTraceOutput(browser, player)).to.equal(
-            "onMouseDown()\nonMouseUp()\n",
-        );
+        await expectTraceOutput(browser, player, [
+            "onMouseDown()",
+            "onMouseUp()",
+        ]);
     });
 
     it("left clicking a context menu entry works", async () => {
-        const player = await browser.$("#objectElement");
+        const player = await browser.$("#objectElement").getElement();
 
         await browser.keys("q");
 
-        expect(await getTraceOutput(browser, player)).to.equal(
-            "quality: HIGH\n",
-        );
+        await expectTraceOutput(browser, player, ["quality: HIGH"]);
 
         await openContextMenu(player);
         await clickContextMenuEntry(player, "Quality: Low", "left");
 
         await browser.keys("q");
 
-        expect(await getTraceOutput(browser, player)).to.equal(
-            "quality: LOW\n",
-        );
+        await expectTraceOutput(browser, player, ["quality: LOW"]);
     });
 
     it("right clicking a context menu entry works", async () => {
-        const player = await browser.$("#objectElement");
+        const player = await browser.$("#objectElement").getElement();
 
         await browser.keys("q");
 
-        expect(await getTraceOutput(browser, player)).to.equal(
-            "quality: HIGH\n",
-        );
+        await expectTraceOutput(browser, player, ["quality: HIGH"]);
 
         await openContextMenu(player);
         await clickContextMenuEntry(player, "Quality: Low", "right");
 
         await browser.keys("q");
 
-        expect(await getTraceOutput(browser, player)).to.equal(
-            "quality: LOW\n",
-        );
+        await expectTraceOutput(browser, player, ["quality: LOW"]);
     });
 
     it("copying text works", async () => {
-        const player = await browser.$("#objectElement");
+        const player = await browser.$("#objectElement").getElement();
 
         // Populate text input in Flash
         await browser.keys("t");
-        expect(await getTraceOutput(browser, player)).to.equal(
-            "populating text\ntext changed: texample\n",
-        );
+        await expectTraceOutput(browser, player, [
+            "populating text",
+            "text changed: texample",
+        ]);
 
         await focusFlashInput(player);
 
@@ -163,7 +158,7 @@ describe("Context Menu", () => {
     });
 
     it("cutting text works", async () => {
-        const player = await browser.$("#objectElement");
+        const player = await browser.$("#objectElement").getElement();
 
         await focusFlashInput(player);
 
@@ -175,9 +170,7 @@ describe("Context Menu", () => {
         await openContextMenuOnInput(player);
         await clickContextMenuEntry(player, "Cut");
 
-        expect(await getTraceOutput(browser, player)).to.equal(
-            "text changed: \n",
-        );
+        await expectTraceOutput(browser, player, ["text changed: "]);
 
         // Paste
         await focusHtmlInput();
@@ -199,7 +192,7 @@ describe("Context Menu", () => {
             this.skip();
         }
 
-        const player = await browser.$("#objectElement");
+        const player = await browser.$("#objectElement").getElement();
 
         // Populate text input in HTML
         await browser.execute(() => {
@@ -219,9 +212,9 @@ describe("Context Menu", () => {
         await openContextMenuOnInput(player);
         await clickContextMenuEntry(player, "Paste");
 
-        expect(await getTraceOutput(browser, player)).to.equal(
-            "text changed: text to be pasted\n",
-        );
+        await expectTraceOutput(browser, player, [
+            "text changed: text to be pasted",
+        ]);
     });
 
     it("a modal is shown that pasting is not supported", async function () {
@@ -229,7 +222,7 @@ describe("Context Menu", () => {
             this.skip();
         }
 
-        const player = await browser.$("#objectElement");
+        const player = await browser.$("#objectElement").getElement();
 
         // Try pasting
         await focusFlashInput(player);
@@ -248,5 +241,10 @@ describe("Context Menu", () => {
         const clipboardModal2 = await player.shadow$("#clipboard-modal");
         const clipboardModal2Visible = await clipboardModal2.isDisplayed();
         expect(clipboardModal2Visible).to.be.false;
+    });
+
+    it("no more traces", async function () {
+        const player = await browser.$("#objectElement").getElement();
+        assertNoMoreTraceOutput(browser, player);
     });
 });

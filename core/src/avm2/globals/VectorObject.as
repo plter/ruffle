@@ -1,11 +1,9 @@
 package __AS3__.vec {
     [Ruffle(CallHandler)]
     [Ruffle(InstanceAllocator)]
-    // FIXME: This class is supposed to be final, but then we can't create any
-    // Vector.<T> (since they all extend this class)
-    internal dynamic class Vector$object {
-         {
-            prototype.concat = function(... rest):* {
+    internal final dynamic class Vector$object {
+        {
+            prototype.concat = function(...rest):* {
                 var v:Vector$object = this;
                 return v.AS3::concat.apply(v, rest);
             };
@@ -58,7 +56,7 @@ package __AS3__.vec {
                 return v.AS3::pop();
             };
 
-            prototype.push = function(... rest):* {
+            prototype.push = function(...rest):* {
                 var v:Vector$object = this;
                 return v.AS3::push.apply(v, rest);
             };
@@ -87,7 +85,7 @@ package __AS3__.vec {
 
             prototype.some = function(callback:*, receiver:* = void 0):Boolean {
                 var v:Vector$object = this;
-                return v.AS3::some(checker, receiver);
+                return v.AS3::some(callback, receiver);
             };
 
             prototype.sort = function(func:*):* {
@@ -95,7 +93,7 @@ package __AS3__.vec {
                 return v.AS3::sort(func);
             };
 
-            prototype.splice = function(start:*, deleteCount:*, ... items):* {
+            prototype.splice = function(start:*, deleteCount:*, ...items):* {
                 var argsList:Array = [start, deleteCount];
                 argsList = argsList.AS3::concat(items);
 
@@ -113,7 +111,7 @@ package __AS3__.vec {
                 return v.AS3::join(",");
             };
 
-            prototype.unshift = function(... rest):* {
+            prototype.unshift = function(...rest):* {
                 var v:Vector$object = this;
                 return v.AS3::unshift.apply(v, rest);
             };
@@ -147,11 +145,12 @@ package __AS3__.vec {
 
         public native function set fixed(isFixed:Boolean):*;
 
+        [Ruffle(FastCall)]
         public native function get length():uint;
 
         public native function set length(length:uint):*;
 
-        AS3 native function concat(... rest):Vector$object;
+        AS3 native function concat(...rest):Vector$object;
 
         AS3 native function every(callback:Function, receiver:Object = null):Boolean;
 
@@ -170,30 +169,34 @@ package __AS3__.vec {
 
         AS3 native function map(callback:Function, receiver:Object = null):*;
 
-        AS3 native function pop():Object;
+        AS3 native function pop():*;
 
-        AS3 native function push(... rest):uint;
+        AS3 native function push(...rest):uint;
 
         [API("708")]
         AS3 native function removeAt(index:int):Object;
 
         AS3 native function reverse():Vector$object;
 
-        AS3 native function shift():Object;
+        AS3 native function shift():*;
 
         AS3 native function slice(start:Number = 0, end:Number = 2147483647):Vector$object;
 
-        AS3 native function some(callback:*, receiver:Object = null):Boolean;
+        AS3 function some(callback:*, receiver:Object = null):Boolean {
+            return _some(callback, receiver);
+        }
+
+        private native function _some(callback:Function, receiver:Object):Boolean;
 
         AS3 native function sort(func:*):Vector$object;
 
-        AS3 native function splice(start:Number, deleteLen:Number, ... rest):Vector$object;
+        AS3 native function splice(start:Number, deleteLen:Number, ...rest):Vector$object;
 
         AS3 function toLocaleString():String {
             var result:String = "";
             var vectorLength:uint = this.length;
 
-            for(var i:uint = 0; i < vectorLength; i ++) {
+            for (var i:uint = 0; i < vectorLength; i ++) {
                 var element = this[i];
 
                 if (element === undefined || element === null) {
@@ -214,7 +217,6 @@ package __AS3__.vec {
             return this.AS3::join(",");
         }
 
-        AS3 native function unshift(... rest):uint;
+        AS3 native function unshift(...rest):uint;
     }
 }
-

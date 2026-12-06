@@ -1,15 +1,16 @@
 //! `flash.display.Sprite` builtin/prototype
 
 use crate::avm2::activation::Activation;
-use crate::avm2::error::{make_error_2136, Error};
+use crate::avm2::error::{Error, make_error_2136};
+use crate::avm2::function::FunctionArgs;
 use crate::avm2::globals::flash::display::display_object::initialize_for_allocator;
 use crate::avm2::globals::slots::{
     flash_display_sprite as sprite_slots, flash_geom_rectangle as rectangle_slots,
 };
-use crate::avm2::object::{ClassObject, Object, StageObject, TObject};
+use crate::avm2::object::{ClassObject, Object, StageObject, TObject as _};
 use crate::avm2::parameters::ParametersExt;
 use crate::avm2::value::Value;
-use crate::display_object::{MovieClip, SoundTransform, TDisplayObject};
+use crate::display_object::{MovieClip, SoundTransform, TDisplayObject, TDisplayObjectContainer};
 use swf::{Rectangle, Twips};
 
 pub fn sprite_allocator<'gc>(
@@ -24,7 +25,9 @@ pub fn sprite_allocator<'gc>(
         if class == sprite_cls {
             let movie = activation.caller_movie_or_root();
             let display_object = MovieClip::new(movie, activation.gc()).into();
-            return initialize_for_allocator(activation, display_object, orig_class);
+            return Ok(
+                initialize_for_allocator(activation.context, display_object, orig_class).into(),
+            );
         }
 
         if let Some((movie, symbol)) = activation
@@ -40,7 +43,7 @@ pub fn sprite_allocator<'gc>(
                 .instantiate_by_id(symbol, activation.context.gc_context);
 
             if let Some(child) = child {
-                return initialize_for_allocator(activation, child, orig_class);
+                return Ok(initialize_for_allocator(activation.context, child, orig_class).into());
             } else {
                 return Err(make_error_2136(activation));
             }
@@ -50,11 +53,30 @@ pub fn sprite_allocator<'gc>(
     unreachable!("A Sprite subclass should have Sprite in superclass chain");
 }
 
+pub fn construct_children<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    this: Value<'gc>,
+    _args: FunctionArgs<'_, 'gc>,
+) -> Result<Value<'gc>, Error<'gc>> {
+    let this = this.as_object().unwrap();
+    let this = this.as_display_object().unwrap();
+    let clip = this.as_movie_clip().unwrap();
+
+    // Construct children of this Sprite
+    clip.set_constructing_frame(true);
+    for child in clip.iter_render_list() {
+        child.construct_frame(activation.context);
+    }
+    clip.set_constructing_frame(false);
+
+    Ok(Value::Undefined)
+}
+
 /// Implements `dropTarget`'s getter
 pub fn get_drop_target<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -63,7 +85,7 @@ pub fn get_drop_target<'gc>(
         .and_then(|o| o.as_movie_clip())
         .and_then(|o| o.drop_target())
     {
-        return Ok(mc.object2());
+        return Ok(mc.object2_or_null());
     }
 
     Ok(Value::Null)
@@ -73,7 +95,7 @@ pub fn get_drop_target<'gc>(
 pub fn get_graphics<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -81,7 +103,7 @@ pub fn get_graphics<'gc>(
         // Lazily initialize the `Graphics` object in a hidden property.
         let graphics = match this.get_slot(sprite_slots::_GRAPHICS) {
             Value::Undefined | Value::Null => {
-                let graphics = Value::from(StageObject::graphics(activation, dobj)?);
+                let graphics = Value::from(StageObject::graphics(activation, dobj));
                 this.set_slot(sprite_slots::_GRAPHICS, graphics, activation)?;
                 graphics
             }
@@ -97,12 +119,12 @@ pub fn get_graphics<'gc>(
 pub fn get_sound_transform<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(dobj) = this.as_display_object() {
-        let dobj_st = dobj.base().sound_transform().clone();
+        let dobj_st = dobj.base().sound_transform();
 
         return Ok(dobj_st.into_avm2_object(activation)?.into());
     }
@@ -114,7 +136,7 @@ pub fn get_sound_transform<'gc>(
 pub fn set_sound_transform<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -132,7 +154,7 @@ pub fn set_sound_transform<'gc>(
 pub fn get_button_mode<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -147,7 +169,7 @@ pub fn get_button_mode<'gc>(
 pub fn set_button_mode<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -164,30 +186,19 @@ pub fn set_button_mode<'gc>(
 pub fn start_drag<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(display_object) = this.as_display_object() {
         let lock_center = args.get_bool(0);
 
-        let rectangle = args.try_get_object(activation, 1);
+        let rectangle = args.try_get_object(1);
         let constraint = if let Some(rectangle) = rectangle {
-            let x = rectangle
-                .get_slot(rectangle_slots::X)
-                .coerce_to_number(activation)?;
-
-            let y = rectangle
-                .get_slot(rectangle_slots::Y)
-                .coerce_to_number(activation)?;
-
-            let width = rectangle
-                .get_slot(rectangle_slots::WIDTH)
-                .coerce_to_number(activation)?;
-
-            let height = rectangle
-                .get_slot(rectangle_slots::HEIGHT)
-                .coerce_to_number(activation)?;
+            let x = rectangle.get_slot(rectangle_slots::X).as_f64();
+            let y = rectangle.get_slot(rectangle_slots::Y).as_f64();
+            let width = rectangle.get_slot(rectangle_slots::WIDTH).as_f64();
+            let height = rectangle.get_slot(rectangle_slots::HEIGHT).as_f64();
 
             // Normalize the bounds.
             let mut x_min = Twips::from_pixels(x);
@@ -226,7 +237,7 @@ pub fn start_drag<'gc>(
 pub fn stop_drag<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     // It doesn't matter which clip we call this on; it simply stops any active drag.
 
@@ -243,7 +254,7 @@ pub fn stop_drag<'gc>(
 pub fn get_use_hand_cursor<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -261,7 +272,7 @@ pub fn get_use_hand_cursor<'gc>(
 pub fn set_use_hand_cursor<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -279,7 +290,7 @@ pub fn set_use_hand_cursor<'gc>(
 pub fn get_hit_area<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -288,7 +299,7 @@ pub fn get_hit_area<'gc>(
         .and_then(|o| o.as_movie_clip())
         .and_then(|o| o.hit_area())
     {
-        return Ok(mc.object2());
+        return Ok(mc.object2_or_null());
     }
 
     Ok(Value::Null)
@@ -298,7 +309,7 @@ pub fn get_hit_area<'gc>(
 pub fn set_hit_area<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -307,9 +318,9 @@ pub fn set_hit_area<'gc>(
         .and_then(|this| this.as_movie_clip())
     {
         let object = args
-            .try_get_object(activation, 0)
+            .try_get_object(0)
             .and_then(|hit_area| hit_area.as_display_object());
-        mc.set_hit_area(activation.context, object);
+        mc.set_hit_area(activation.gc(), object);
     }
 
     Ok(Value::Undefined)

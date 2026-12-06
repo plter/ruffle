@@ -1,15 +1,17 @@
 //! Object representation for `Proxy`.
 
-use crate::avm2::activation::Activation;
-use crate::avm2::globals::methods::flash_utils_proxy as proxy_methods;
-use crate::avm2::object::script_object::ScriptObjectData;
-use crate::avm2::object::{ClassObject, Object, ObjectPtr, QNameObject, TObject};
-use crate::avm2::string::AvmString;
-use crate::avm2::value::Value;
 use crate::avm2::Error;
 use crate::avm2::Multiname;
+use crate::avm2::activation::Activation;
+use crate::avm2::function::FunctionArgs;
+use crate::avm2::globals::methods::flash_utils_proxy as proxy_methods;
+use crate::avm2::object::script_object::ScriptObjectData;
+use crate::avm2::object::{ClassObject, Object, QNameObject, TObject};
+use crate::avm2::value::Value;
+use crate::string::AvmString;
 use core::fmt;
 use gc_arena::{Collect, Gc, GcWeak};
+use ruffle_common::utils::HasPrefixField;
 use ruffle_macros::istr;
 
 /// A class instance allocator that allocates Proxy objects.
@@ -38,7 +40,7 @@ impl fmt::Debug for ProxyObject<'_> {
     }
 }
 
-#[derive(Clone, Collect)]
+#[derive(Clone, Collect, HasPrefixField)]
 #[collect(no_drop)]
 #[repr(C, align(8))]
 pub struct ProxyObjectData<'gc> {
@@ -46,21 +48,9 @@ pub struct ProxyObjectData<'gc> {
     base: ScriptObjectData<'gc>,
 }
 
-const _: () = assert!(std::mem::offset_of!(ProxyObjectData, base) == 0);
-const _: () =
-    assert!(std::mem::align_of::<ProxyObjectData>() == std::mem::align_of::<ScriptObjectData>());
-
 impl<'gc> TObject<'gc> for ProxyObject<'gc> {
     fn gc_base(&self) -> Gc<'gc, ScriptObjectData<'gc>> {
-        // SAFETY: Object data is repr(C), and a compile-time assert ensures
-        // that the ScriptObjectData stays at offset 0 of the struct- so the
-        // layouts are compatible
-
-        unsafe { Gc::cast(self.0) }
-    }
-
-    fn as_ptr(&self) -> *const ObjectPtr {
-        Gc::as_ptr(self.0) as *const ObjectPtr
+        HasPrefixField::as_prefix_gc(self.0)
     }
 
     fn get_property_local(
@@ -95,7 +85,7 @@ impl<'gc> TObject<'gc> for ProxyObject<'gc> {
     fn call_property_local(
         self,
         multiname: &Multiname<'gc>,
-        arguments: &[Value<'gc>],
+        arguments: FunctionArgs<'_, 'gc>,
         activation: &mut Activation<'_, 'gc>,
     ) -> Result<Value<'gc>, Error<'gc>> {
         let self_val = Value::from(self);
@@ -103,7 +93,7 @@ impl<'gc> TObject<'gc> for ProxyObject<'gc> {
         let qname = QNameObject::from_name(activation, multiname.clone());
 
         let mut args = vec![qname.into()];
-        args.extend_from_slice(arguments);
+        args.extend_from_slice(&arguments.to_slice());
         self_val.call_method(proxy_methods::CALL_PROPERTY, &args, activation)
     }
 

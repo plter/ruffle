@@ -1,7 +1,8 @@
-use crate::avm2::object::{ScriptObject, TObject};
+use crate::avm2::function::FunctionArgs;
+use crate::avm2::object::{ScriptObject, TObject as _};
 use crate::avm2::parameters::ParametersExt;
 use crate::avm2::{Activation, Error, Value};
-use crate::html::{transform_dashes_to_camel_case, CssStream};
+use crate::html::{CssStream, transform_dashes_to_camel_case};
 use crate::string::AvmString;
 use ruffle_wstr::WStr;
 
@@ -10,28 +11,28 @@ pub use crate::avm2::object::style_sheet_allocator;
 pub fn inner_parse_css<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    let document = args.get_string(activation, 0)?;
-    let result = ScriptObject::new_object(activation);
+    let document = args.get_string(activation, 0);
+    let result = ScriptObject::new_object(activation.context);
 
     if let Ok(css) = CssStream::new(&document).parse() {
         for (selector, properties) in css.into_iter() {
-            let object = ScriptObject::new_object(activation);
+            let object = ScriptObject::new_object(activation.context);
 
             for (key, value) in properties.into_iter() {
-                object.set_string_property_local(
+                object.set_dynamic_property(
                     AvmString::new(activation.gc(), transform_dashes_to_camel_case(key)),
                     Value::String(AvmString::new(activation.gc(), value)),
-                    activation,
-                )?;
+                    activation.gc(),
+                );
             }
 
-            result.set_string_property_local(
+            result.set_dynamic_property(
                 AvmString::new(activation.gc(), selector),
                 Value::Object(object),
-                activation,
-            )?;
+                activation.gc(),
+            );
         }
     }
 
@@ -41,15 +42,16 @@ pub fn inner_parse_css<'gc>(
 pub fn inner_parse_color<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    let input = args.get_string(activation, 0)?;
+    let input = args.get_string(activation, 0);
 
     if let Some(stripped) = input.strip_prefix(WStr::from_units(b"#")) {
-        if stripped.len() <= 6 {
-            if let Ok(number) = u32::from_str_radix(&stripped.to_string(), 16) {
-                return Ok(number.into());
-            }
+        let stripped = stripped.trim_end();
+        if stripped.len() <= 6
+            && let Ok(number) = u32::from_str_radix(&stripped.to_string(), 16)
+        {
+            return Ok(number.into());
         }
     }
 
@@ -59,9 +61,9 @@ pub fn inner_parse_color<'gc>(
 pub fn inner_parse_font_family<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    let input = args.get_string(activation, 0)?;
+    let input = args.get_string(activation, 0);
     let parsed_font_list = crate::html::parse_font_list(input.as_wstr());
     Ok(Value::String(AvmString::new(
         activation.gc(),
@@ -72,7 +74,7 @@ pub fn inner_parse_font_family<'gc>(
 pub fn clear_internal<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -86,9 +88,9 @@ pub fn clear_internal<'gc>(
 }
 
 pub fn set_style_internal<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -96,11 +98,11 @@ pub fn set_style_internal<'gc>(
         return Ok(Value::Undefined);
     };
 
-    let Some(selector) = args.try_get_string(activation, 0)? else {
+    let Some(selector) = args.try_get_string(0) else {
         return Ok(Value::Undefined);
     };
     let text_format = args
-        .try_get_object(activation, 1)
+        .try_get_object(1)
         .and_then(|tf| tf.as_text_format().map(|tf| tf.clone()));
 
     if let Some(text_format) = text_format {

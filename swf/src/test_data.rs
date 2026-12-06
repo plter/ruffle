@@ -9,10 +9,9 @@ use crate::string::{SwfStr, WINDOWS_1252};
 use crate::tag_code::TagCode;
 use crate::types::*;
 use crate::write::write_swf;
-use std::borrow::Cow;
 use std::fs::File;
 
-#[allow(dead_code)]
+#[expect(dead_code)]
 pub fn echo_swf(filename: &str) {
     let in_data = std::fs::read(filename).unwrap();
     let swf_buf = decompress_swf(&in_data[..]).unwrap();
@@ -24,6 +23,7 @@ pub fn echo_swf(filename: &str) {
 pub type TestData<T> = (u8, T, Vec<u8>);
 pub type TagTestData = TestData<Tag<'static>>;
 pub type Avm1TestData = TestData<Action<'static>>;
+pub type Avm1PushTestData = TestData<Vec<Value<'static>>>;
 pub type Avm2TestData = TestData<AbcFile>;
 
 pub fn tag_tests() -> Vec<TagTestData> {
@@ -165,9 +165,9 @@ pub fn tag_tests() -> Vec<TagTestData> {
                 format: BitmapFormat::Rgb32,
                 width: 8,
                 height: 8,
-                data: Cow::Borrowed(&[
+                data: &[
                     120, 218, 251, 207, 192, 240, 255, 255, 8, 198, 0, 4, 128, 127, 129,
-                ]),
+                ],
             }),
             read_tag_bytes_from_file(
                 "tests/swfs/DefineBitsLossless.swf",
@@ -182,9 +182,9 @@ pub fn tag_tests() -> Vec<TagTestData> {
                 format: BitmapFormat::Rgb32,
                 width: 8,
                 height: 8,
-                data: Cow::Borrowed(&[
+                data: &[
                     120, 218, 107, 96, 96, 168, 107, 24, 193, 24, 0, 227, 81, 63, 129,
-                ]),
+                ],
             }),
             read_tag_bytes_from_file(
                 "tests/swfs/DefineBitsLossless2.swf",
@@ -394,7 +394,7 @@ pub fn tag_tests() -> Vec<TagTestData> {
         ),
         (
             1,
-            Tag::DefineFont(Box::new(FontV1 {
+            Tag::DefineFont(FontV1 {
                 id: 1,
                 glyphs: vec![
                     vec![
@@ -440,7 +440,7 @@ pub fn tag_tests() -> Vec<TagTestData> {
                         },
                     ],
                 ],
-            })),
+            }),
             read_tag_bytes_from_file("tests/swfs/DefineFont-MX.swf", TagCode::DefineFont),
         ),
         /* TODO: Commented out because Flash MX wrote this file with a CodeTableOffset, but we don't.
@@ -609,12 +609,16 @@ pub fn tag_tests() -> Vec<TagTestData> {
                         width: 0,
                         bottom: 0,
                         height: 17102,
+                        has_x: true,
+                        has_y: true,
                     },
                     FontAlignZone {
                         left: 15333,
                         width: 0,
                         bottom: 0,
                         height: 17102,
+                        has_x: true,
+                        has_y: true,
                     },
                 ],
             },
@@ -721,9 +725,11 @@ pub fn tag_tests() -> Vec<TagTestData> {
                             },
                         ],
                     })],
-                    line_styles: vec![LineStyle::new()
-                        .with_width(Twips::from_pixels(10.0))
-                        .with_color(Color::from_rgba(0xff00ff00))],
+                    line_styles: vec![
+                        LineStyle::new()
+                            .with_width(Twips::from_pixels(10.0))
+                            .with_color(Color::from_rgba(0xff00ff00)),
+                    ],
                     shape: vec![
                         ShapeRecord::StyleChange(Box::new(StyleChangeData {
                             move_to: Some(Point::from_pixels(20.0, 20.0)),
@@ -810,9 +816,11 @@ pub fn tag_tests() -> Vec<TagTestData> {
                             },
                         ],
                     })],
-                    line_styles: vec![LineStyle::new()
-                        .with_width(Twips::from_pixels(2.0))
-                        .with_color(Color::from_rgba(0xffffff00))],
+                    line_styles: vec![
+                        LineStyle::new()
+                            .with_width(Twips::from_pixels(2.0))
+                            .with_color(Color::from_rgba(0xffffff00)),
+                    ],
                     shape: vec![
                         ShapeRecord::StyleChange(Box::new(StyleChangeData {
                             move_to: Some(Point::from_pixels(20.0, 60.0)),
@@ -920,9 +928,11 @@ pub fn tag_tests() -> Vec<TagTestData> {
                         },
                         focal_point: Fixed8::from_f64(0.97265625),
                     }],
-                    line_styles: vec![LineStyle::new()
-                        .with_width(Twips::from_pixels(10.0))
-                        .with_color(Color::from_rgba(0xff00ff00))],
+                    line_styles: vec![
+                        LineStyle::new()
+                            .with_width(Twips::from_pixels(10.0))
+                            .with_color(Color::from_rgba(0xff00ff00)),
+                    ],
                     shape: vec![
                         ShapeRecord::StyleChange(Box::new(StyleChangeData {
                             move_to: Some(Point::from_pixels(20.0, 20.0)),
@@ -1021,9 +1031,11 @@ pub fn tag_tests() -> Vec<TagTestData> {
                         },
                         focal_point: Fixed8::from_f64(-0.9921875),
                     }],
-                    line_styles: vec![LineStyle::new()
-                        .with_width(Twips::from_pixels(2.0))
-                        .with_color(Color::from_rgba(0xffffff00))],
+                    line_styles: vec![
+                        LineStyle::new()
+                            .with_width(Twips::from_pixels(2.0))
+                            .with_color(Color::from_rgba(0xffffff00)),
+                    ],
                     shape: vec![
                         ShapeRecord::StyleChange(Box::new(StyleChangeData {
                             move_to: Some(Point::from_pixels(26.0, 147.35)),
@@ -1119,9 +1131,11 @@ pub fn tag_tests() -> Vec<TagTestData> {
                             },
                         ],
                     })],
-                    line_styles: vec![LineStyle::new()
-                        .with_width(Twips::ZERO)
-                        .with_color(Color::from_rgba(0x00000000))],
+                    line_styles: vec![
+                        LineStyle::new()
+                            .with_width(Twips::ZERO)
+                            .with_color(Color::from_rgba(0x00000000)),
+                    ],
                     shape: vec![
                         ShapeRecord::StyleChange(Box::new(StyleChangeData {
                             move_to: None,
@@ -1189,9 +1203,11 @@ pub fn tag_tests() -> Vec<TagTestData> {
                             },
                         ],
                     })],
-                    line_styles: vec![LineStyle::new()
-                        .with_width(Twips::ZERO)
-                        .with_color(Color::from_rgba(0x00000000))],
+                    line_styles: vec![
+                        LineStyle::new()
+                            .with_width(Twips::ZERO)
+                            .with_color(Color::from_rgba(0x00000000)),
+                    ],
                     shape: vec![
                         ShapeRecord::StraightEdge {
                             delta: PointDelta::from_pixels(200.0, 0.0),
@@ -1272,7 +1288,7 @@ pub fn tag_tests() -> Vec<TagTestData> {
         ),
         (
             1,
-            Tag::DefineShape(Shape {
+            Tag::DefineShape(Box::new(Shape {
                 version: 1,
                 id: 1,
                 shape_bounds: Rectangle {
@@ -1318,12 +1334,12 @@ pub fn tag_tests() -> Vec<TagTestData> {
                         delta: PointDelta::from_pixels(0.0, -20.0),
                     },
                 ],
-            }),
+            })),
             read_tag_bytes_from_file("tests/swfs/DefineShape.swf", TagCode::DefineShape),
         ),
         (
             8,
-            Tag::DefineShape(Shape {
+            Tag::DefineShape(Box::new(Shape {
                 version: 3,
                 id: 1,
                 shape_bounds: Rectangle {
@@ -1415,12 +1431,12 @@ pub fn tag_tests() -> Vec<TagTestData> {
                         anchor_delta: PointDelta::from_pixels(0.0, 10.35),
                     },
                 ],
-            }),
+            })),
             read_tag_bytes_from_file("tests/swfs/DefineShape3.swf", TagCode::DefineShape3),
         ),
         (
             8,
-            Tag::DefineShape(Shape {
+            Tag::DefineShape(Box::new(Shape {
                 version: 4,
                 id: 1,
                 shape_bounds: Rectangle {
@@ -1611,12 +1627,12 @@ pub fn tag_tests() -> Vec<TagTestData> {
                         anchor_delta: PointDelta::from_pixels(0.0, 20.7),
                     },
                 ],
-            }),
+            })),
             read_tag_bytes_from_file("tests/swfs/DefineShape4.swf", TagCode::DefineShape4),
         ),
         (
             4,
-            Tag::DefineSound(Box::new(Sound {
+            Tag::DefineSound(Sound {
                 id: 1,
                 format: SoundFormat {
                     compression: AudioCompression::Uncompressed,
@@ -1629,7 +1645,7 @@ pub fn tag_tests() -> Vec<TagTestData> {
                     255, 127, 0, 128, 255, 127, 0, 128, 255, 127, 0, 128, 255, 127, 0, 128, 255,
                     127, 0, 128,
                 ],
-            })),
+            }),
             read_tag_bytes_from_file("tests/swfs/DefineSound.swf", TagCode::DefineSound),
         ),
         (
@@ -1745,6 +1761,13 @@ pub fn tag_tests() -> Vec<TagTestData> {
             ),
         ),
         (
+            10,
+            Tag::EnableTelemetry {
+                password_hash: &[1, 2, 3],
+            },
+            vec![0x45, 0x17, 0, 0, 1, 2, 3],
+        ),
+        (
             6,
             Tag::ExportAssets(vec![ExportedAsset {
                 id: 2,
@@ -1801,6 +1824,28 @@ pub fn tag_tests() -> Vec<TagTestData> {
                     name: "Test💯".into(),
                 }],
             },
+            read_tag_bytes_from_file("tests/swfs/ImportAssets-CS6.swf", TagCode::ImportAssets),
+        ),
+        (
+            8,
+            Tag::ImportAssets2 {
+                url: "ExportAssets-CS6.swf".into(),
+                imports: vec![ExportedAsset {
+                    id: 1,
+                    name: "Test💯".into(),
+                }],
+            },
+            read_tag_bytes_from_file("tests/swfs/ImportAssets2-CS6.swf", TagCode::ImportAssets2),
+        ),
+        (
+            7,
+            Tag::ImportAssets2 {
+                url: "ExportAssets-CS6.swf".into(),
+                imports: vec![ExportedAsset {
+                    id: 1,
+                    name: "Test💯".into(),
+                }],
+            },
             read_tag_bytes_from_file("tests/swfs/ImportAssets2-CS6.swf", TagCode::ImportAssets2),
         ),
         (
@@ -1846,6 +1891,72 @@ pub fn tag_tests() -> Vec<TagTestData> {
             vec![0b01_000100, 0b000_10011, b'a', b'a', b'!', 0],
         ),
         (
+            1,
+            // Only addition terms, the first of which needs the most bits.
+            Tag::PlaceObject(Box::new(PlaceObject {
+                version: 1,
+                action: PlaceObjectAction::Place(1),
+                depth: 1,
+                matrix: Some(Matrix::IDENTITY),
+                color_transform: Some(ColorTransform {
+                    r_add: 255,
+                    ..Default::default()
+                }),
+                ratio: None,
+                name: None,
+                clip_depth: None,
+                class_name: None,
+                filters: None,
+                background_color: None,
+                blend_mode: None,
+                clip_actions: None,
+                has_image: false,
+                is_bitmap_cached: None,
+                is_visible: None,
+                amf_data: None,
+            })),
+            vec![
+                0x0A, 0x01, // header
+                0x01, 0x00, // character ID
+                0x01, 0x00, // depth
+                0x00, // matrix
+                0xA5, 0xFE, 0x00, 0x00, 0x00, // color transform
+            ],
+        ),
+        (
+            1,
+            // Only multiplication terms.
+            Tag::PlaceObject(Box::new(PlaceObject {
+                version: 1,
+                action: PlaceObjectAction::Place(1),
+                depth: 1,
+                matrix: Some(Matrix::IDENTITY),
+                color_transform: Some(ColorTransform {
+                    r_multiply: Fixed8::from_f32(0.5),
+                    ..Default::default()
+                }),
+                ratio: None,
+                name: None,
+                clip_depth: None,
+                class_name: None,
+                filters: None,
+                background_color: None,
+                blend_mode: None,
+                clip_actions: None,
+                has_image: false,
+                is_bitmap_cached: None,
+                is_visible: None,
+                amf_data: None,
+            })),
+            vec![
+                0x0A, 0x01, // header
+                0x01, 0x00, // character ID
+                0x01, 0x00, // depth
+                0x00, // matrix
+                0x68, 0x80, 0x40, 0x10, 0x00, // color transform
+            ],
+        ),
+        (
             4,
             Tag::PlaceObject(Box::new(PlaceObject {
                 version: 2,
@@ -1869,6 +1980,33 @@ pub fn tag_tests() -> Vec<TagTestData> {
             read_tag_bytes_from_file("tests/swfs/DefineShape.swf", TagCode::PlaceObject2),
         ),
         (
+            10,
+            Tag::PlaceObject(Box::new(PlaceObject {
+                version: 2,
+                action: PlaceObjectAction::None,
+                depth: 1,
+                matrix: None,
+                color_transform: None,
+                ratio: None,
+                name: None,
+                clip_depth: None,
+                class_name: None,
+                filters: None,
+                background_color: None,
+                blend_mode: None,
+                clip_actions: None,
+                has_image: false,
+                is_bitmap_cached: None,
+                is_visible: None,
+                amf_data: None,
+            })),
+            vec![
+                0x83, 0x06, // header
+                0x00, // flags: neither a character nor the move flag
+                0x01, 0x00, // depth
+            ],
+        ),
+        (
             5, // Specifically test for SWFv5 ClipActions.
             Tag::PlaceObject(Box::new(PlaceObject {
                 version: 2,
@@ -1883,11 +2021,14 @@ pub fn tag_tests() -> Vec<TagTestData> {
                 filters: None,
                 background_color: None,
                 blend_mode: None,
-                clip_actions: Some(vec![ClipAction {
-                    events: ClipEventFlag::ENTER_FRAME,
-                    key_code: None,
-                    action_data: &[150, 6, 0, 0, 99, 108, 105, 112, 0, 38, 0],
-                }]),
+                clip_actions: Some(ClipActions {
+                    all_event_flags: ClipEventFlag::ENTER_FRAME,
+                    records: vec![ClipAction {
+                        events: ClipEventFlag::ENTER_FRAME,
+                        key_code: None,
+                        action_data: &[150, 6, 0, 0, 99, 108, 105, 112, 0, 38, 0],
+                    }],
+                }),
                 has_image: false,
                 is_bitmap_cached: None,
                 is_visible: None,
@@ -1897,6 +2038,45 @@ pub fn tag_tests() -> Vec<TagTestData> {
                 "tests/swfs/PlaceObject2-ClipActionsV5-CS6.swf",
                 TagCode::PlaceObject2,
             ),
+        ),
+        (
+            5, // ClipEventFlags have 16 bits before SWF 6, with Data in the second byte.
+            Tag::PlaceObject(Box::new(PlaceObject {
+                version: 2,
+                action: PlaceObjectAction::Place(2),
+                depth: 1,
+                matrix: None,
+                color_transform: None,
+                ratio: None,
+                name: None,
+                clip_depth: None,
+                class_name: None,
+                filters: None,
+                background_color: None,
+                blend_mode: None,
+                clip_actions: Some(ClipActions {
+                    all_event_flags: ClipEventFlag::DATA,
+                    records: vec![ClipAction {
+                        events: ClipEventFlag::DATA,
+                        key_code: None,
+                        action_data: &[0],
+                    }],
+                }),
+                has_image: false,
+                is_bitmap_cached: None,
+                is_visible: None,
+                amf_data: None,
+            })),
+            vec![
+                0x92, 0x06, // header
+                0x82, // flags
+                0x01, 0x00, // depth
+                0x02, 0x00, // character ID
+                0x00, 0x00, // reserved
+                0x00, 0x01, // all event flags
+                0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, // clip action
+                0x00, 0x00, // end
+            ],
         ),
         (
             6, // ClipActions added in SWF version 5-6.
@@ -1913,23 +2093,29 @@ pub fn tag_tests() -> Vec<TagTestData> {
                 filters: None,
                 background_color: None,
                 blend_mode: None,
-                clip_actions: Some(vec![
-                    ClipAction {
-                        events: ClipEventFlag::PRESS | ClipEventFlag::RELEASE,
-                        key_code: None,
-                        action_data: &[150, 3, 0, 0, 65, 0, 38, 0],
-                    },
-                    ClipAction {
-                        events: ClipEventFlag::KEY_PRESS,
-                        key_code: Some(99),
-                        action_data: &[150, 3, 0, 0, 66, 0, 38, 0],
-                    },
-                    ClipAction {
-                        events: ClipEventFlag::ENTER_FRAME,
-                        key_code: None,
-                        action_data: &[150, 3, 0, 0, 67, 0, 38, 0],
-                    },
-                ]),
+                clip_actions: Some(ClipActions {
+                    all_event_flags: ClipEventFlag::PRESS
+                        | ClipEventFlag::RELEASE
+                        | ClipEventFlag::KEY_PRESS
+                        | ClipEventFlag::ENTER_FRAME,
+                    records: vec![
+                        ClipAction {
+                            events: ClipEventFlag::PRESS | ClipEventFlag::RELEASE,
+                            key_code: None,
+                            action_data: &[150, 3, 0, 0, 65, 0, 38, 0],
+                        },
+                        ClipAction {
+                            events: ClipEventFlag::KEY_PRESS,
+                            key_code: Some(99),
+                            action_data: &[150, 3, 0, 0, 66, 0, 38, 0],
+                        },
+                        ClipAction {
+                            events: ClipEventFlag::ENTER_FRAME,
+                            key_code: None,
+                            action_data: &[150, 3, 0, 0, 67, 0, 38, 0],
+                        },
+                    ],
+                }),
                 has_image: false,
                 is_bitmap_cached: None,
                 is_visible: None,
@@ -2082,18 +2268,23 @@ pub fn tag_tests() -> Vec<TagTestData> {
                     a: 255,
                 }),
                 blend_mode: Some(BlendMode::Difference),
-                clip_actions: Some(vec![
-                    ClipAction {
-                        events: ClipEventFlag::RELEASE_OUTSIDE | ClipEventFlag::ROLL_OVER,
-                        key_code: None,
-                        action_data: &[0],
-                    },
-                    ClipAction {
-                        events: ClipEventFlag::DATA,
-                        key_code: None,
-                        action_data: &[150, 3, 0, 0, 66, 0, 38, 0],
-                    },
-                ]),
+                clip_actions: Some(ClipActions {
+                    all_event_flags: ClipEventFlag::RELEASE_OUTSIDE
+                        | ClipEventFlag::ROLL_OVER
+                        | ClipEventFlag::DATA,
+                    records: vec![
+                        ClipAction {
+                            events: ClipEventFlag::RELEASE_OUTSIDE | ClipEventFlag::ROLL_OVER,
+                            key_code: None,
+                            action_data: &[0],
+                        },
+                        ClipAction {
+                            events: ClipEventFlag::DATA,
+                            key_code: None,
+                            action_data: &[150, 3, 0, 0, 66, 0, 38, 0],
+                        },
+                    ],
+                }),
                 has_image: false,
                 is_bitmap_cached: Some(true),
                 is_visible: Some(false),
@@ -2180,7 +2371,7 @@ pub fn tag_tests() -> Vec<TagTestData> {
         (1, Tag::ShowFrame, vec![0b01_000000, 0]),
         (
             3,
-            Tag::SoundStreamHead2(Box::new(SoundStreamHead {
+            Tag::SoundStreamHead2(SoundStreamHead {
                 stream_format: SoundFormat {
                     compression: AudioCompression::Uncompressed,
                     sample_rate: 5512,
@@ -2195,7 +2386,7 @@ pub fn tag_tests() -> Vec<TagTestData> {
                 },
                 num_samples_per_block: 229,
                 latency_seek: 0,
-            })),
+            }),
             read_tag_bytes_from_file("tests/swfs/SoundStreamHead2.swf", TagCode::SoundStreamHead2),
         ),
         (
@@ -2350,7 +2541,7 @@ pub fn tag_tests() -> Vec<TagTestData> {
         ),
         (
             8,
-            Tag::DefineShape(Shape {
+            Tag::DefineShape(Box::new(Shape {
                 version: 4,
                 id: 2,
                 shape_bounds: Rectangle {
@@ -2368,20 +2559,22 @@ pub fn tag_tests() -> Vec<TagTestData> {
                 flags: ShapeFlag::HAS_SCALING_STROKES,
                 styles: ShapeStyles {
                     fill_styles: vec![],
-                    line_styles: vec![LineStyle::new()
-                        .with_width(Twips::from_pixels(40.0))
-                        .with_fill_style(FillStyle::Bitmap {
-                            id: 1,
-                            matrix: Matrix {
-                                a: Fixed16::from_f32(20.0),
-                                d: Fixed16::from_f32(20.0),
-                                tx: Twips::from_pixels(10.0),
-                                ty: Twips::from_pixels(10.0),
-                                ..Default::default()
-                            },
-                            is_smoothed: false,
-                            is_repeating: true,
-                        })],
+                    line_styles: vec![
+                        LineStyle::new()
+                            .with_width(Twips::from_pixels(40.0))
+                            .with_fill_style(FillStyle::Bitmap {
+                                id: 1,
+                                matrix: Matrix {
+                                    a: Fixed16::from_f32(20.0),
+                                    d: Fixed16::from_f32(20.0),
+                                    tx: Twips::from_pixels(10.0),
+                                    ty: Twips::from_pixels(10.0),
+                                    ..Default::default()
+                                },
+                                is_smoothed: false,
+                                is_repeating: true,
+                            }),
+                    ],
                 },
                 shape: vec![
                     ShapeRecord::StyleChange(Box::new(StyleChangeData {
@@ -2395,7 +2588,7 @@ pub fn tag_tests() -> Vec<TagTestData> {
                         delta: PointDelta::from_pixels(200.0, 0.0),
                     },
                 ],
-            }),
+            })),
             read_tag_bytes_from_file("tests/swfs/BitmapLineStyle.swf", TagCode::DefineShape4),
         ),
     ]
@@ -2451,6 +2644,22 @@ pub fn avm1_tests() -> Vec<Avm1TestData> {
             vec![0x9F, 3, 0, 0b11, 3, 1],
         ),
         (
+            4,
+            Action::GotoFrame2(GotoFrame2 {
+                set_playing: true,
+                scene_offset: 0,
+            }),
+            vec![0x9F, 1, 0, 0b01],
+        ),
+        (
+            4,
+            Action::GotoFrame2(GotoFrame2 {
+                set_playing: false,
+                scene_offset: 259,
+            }),
+            vec![0x9F, 3, 0, 0b10, 3, 1],
+        ),
+        (
             3,
             Action::GotoLabel(GotoLabel {
                 label: SwfStr::from_str_with_encoding("testb", WINDOWS_1252).unwrap(),
@@ -2474,103 +2683,8 @@ pub fn avm1_tests() -> Vec<Avm1TestData> {
         (3, Action::PreviousFrame, vec![0x05]),
         (
             4,
-            Action::Push(Push {
-                values: vec![Value::Str(
-                    SwfStr::from_str_with_encoding("test", WINDOWS_1252).unwrap(),
-                )],
-            }),
-            vec![0x96, 6, 0, 0, 116, 101, 115, 116, 0],
-        ),
-        (
-            4,
-            Action::Push(Push {
-                values: vec![Value::Float(0.0)],
-            }),
-            vec![0x96, 5, 0, 1, 0, 0, 0, 0],
-        ),
-        (
-            5,
-            Action::Push(Push {
-                values: vec![Value::Double(1.5)],
-            }),
-            vec![0x96, 9, 0, 6, 0, 0, 248, 63, 0, 0, 0, 0],
-        ),
-        (
-            5,
-            Action::Push(Push {
-                values: vec![Value::Null],
-            }),
-            vec![0x96, 1, 0, 2],
-        ),
-        (
-            5,
-            Action::Push(Push {
-                values: vec![Value::Undefined],
-            }),
-            vec![0x96, 1, 0, 3],
-        ),
-        (
-            5,
-            Action::Push(Push {
-                values: vec![Value::Null, Value::Undefined],
-            }),
-            vec![0x96, 2, 0, 2, 3],
-        ),
-        (
-            5,
-            Action::Push(Push {
-                values: vec![Value::Register(1)],
-            }),
-            vec![0x96, 2, 0, 4, 1],
-        ),
-        (
-            5,
-            Action::Push(Push {
-                values: vec![Value::Bool(false)],
-            }),
-            vec![0x96, 2, 0, 5, 0],
-        ),
-        (
-            5,
-            Action::Push(Push {
-                values: vec![Value::Bool(true)],
-            }),
-            vec![0x96, 2, 0, 5, 1],
-        ),
-        (
-            5,
-            Action::Push(Push {
-                values: vec![Value::Double(0.0)],
-            }),
-            vec![0x96, 9, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0],
-        ),
-        (
-            5,
-            Action::Push(Push {
-                values: vec![Value::Int(31)],
-            }),
-            vec![0x96, 5, 0, 7, 31, 0, 0, 0],
-        ),
-        (
-            5,
-            Action::Push(Push {
-                values: vec![Value::Int(-50)],
-            }),
-            vec![0x96, 5, 0, 7, 206, 255, 255, 255],
-        ),
-        (
-            5,
-            Action::Push(Push {
-                values: vec![Value::ConstantPool(77)],
-            }),
-            vec![0x96, 2, 0, 8, 77],
-        ),
-        (
-            5,
-            Action::Push(Push {
-                values: vec![Value::ConstantPool(257)],
-            }),
-            vec![0x96, 3, 0, 9, 1, 1],
+            Action::Push(PushValues::from_raw(&[0, 0] /* an empty string */)),
+            vec![0x96, 2, 0, 0, 0],
         ),
         (4, Action::RandomNumber, vec![0x30]),
         (
@@ -2645,6 +2759,47 @@ pub fn avm1_tests() -> Vec<Avm1TestData> {
                 0x65, 0x00, 0x1c, 0x47, 0x3e,
             ],
         ),
+    ]
+}
+
+pub fn avm1_push_tests() -> Vec<Avm1PushTestData> {
+    vec![
+        (
+            4,
+            vec![Value::Str(
+                SwfStr::from_str_with_encoding("test", WINDOWS_1252).unwrap(),
+            )],
+            vec![0x96, 6, 0, 0, 116, 101, 115, 116, 0],
+        ),
+        (4, vec![Value::Float(0.0)], vec![0x96, 5, 0, 1, 0, 0, 0, 0]),
+        (
+            5,
+            vec![Value::Double(1.5)],
+            vec![0x96, 9, 0, 6, 0, 0, 248, 63, 0, 0, 0, 0],
+        ),
+        (5, vec![Value::Null], vec![0x96, 1, 0, 2]),
+        (5, vec![Value::Undefined], vec![0x96, 1, 0, 3]),
+        (
+            5,
+            vec![Value::Null, Value::Undefined],
+            vec![0x96, 2, 0, 2, 3],
+        ),
+        (5, vec![Value::Register(1)], vec![0x96, 2, 0, 4, 1]),
+        (5, vec![Value::Bool(false)], vec![0x96, 2, 0, 5, 0]),
+        (5, vec![Value::Bool(true)], vec![0x96, 2, 0, 5, 1]),
+        (
+            5,
+            vec![Value::Double(0.0)],
+            vec![0x96, 9, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0],
+        ),
+        (5, vec![Value::Int(31)], vec![0x96, 5, 0, 7, 31, 0, 0, 0]),
+        (
+            5,
+            vec![Value::Int(-50)],
+            vec![0x96, 5, 0, 7, 206, 255, 255, 255],
+        ),
+        (5, vec![Value::ConstantPool(77)], vec![0x96, 2, 0, 8, 77]),
+        (5, vec![Value::ConstantPool(257)], vec![0x96, 3, 0, 9, 1, 1]),
     ]
 }
 

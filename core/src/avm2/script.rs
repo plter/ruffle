@@ -1,26 +1,27 @@
 //! Whole script representation
 
 use super::api_version::ApiVersion;
+use crate::PlayerRuntime;
 use crate::avm2::activation::Activation;
 use crate::avm2::class::Class;
 use crate::avm2::domain::Domain;
-use crate::avm2::error::{make_error_1107, Error};
+use crate::avm2::error::{Error, make_error_1032};
 use crate::avm2::globals::global_scope;
-use crate::avm2::method::Method;
+use crate::avm2::method::{Method, MethodAssociation};
 use crate::avm2::object::{Object, ScriptObject, TObject};
 use crate::avm2::scope::ScopeChain;
 use crate::avm2::traits::{Trait, TraitKind};
 use crate::avm2::vtable::VTable;
 use crate::avm2::{Avm2, Multiname, Namespace};
 use crate::context::UpdateContext;
-use crate::string::{AvmAtom, AvmString, StringContext};
+use crate::string::{AvmAtom, AvmString};
 use crate::tag_utils::SwfMovie;
-use crate::PlayerRuntime;
-use gc_arena::{Collect, Gc, GcCell, Mutation};
+use gc_arena::barrier::field;
+use gc_arena::lock::OnceLock;
+use gc_arena::{Collect, Gc, Mutation};
 use std::cell::Cell;
 use std::fmt::Debug;
 use std::rc::Rc;
-use std::sync::Arc;
 use swf::avm2::types::{
     AbcFile, Index, Method as AbcMethod, Multiname as AbcMultiname, Namespace as AbcNamespace,
     Script as AbcScript,
@@ -28,7 +29,7 @@ use swf::avm2::types::{
 
 #[derive(Copy, Clone, Collect)]
 #[collect(no_drop)]
-pub struct TranslationUnit<'gc>(GcCell<'gc, TranslationUnitData<'gc>>);
+pub struct TranslationUnit<'gc>(Gc<'gc, TranslationUnitData<'gc>>);
 
 /// A loaded ABC file, with any loaded ABC items alongside it.
 ///
@@ -56,28 +57,28 @@ struct TranslationUnitData<'gc> {
     abc: Rc<AbcFile>,
 
     /// All classes loaded from the ABC's class list.
-    classes: Vec<Option<Class<'gc>>>,
+    classes: Box<[OnceLock<Class<'gc>>]>,
 
     /// All methods loaded from the ABC's method list.
-    methods: Vec<Option<Method<'gc>>>,
+    methods: Box<[OnceLock<Method<'gc>>]>,
 
     /// All scripts loaded from the ABC's scripts list.
-    scripts: Vec<Option<Script<'gc>>>,
+    scripts: Box<[OnceLock<Script<'gc>>]>,
 
     /// All strings loaded from the ABC's strings list.
     /// They're lazy loaded and offset by 1, with the 0th element being always the empty string.
-    strings: Vec<Option<AvmAtom<'gc>>>,
+    strings: Box<[OnceLock<AvmAtom<'gc>>]>,
 
     /// All namespaces loaded from the ABC's scripts list.
-    namespaces: Vec<Option<Namespace<'gc>>>,
+    namespaces: Box<[OnceLock<Namespace<'gc>>]>,
 
     /// All multinames loaded from the ABC's multiname list
     /// Note that some of these may have a runtime (lazy) component.
     /// Make sure to check for that before using them.
-    multinames: Vec<Option<Gc<'gc, Multiname<'gc>>>>,
+    multinames: Box<[OnceLock<Gc<'gc, Multiname<'gc>>>]>,
 
     /// The movie that this TranslationUnit was loaded from.
-    movie: Arc<SwfMovie>,
+    movie: SwfMovie<'gc>,
 }
 
 impl<'gc> TranslationUnit<'gc> {
@@ -87,38 +88,31 @@ impl<'gc> TranslationUnit<'gc> {
         abc: AbcFile,
         domain: Domain<'gc>,
         name: Option<AvmString<'gc>>,
-        movie: Arc<SwfMovie>,
+        movie: SwfMovie<'gc>,
         mc: &Mutation<'gc>,
     ) -> Self {
-        let classes = vec![None; abc.classes.len()];
-        let methods = vec![None; abc.methods.len()];
-        let scripts = vec![None; abc.scripts.len()];
-        let strings = vec![None; abc.constant_pool.strings.len() + 1];
-        let namespaces = vec![None; abc.constant_pool.namespaces.len() + 1];
-        let multinames = vec![None; abc.constant_pool.multinames.len() + 1];
+        use std::iter::repeat_n;
+        let this = TranslationUnitData {
+            domain,
+            name,
+            classes: repeat_n(OnceLock::new(), abc.classes.len()).collect(),
+            methods: repeat_n(OnceLock::new(), abc.methods.len()).collect(),
+            scripts: repeat_n(OnceLock::new(), abc.scripts.len()).collect(),
+            strings: repeat_n(OnceLock::new(), abc.constant_pool.strings.len() + 1).collect(),
+            namespaces: repeat_n(OnceLock::new(), abc.constant_pool.namespaces.len() + 1).collect(),
+            multinames: repeat_n(OnceLock::new(), abc.constant_pool.multinames.len() + 1).collect(),
+            movie,
+            abc: Rc::new(abc),
+        };
 
-        Self(GcCell::new(
-            mc,
-            TranslationUnitData {
-                domain,
-                name,
-                abc: Rc::new(abc),
-                classes,
-                methods,
-                scripts,
-                strings,
-                namespaces,
-                multinames,
-                movie,
-            },
-        ))
+        Self(Gc::new(mc, this))
     }
 
     pub fn load_classes(self, activation: &mut Activation<'_, 'gc>) -> Result<(), Error<'gc>> {
         // Classes must be loaded in the order they appear in the constant pool,
         // to ensure that superclasses are loaded before subclasses
 
-        let num_classes = self.0.read().classes.len();
+        let num_classes = self.0.classes.len();
         for i in 0..num_classes {
             let class = self.load_class(i as u32, activation)?;
 
@@ -135,25 +129,32 @@ impl<'gc> TranslationUnit<'gc> {
     /// Manually set a loaded class in this TranslationUnit. This is useful for
     /// early class setup.
     pub fn set_class(self, mc: &Mutation<'gc>, index: usize, class: Class<'gc>) {
-        self.0.write(mc).classes[index] = Some(class);
+        let classes = field!(Gc::write(mc, self.0), TranslationUnitData, classes).as_deref();
+        classes[index].unlock().set(class).unwrap();
     }
 
     pub fn domain(self) -> Domain<'gc> {
-        self.0.read().domain
+        self.0.domain
     }
 
     // Retrieve the name associated with the original `DoAbc2` tag
     pub fn name(self) -> Option<AvmString<'gc>> {
-        self.0.read().name
+        self.0.name
     }
 
     /// Retrieve the underlying `AbcFile` for this translation unit.
     pub fn abc(self) -> Rc<AbcFile> {
-        self.0.read().abc.clone()
+        self.0.abc.clone()
     }
 
-    pub fn movie(self) -> Arc<SwfMovie> {
-        self.0.read().movie.clone()
+    /// Determines whether this `TranslationUnit` and the provided
+    /// `TranslationUnit` come from the same `AbcFile`.
+    pub fn same_abc(self, other: TranslationUnit<'gc>) -> bool {
+        Rc::ptr_eq(&self.0.abc, &other.0.abc)
+    }
+
+    pub fn movie(self) -> SwfMovie<'gc> {
+        self.0.movie
     }
 
     pub fn api_version(self, avm2: &Avm2<'gc>) -> ApiVersion {
@@ -175,27 +176,15 @@ impl<'gc> TranslationUnit<'gc> {
         is_function: bool,
         activation: &mut Activation<'_, 'gc>,
     ) -> Result<Method<'gc>, Error<'gc>> {
-        let read = self.0.read();
-        if let Some(Some(method)) = read.methods.get(method_index.0 as usize) {
+        let idx = method_index.0 as usize;
+        if let Some(method) = self.0.methods.get(idx).and_then(|m| m.get()) {
             return Ok(*method);
         }
 
-        let is_global = read.domain.is_playerglobals_domain(activation.avm2());
-        drop(read);
-
-        let mut native_method = None;
-
-        if is_global {
-            if let Some(native) = activation.avm2().native_method_table[method_index.0 as usize] {
-                native_method = Some(native);
-            }
-        }
-
-        let method =
-            Method::from_method_index(self, method_index, native_method, is_function, activation)?;
-
-        self.0.write(activation.gc()).methods[method_index.0 as usize] = Some(method);
-
+        let write = Gc::write(activation.gc(), self.0);
+        let methods = field!(write, TranslationUnitData, methods).as_deref();
+        let method = Method::from_method_index(self, method_index, is_function, activation)?;
+        methods[idx].unlock().set(method).unwrap();
         Ok(method)
     }
 
@@ -205,15 +194,15 @@ impl<'gc> TranslationUnit<'gc> {
         class_index: u32,
         activation: &mut Activation<'_, 'gc>,
     ) -> Result<Class<'gc>, Error<'gc>> {
-        let read = self.0.read();
-        if let Some(Some(class)) = read.classes.get(class_index as usize) {
+        let idx = class_index as usize;
+        if let Some(class) = self.0.classes.get(idx).and_then(|c| c.get()) {
             return Ok(*class);
         }
 
-        drop(read);
-
+        let write = Gc::write(activation.gc(), self.0);
+        let classes = field!(write, TranslationUnitData, classes).as_deref();
         let class = Class::from_abc_index(self, class_index, activation)?;
-        self.0.write(activation.gc()).classes[class_index as usize] = Some(class);
+        classes[idx].unlock().set(class).unwrap();
 
         class.load_traits(activation, self, class_index)?;
 
@@ -221,11 +210,11 @@ impl<'gc> TranslationUnit<'gc> {
             .c_class()
             .expect("Class::from_abc_index returns an i_class");
 
-        class.validate_class(activation)?;
-        c_class.validate_class(activation)?;
+        class.validate_class(activation, false)?;
+        c_class.validate_class(activation, false)?;
 
-        class.init_vtable(activation.context)?;
-        c_class.init_vtable(activation.context)?;
+        class.init_vtable(activation)?;
+        c_class.init_vtable(activation)?;
 
         Ok(class)
     }
@@ -236,24 +225,21 @@ impl<'gc> TranslationUnit<'gc> {
         script_index: u32,
         activation: &mut Activation<'_, 'gc>,
     ) -> Result<Script<'gc>, Error<'gc>> {
-        let read = self.0.read();
-        if let Some(Some(scripts)) = read.scripts.get(script_index as usize) {
+        let idx = script_index as usize;
+        if let Some(scripts) = self.0.scripts.get(idx).and_then(|s| s.get()) {
             return Ok(*scripts);
         }
 
-        let domain = read.domain;
-
-        drop(read);
-
-        let script = Script::from_abc_index(self, script_index, domain, activation)?;
-        self.0.write(activation.gc()).scripts[script_index as usize] = Some(script);
-
+        let write = Gc::write(activation.gc(), self.0);
+        let scripts = field!(write, TranslationUnitData, scripts).as_deref();
+        let script = Script::from_abc_index(self, script_index, self.0.domain, activation)?;
+        scripts[idx].unlock().set(script).unwrap();
         Ok(script)
     }
 
     /// Gets a script in the ABC file by index.
-    pub fn get_script(&self, index: usize) -> Option<Script<'gc>> {
-        self.0.read().scripts.get(index).copied().flatten()
+    pub fn get_script(self, index: usize) -> Option<Script<'gc>> {
+        self.0.scripts.get(index).and_then(|s| s.get()).copied()
     }
 
     /// Load a string from the ABC's constant pool.
@@ -264,13 +250,31 @@ impl<'gc> TranslationUnit<'gc> {
     /// are free to interpret as the context demands.
     pub fn pool_string_option(
         self,
-        string_index: u32,
-        context: &mut StringContext<'gc>,
+        string_index: Index<String>,
+        activation: &mut Activation<'_, 'gc>,
     ) -> Result<Option<AvmAtom<'gc>>, Error<'gc>> {
-        if string_index == 0 {
+        if string_index.0 == 0 {
             Ok(None)
         } else {
-            self.pool_string(string_index, context).map(Some)
+            self.pool_string(string_index, activation).map(Some)
+        }
+    }
+
+    /// Load a string from the ABC's constant pool.
+    ///
+    /// This function yields an error if no such string index exists, or if
+    /// string index zero was passed.
+    pub fn pool_string_or_err(
+        self,
+        string_index: Index<String>,
+        activation: &mut Activation<'_, 'gc>,
+    ) -> Result<AvmAtom<'gc>, Error<'gc>> {
+        if string_index.0 == 0 {
+            let strings = &self.0.abc.constant_pool.strings;
+
+            Err(make_error_1032(activation, 0, strings.len()))
+        } else {
+            self.pool_string(string_index, activation)
         }
     }
 
@@ -282,28 +286,32 @@ impl<'gc> TranslationUnit<'gc> {
     /// something else, then please use `pool_string_option`.
     pub fn pool_string(
         self,
-        string_index: u32,
-        context: &mut StringContext<'gc>,
+        string_index: Index<String>,
+        activation: &mut Activation<'_, 'gc>,
     ) -> Result<AvmAtom<'gc>, Error<'gc>> {
-        let mut write = self.0.write(context.gc());
-        if let Some(Some(atom)) = write.strings.get(string_index as usize) {
+        let idx = string_index.0 as usize;
+        if let Some(atom) = self.0.strings.get(idx).and_then(|a| a.get()) {
             return Ok(*atom);
         }
 
-        let raw = if string_index == 0 {
+        let raw = if idx == 0 {
             &[]
         } else {
-            write
-                .abc
-                .constant_pool
-                .strings
-                .get(string_index as usize - 1)
-                .ok_or_else(|| format!("Unknown string constant {string_index}"))?
+            let strings = &self.0.abc.constant_pool.strings;
+
+            strings
+                .get(idx - 1)
+                .ok_or_else(|| make_error_1032(activation, idx, strings.len()))?
                 .as_slice()
         };
 
-        let atom = context.intern_wstr(ruffle_wstr::from_utf8_bytes(raw));
-        write.strings[string_index as usize] = Some(atom);
+        let atom = activation
+            .strings()
+            .intern_wstr(ruffle_wstr::from_utf8_bytes(raw));
+
+        let write = Gc::write(activation.gc(), self.0);
+        let strings = field!(write, TranslationUnitData, strings).as_deref();
+        strings[idx].unlock().set(atom).unwrap();
         Ok(atom)
     }
 
@@ -316,17 +324,15 @@ impl<'gc> TranslationUnit<'gc> {
         activation: &mut Activation<'_, 'gc>,
         ns_index: Index<AbcNamespace>,
     ) -> Result<Namespace<'gc>, Error<'gc>> {
-        let mc = activation.gc();
-        let read = self.0.read();
-        if let Some(Some(namespace)) = read.namespaces.get(ns_index.0 as usize) {
+        let idx = ns_index.0 as usize;
+        if let Some(namespace) = self.0.namespaces.get(idx).and_then(|ns| ns.get()) {
             return Ok(*namespace);
         }
 
-        drop(read);
-
+        let write = Gc::write(activation.gc(), self.0);
+        let namespaces = field!(write, TranslationUnitData, namespaces).as_deref();
         let namespace = Namespace::from_abc_namespace(activation, self, ns_index)?;
-        self.0.write(mc).namespaces[ns_index.0 as usize] = Some(namespace);
-
+        namespaces[idx].unlock().set(namespace).unwrap();
         Ok(namespace)
     }
 
@@ -337,18 +343,16 @@ impl<'gc> TranslationUnit<'gc> {
         activation: &mut Activation<'_, 'gc>,
         multiname_index: Index<AbcMultiname>,
     ) -> Result<Gc<'gc, Multiname<'gc>>, Error<'gc>> {
-        let mc = activation.gc();
-        let read = self.0.read();
-        if let Some(Some(multiname)) = read.multinames.get(multiname_index.0 as usize) {
+        let idx = multiname_index.0 as usize;
+        if let Some(multiname) = self.0.multinames.get(idx).and_then(|mn| mn.get()) {
             return Ok(*multiname);
         }
 
-        drop(read);
-
+        let write = Gc::write(activation.gc(), self.0);
+        let multinames = field!(write, TranslationUnitData, multinames).as_deref();
         let multiname = Multiname::from_abc_index(activation, self, multiname_index)?;
-        let multiname = Gc::new(mc, multiname);
-        self.0.write(mc).multinames[multiname_index.0 as usize] = Some(multiname);
-
+        let multiname = Gc::new(activation.gc(), multiname);
+        multinames[idx].unlock().set(multiname).unwrap();
         Ok(multiname)
     }
 
@@ -383,6 +387,135 @@ impl<'gc> TranslationUnit<'gc> {
         } else {
             self.pool_multiname_static(activation, multiname_index)
                 .map(Some)
+        }
+    }
+
+    /// Load an integer from the ABC's constant pool.
+    ///
+    /// This function yields an error if no such integer index exists, or if
+    /// index zero was passed.
+    pub fn pool_int_or_err(
+        self,
+        activation: &mut Activation<'_, 'gc>,
+        int_index: Index<i32>,
+    ) -> Result<i32, Error<'gc>> {
+        if int_index.0 == 0 {
+            let ints = &self.0.abc.constant_pool.ints;
+
+            Err(make_error_1032(activation, 0, ints.len()))
+        } else {
+            self.pool_int(activation, int_index)
+        }
+    }
+
+    /// Load an integer from the ABC's constant pool.
+    ///
+    /// This function yields an error if no such integer index exists.
+    ///
+    /// Integer index 0 is always 0.
+    pub fn pool_int(
+        self,
+        activation: &mut Activation<'_, 'gc>,
+        int_index: Index<i32>,
+    ) -> Result<i32, Error<'gc>> {
+        let idx = int_index.0 as usize;
+
+        if idx == 0 {
+            Ok(0)
+        } else {
+            let ints = &self.0.abc.constant_pool.ints;
+
+            let int = ints
+                .get(idx - 1)
+                .ok_or_else(|| make_error_1032(activation, idx, ints.len()))?;
+
+            Ok(*int)
+        }
+    }
+
+    /// Load an unsigned integer from the ABC's constant pool.
+    ///
+    /// This function yields an error if no such unsigned integer index exists,
+    /// or if index zero was passed.
+    pub fn pool_uint_or_err(
+        self,
+        activation: &mut Activation<'_, 'gc>,
+        uint_index: Index<u32>,
+    ) -> Result<u32, Error<'gc>> {
+        if uint_index.0 == 0 {
+            let uints = &self.0.abc.constant_pool.uints;
+
+            Err(make_error_1032(activation, 0, uints.len()))
+        } else {
+            self.pool_uint(activation, uint_index)
+        }
+    }
+
+    /// Load an unsigned integer from the ABC's constant pool.
+    ///
+    /// This function yields an error if no such unsigned integer index exists.
+    ///
+    /// Unsigned integer index 0 is always 0.
+    pub fn pool_uint(
+        self,
+        activation: &mut Activation<'_, 'gc>,
+        uint_index: Index<u32>,
+    ) -> Result<u32, Error<'gc>> {
+        let idx = uint_index.0 as usize;
+
+        if idx == 0 {
+            Ok(0)
+        } else {
+            let uints = &self.0.abc.constant_pool.uints;
+
+            let uint = uints
+                .get(idx - 1)
+                .ok_or_else(|| make_error_1032(activation, idx, uints.len()))?;
+
+            Ok(*uint)
+        }
+    }
+
+    /// Load a double from the ABC's constant pool.
+    ///
+    /// This function yields an error if no such double index exists, or if
+    /// index zero was passed.
+    pub fn pool_double_or_err(
+        self,
+        activation: &mut Activation<'_, 'gc>,
+        double_index: Index<f64>,
+    ) -> Result<f64, Error<'gc>> {
+        if double_index.0 == 0 {
+            let doubles = &self.0.abc.constant_pool.doubles;
+
+            Err(make_error_1032(activation, 0, doubles.len()))
+        } else {
+            self.pool_double(activation, double_index)
+        }
+    }
+
+    /// Load a double from the ABC's constant pool.
+    ///
+    /// This function yields an error if no such double index exists.
+    ///
+    /// Double index 0 is always NaN.
+    pub fn pool_double(
+        self,
+        activation: &mut Activation<'_, 'gc>,
+        double_index: Index<f64>,
+    ) -> Result<f64, Error<'gc>> {
+        let idx = double_index.0 as usize;
+
+        if idx == 0 {
+            Ok(f64::NAN)
+        } else {
+            let doubles = &self.0.abc.constant_pool.doubles;
+
+            let double = doubles
+                .get(idx - 1)
+                .ok_or_else(|| make_error_1032(activation, idx, doubles.len()))?;
+
+            Ok(*double)
         }
     }
 }
@@ -430,12 +563,7 @@ impl<'gc> Script<'gc> {
 
         let init = unit.load_method(script.init_method, false, activation)?;
 
-        // Script initializers cannot have parameters declared
-        if !init.signature().is_empty() {
-            return Err(make_error_1107(activation));
-        }
-
-        let globals = Script::create_globals_object(unit, script, domain, activation)?;
+        let globals = Script::create_globals_object(unit, script, domain, init, activation)?;
 
         let created_script = Self(Gc::new(
             activation.gc(),
@@ -449,7 +577,7 @@ impl<'gc> Script<'gc> {
         ));
 
         // Export script traits in domain now that the Script is created
-        for trait_ in &*created_script.global_class().traits() {
+        for trait_ in created_script.global_class().traits() {
             domain.export_definition(trait_.name(), created_script, activation.gc());
         }
 
@@ -461,37 +589,51 @@ impl<'gc> Script<'gc> {
         unit: TranslationUnit<'gc>,
         script: &AbcScript,
         domain: Domain<'gc>,
+        init_method: Method<'gc>,
         activation: &mut Activation<'_, 'gc>,
     ) -> Result<Object<'gc>, Error<'gc>> {
         let mc = activation.gc();
 
-        let mut traits = Vec::new();
+        let traits: Box<[Trait<'_>]> = script
+            .traits
+            .iter()
+            .map(|abc_trait| Trait::from_abc_trait(unit, abc_trait, activation))
+            .collect::<Result<_, _>>()?;
 
-        for abc_trait in script.traits.iter() {
-            let newtrait = Trait::from_abc_trait(unit, abc_trait, activation)?;
+        for newtrait in &traits {
             if let TraitKind::Class { class, .. } = newtrait.kind() {
                 domain.export_class(newtrait.name(), *class, mc);
             }
-
-            traits.push(newtrait);
         }
 
         // Now that we have the traits, create the global class for this script
         // and use it to initialize a vtable and global object.
 
-        let global_class = global_scope::create_class(activation, traits);
+        let global_class = global_scope::create_class(activation, init_method, traits)?;
 
         let scope = ScopeChain::new(domain);
         let object_class = activation.avm2().classes().object;
 
-        let global_obj_vtable = VTable::empty(mc);
-        global_obj_vtable.init_vtable(
+        let global_obj_vtable = VTable::new(
             global_class,
             Some(object_class),
             Some(scope),
             Some(object_class.instance_vtable()),
             mc,
         );
+        // If the vtable weren't valid, `global_scope::create_class` would have
+        // thrown an error.
+        let global_obj_vtable = global_obj_vtable.expect("Global object vtable should be valid");
+
+        // Script initializers are always run in "interpreter mode"
+        let script_init_assoc =
+            MethodAssociation::classbound(global_class, Some(object_class), true);
+        init_method.associate(activation, script_init_assoc)?;
+
+        // Associate all the methods on the script
+        let script_method_assoc =
+            MethodAssociation::classbound(global_class, Some(object_class), false);
+        global_class.bind_methods(activation, script_method_assoc)?;
 
         Ok(ScriptObject::custom_object(
             mc,

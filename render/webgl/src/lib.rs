@@ -23,6 +23,7 @@ use ruffle_render::transform::Transform;
 use ruffle_web_common::{JsError, JsResult};
 use std::any::Any;
 use std::borrow::Cow;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use swf::{BlendMode, Color, Twips};
 use thiserror::Error;
@@ -211,7 +212,7 @@ impl WebGlRenderBackend {
             if let Ok(max_samples) = gl2.get_parameter(Gl2::MAX_SAMPLES) {
                 let max_samples = max_samples.as_f64().unwrap_or(0.0) as u32;
                 if max_samples > 0 && max_samples < msaa_sample_count {
-                    log::info!("Device only supports {}xMSAA", max_samples);
+                    log::info!("Device only supports {max_samples}xMSAA");
                     msaa_sample_count = max_samples;
                 }
             }
@@ -266,7 +267,7 @@ impl WebGlRenderBackend {
                 .ok()
                 .and_then(|val| val.as_string())
                 .unwrap_or_else(|| "<unknown>".to_string());
-            log::info!("WebGL graphics driver: {}", driver_info);
+            log::info!("WebGL graphics driver: {driver_info}");
         }
 
         let color_vertex = Self::compile_shader(&gl, Gl::VERTEX_SHADER, COLOR_VERTEX_GLSL)?;
@@ -437,7 +438,7 @@ impl WebGlRenderBackend {
         if log::log_enabled!(log::Level::Error) {
             let log = gl.get_shader_info_log(&shader).unwrap_or_default();
             if !log.is_empty() {
-                log::error!("{}", log);
+                log::error!("{log}");
             }
         }
         Ok(shader)
@@ -566,12 +567,13 @@ impl WebGlRenderBackend {
         &mut self,
         shape: DistilledShape,
         bitmap_source: &dyn BitmapSource,
+        scale: f32,
     ) -> Result<Vec<Draw>, Error> {
         use ruffle_render::tessellator::DrawType as TessDrawType;
 
-        let lyon_mesh = self
-            .shape_tessellator
-            .tessellate_shape(shape, bitmap_source);
+        let lyon_mesh =
+            self.shape_tessellator
+                .tessellate_shape_with_scale(shape, bitmap_source, scale);
 
         let mut draws = Vec::with_capacity(lyon_mesh.draws.len());
         for draw in lyon_mesh.draws {
@@ -726,7 +728,7 @@ impl WebGlRenderBackend {
         };
     }
 
-    fn set_stencil_state(&mut self) {
+    fn set_stencil_state(&self) {
         // Set stencil state for masking, if necessary.
         if self.mask_state_dirty {
             match self.mask_state {
@@ -757,7 +759,7 @@ impl WebGlRenderBackend {
         }
     }
 
-    fn apply_blend_mode(&mut self, mode: RenderBlendMode) {
+    fn apply_blend_mode(&self, mode: RenderBlendMode) {
         let (blend_op, src_rgb, dst_rgb) = match mode {
             RenderBlendMode::Builtin(BlendMode::Normal) => {
                 // src + (1-a)
@@ -814,9 +816,9 @@ impl WebGlRenderBackend {
         self.gl.clear(Gl::COLOR_BUFFER_BIT | Gl::STENCIL_BUFFER_BIT);
     }
 
-    fn end_frame(&mut self) {
+    fn end_frame(&self) {
         // Resolve MSAA, if we're using it (WebGL2).
-        if let (Some(ref gl), Some(ref msaa_buffers)) = (&self.gl2, &self.msaa_buffers) {
+        if let (Some(gl), Some(msaa_buffers)) = (&self.gl2, &self.msaa_buffers) {
             // Disable any remaining masking state.
             self.gl.disable(Gl::STENCIL_TEST);
             self.gl.color_mask(true, true, true, true);
@@ -1039,14 +1041,23 @@ impl RenderBackend for WebGlRenderBackend {
         shape: DistilledShape,
         bitmap_source: &dyn BitmapSource,
     ) -> ShapeHandle {
-        let mesh = match self.register_shape_internal(shape, bitmap_source) {
+        self.register_shape_with_scale(shape, bitmap_source, 1.0)
+    }
+
+    fn register_shape_with_scale(
+        &mut self,
+        shape: DistilledShape,
+        bitmap_source: &dyn BitmapSource,
+        scale: f32,
+    ) -> ShapeHandle {
+        let mesh = match self.register_shape_internal(shape, bitmap_source, scale) {
             Ok(draws) => Mesh {
                 draws,
                 gl2: self.gl2.clone(),
                 vao_ext: self.vao_ext.clone(),
             },
             Err(e) => {
-                log::error!("Couldn't register shape: {:?}", e);
+                log::error!("Couldn't register shape: {e:?}");
                 Mesh {
                     draws: vec![],
                     gl2: self.gl2.clone(),
@@ -1071,7 +1082,7 @@ impl RenderBackend for WebGlRenderBackend {
         self.end_frame();
     }
 
-    fn register_bitmap(&mut self, bitmap: Bitmap) -> Result<BitmapHandle, BitmapError> {
+    fn register_bitmap(&mut self, bitmap: Bitmap<'_>) -> Result<BitmapHandle, BitmapError> {
         let (format, bitmap) = match bitmap.format() {
             BitmapFormat::Rgb | BitmapFormat::Yuv420p => (Gl::RGB, bitmap.to_rgb()),
             BitmapFormat::Rgba | BitmapFormat::Yuva420p => (Gl::RGBA, bitmap.to_rgba()),
@@ -1118,7 +1129,7 @@ impl RenderBackend for WebGlRenderBackend {
     fn update_texture(
         &mut self,
         handle: &BitmapHandle,
-        bitmap: Bitmap,
+        bitmap: Bitmap<'_>,
         _region: PixelRegion,
     ) -> Result<(), BitmapError> {
         let texture = &as_registry_data(handle).texture;
@@ -1153,9 +1164,6 @@ impl RenderBackend for WebGlRenderBackend {
         _profile: Context3DProfile,
     ) -> Result<Box<dyn Context3D>, BitmapError> {
         Err(BitmapError::Unimplemented("createContext3D".into()))
-    }
-    fn context3d_present(&mut self, _context: &mut dyn Context3D) -> Result<(), BitmapError> {
-        Err(BitmapError::Unimplemented("Context3D.present".into()))
     }
 
     fn debug_info(&self) -> Cow<'static, str> {
@@ -1217,7 +1225,7 @@ impl RenderBackend for WebGlRenderBackend {
     fn run_pixelbender_shader(
         &mut self,
         _handle: ruffle_render::pixel_bender::PixelBenderShaderHandle,
-        _arguments: &[ruffle_render::pixel_bender::PixelBenderShaderArgument],
+        _arguments: &[ruffle_render::pixel_bender_support::PixelBenderShaderArgument],
         _target: &PixelBenderTarget,
     ) -> Result<PixelBenderOutput, BitmapError> {
         Err(BitmapError::Unimplemented("run_pixelbender_shader".into()))
@@ -1225,8 +1233,8 @@ impl RenderBackend for WebGlRenderBackend {
 
     fn create_empty_texture(
         &mut self,
-        width: u32,
-        height: u32,
+        width: NonZeroU32,
+        height: NonZeroU32,
     ) -> Result<BitmapHandle, BitmapError> {
         let texture = self
             .gl
@@ -1246,8 +1254,8 @@ impl RenderBackend for WebGlRenderBackend {
 
         Ok(BitmapHandle(Arc::new(RegistryData {
             gl: self.gl.clone(),
-            width,
-            height,
+            width: width.get(),
+            height: height.get(),
             texture,
         })))
     }
@@ -1260,22 +1268,32 @@ impl CommandHandler for WebGlRenderBackend {
         transform: Transform,
         smoothing: bool,
         pixel_snapping: PixelSnapping,
+        region: PixelRegion,
     ) {
         self.set_stencil_state();
         let entry = as_registry_data(&bitmap);
         // Adjust the quad draw to use the target bitmap.
         let quad = &self.bitmap_quad_draws;
         let draw = &quad[0];
-        let bitmap_matrix = if let DrawType::Bitmap(BitmapDraw { matrix, .. }) = &draw.draw_type {
-            matrix
-        } else {
-            unreachable!()
+
+        let bitmap_matrix = {
+            let width = entry.width as f32;
+            let height = entry.height as f32;
+            &[
+                [region.width() as f32 / width, 0.0, 0.0],
+                [0.0, region.height() as f32 / height, 0.0],
+                [
+                    region.x_min as f32 / width,
+                    region.y_min as f32 / height,
+                    1.0,
+                ],
+            ]
         };
 
-        // Scale the quad to the bitmap's dimensions.
         let mut matrix = transform.matrix;
         pixel_snapping.apply(&mut matrix);
-        matrix *= Matrix::scale(entry.width as f32, entry.height as f32);
+        // Scale the quad to the region's dimensions.
+        matrix *= Matrix::scale(region.width() as f32, region.height() as f32);
 
         let world_matrix = [
             [matrix.a, matrix.b, 0.0, 0.0],
@@ -1553,6 +1571,11 @@ impl CommandHandler for WebGlRenderBackend {
         commands.execute(self);
         self.pop_blend_mode();
     }
+
+    fn render_alpha_mask(&mut self, maskee_commands: CommandList, _mask_commands: CommandList) {
+        // TODO Add support for alpha masks
+        maskee_commands.execute(self);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1662,11 +1685,12 @@ impl Drop for Buffer {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug)]
 struct Draw {
     draw_type: DrawType,
+    #[expect(dead_code)]
     vertex_buffer: Buffer,
+    #[expect(dead_code)]
     index_buffer: Buffer,
     vao: WebGlVertexArrayObject,
     num_indices: i32,
@@ -1751,7 +1775,7 @@ impl ShaderProgram {
                 "Error linking shader program: {:?}",
                 gl.get_program_info_log(&program)
             );
-            log::error!("{}", msg);
+            log::error!("{msg}");
             return Err(Error::LinkingShaderProgram(msg));
         }
 

@@ -5,7 +5,9 @@ use crate::socket::{ConnectionState, SocketAction, SocketHandle};
 use crate::string::WStr;
 use async_channel::{Receiver, Sender};
 use encoding_rs::Encoding;
+use enumset::EnumSetType;
 use indexmap::IndexMap;
+use ruffle_common::url_ext::UrlExt;
 use std::any::Any;
 use std::borrow::Cow;
 use std::fmt;
@@ -56,6 +58,13 @@ pub enum SocketMode {
     Ask,
 }
 
+#[derive(EnumSetType, Debug)]
+pub enum FetchReason {
+    LoadSwf,
+    UrlLoader,
+    Other,
+}
+
 impl NavigationMethod {
     /// Convert an SWF method enum into a NavigationMethod.
     pub fn from_send_vars_method(s: SendVarsMethod) -> Option<Self> {
@@ -86,6 +95,26 @@ impl fmt::Display for NavigationMethod {
             Self::Post => "POST",
         };
         f.write_str(method)
+    }
+}
+
+/// Normalize a browser window target string passed to `getURL`/`navigateToURL`.
+///
+/// Flash Player matches `_blank` case-insensitively and also accepts it
+/// without the leading underscore. For example, `"blank"`, `"BLANK"`, and
+/// `"_Blank"` are all treated as `"_blank"`. This function maps any such
+/// spelling to `"_blank"` so the navigator backend always receives the
+/// standard token.
+///
+/// Only `_blank` is normalized here, matching the behavior verified in
+/// <https://github.com/ruffle-rs/ruffle/issues/21416>. The other reserved
+/// targets (`_self`, `_parent`, `_top`) are left untouched.
+pub fn normalize_navigate_target(target: &str) -> &str {
+    let stripped = target.strip_prefix('_').unwrap_or(target);
+    if stripped.eq_ignore_ascii_case("blank") {
+        "_blank"
+    } else {
+        target
     }
 }
 
@@ -133,7 +162,7 @@ impl Request {
     }
 
     /// Construct a request with the given method and data
-    #[allow(clippy::self_named_constructors)]
+    #[expect(clippy::self_named_constructors)]
     pub fn request(method: NavigationMethod, url: String, body: Option<(Vec<u8>, String)>) -> Self {
         Self {
             url,
@@ -146,6 +175,10 @@ impl Request {
     /// Retrieve the URL of this request.
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    pub fn set_url(&mut self, url: String) {
+        self.url = url;
     }
 
     /// Retrieve the navigation method for this request.
@@ -174,7 +207,10 @@ impl Request {
 /// A response to a successful fetch request.
 pub trait SuccessResponse {
     /// The final URL obtained after any redirects.
-    fn url(&self) -> Cow<str>;
+    fn url(&self) -> Cow<'_, str>;
+
+    /// Rewrite the URL to a different one.
+    fn set_url(&mut self, url: String);
 
     /// Retrieve the contents of the response body.
     ///
@@ -256,6 +292,19 @@ pub trait NavigatorBackend: Any {
         target: &str,
         vars_method: Option<(NavigationMethod, IndexMap<String, String>)>,
     );
+
+    /// Like [`NavigatorBackend::navigate_to_url`], but normalizes `target`
+    /// via [`normalize_navigate_target`] first. AVM-side `getURL` and
+    /// `navigateToURL` call sites should go through this method so the
+    /// backend always receives the canonical target token.
+    fn navigate_to_url_normalized(
+        &self,
+        url: &str,
+        target: &str,
+        vars_method: Option<(NavigationMethod, IndexMap<String, String>)>,
+    ) {
+        self.navigate_to_url(url, normalize_navigate_target(target), vars_method);
+    }
 
     /// Fetch data and return it some time in the future.
     fn fetch(&self, request: Request) -> OwnedFuture<Box<dyn SuccessResponse>, ErrorResponse>;
@@ -459,10 +508,7 @@ pub fn async_return<SuccessType: 'static, ErrorType: 'static>(
 
 /// This creates and returns the generic ErrorResponse for an invalid URL
 /// used in the NavigatorBackend fetch methods.
-pub fn create_fetch_error<ErrorType: Display>(
-    url: &str,
-    error: ErrorType,
-) -> Result<Box<dyn SuccessResponse>, ErrorResponse> {
+pub fn create_fetch_error<ErrorType: Display>(url: &str, error: ErrorType) -> ErrorResponse {
     create_specific_fetch_error("Invalid URL", url, error)
 }
 
@@ -472,40 +518,17 @@ pub fn create_specific_fetch_error<ErrorType: Display>(
     reason: &str,
     url: &str,
     error: ErrorType,
-) -> Result<Box<dyn SuccessResponse>, ErrorResponse> {
+) -> ErrorResponse {
     let message = if error.to_string() == "" {
         format!("{reason} {url}")
     } else {
         format!("{reason} {url}: {error}")
     };
     let error = Error::FetchError(message);
-    Err(ErrorResponse {
+    ErrorResponse {
         url: url.to_string(),
         error,
-    })
-}
-
-// Url doesn't implement from_file_path and to_file_path for WASM targets.
-// Therefore, we need to use cfg to make Ruffle compile for all targets.
-
-#[cfg(any(unix, windows, target_os = "redox"))]
-fn url_from_file_path(path: &Path) -> Result<Url, ()> {
-    Url::from_file_path(path)
-}
-
-#[cfg(not(any(unix, windows, target_os = "redox")))]
-fn url_from_file_path(_path: &Path) -> Result<Url, ()> {
-    Err(())
-}
-
-#[cfg(any(unix, windows, target_os = "redox"))]
-fn url_to_file_path(url: &Url) -> Result<PathBuf, ()> {
-    Url::to_file_path(url)
-}
-
-#[cfg(not(any(unix, windows, target_os = "redox")))]
-fn url_to_file_path(_path: &Url) -> Result<PathBuf, ()> {
-    Err(())
+    }
 }
 
 // The following functions are implementations used in multiple places.
@@ -532,7 +555,7 @@ pub fn resolve_url_with_relative_base_path<NavigatorType: NavigatorBackend>(
         }
     }
 
-    if let Ok(mut base_url) = url_from_file_path(base_path.as_path()) {
+    if let Some(mut base_url) = Url::from_local_file_path(base_path.as_path()) {
         // Make sure we have a trailing slash, so that joining a request url like 'data.txt'
         // gets appended, rather than replacing the last component.
         base_url.path_segments_mut().unwrap().push("");
@@ -566,8 +589,12 @@ pub fn fetch_path<NavigatorType: NavigatorBackend>(
     }
 
     impl SuccessResponse for LocalResponse {
-        fn url(&self) -> Cow<str> {
+        fn url(&self) -> Cow<'_, str> {
             Cow::Borrowed(&self.url)
+        }
+
+        fn set_url(&mut self, url: String) {
+            self.url = url;
         }
 
         fn body(self: Box<Self>) -> OwnedFuture<Vec<u8>, Error> {
@@ -624,7 +651,7 @@ pub fn fetch_path<NavigatorType: NavigatorBackend>(
 
     let url = match navigator.resolve_url(url) {
         Ok(url) => url,
-        Err(e) => return async_return(create_fetch_error(url, e)),
+        Err(e) => return async_return(Err(create_fetch_error(url, e))),
     };
     let path = if url.scheme() == "file" {
         // Flash supports query parameters with local urls.
@@ -633,14 +660,14 @@ pub fn fetch_path<NavigatorType: NavigatorBackend>(
         let mut filesystem_url = url.clone();
         filesystem_url.set_query(None);
 
-        match url_to_file_path(&filesystem_url) {
-            Ok(path) => path,
-            Err(_) => {
-                return async_return(create_specific_fetch_error(
+        match filesystem_url.to_local_file_path() {
+            Some(path) => path,
+            None => {
+                return async_return(Err(create_specific_fetch_error(
                     "Unable to create path out of URL",
                     url.as_str(),
                     "",
-                ))
+                )));
             }
         }
     } else if let Some(base_path) = base_path {
@@ -654,11 +681,11 @@ pub fn fetch_path<NavigatorType: NavigatorBackend>(
         }
         path
     } else {
-        return async_return(create_specific_fetch_error(
+        return async_return(Err(create_specific_fetch_error(
             &format!("{navigator_name} can't fetch non-local URL"),
             url.as_str(),
             "",
-        ));
+        )));
     };
 
     Box::pin(async move {

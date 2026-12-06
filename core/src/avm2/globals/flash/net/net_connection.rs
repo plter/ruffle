@@ -1,8 +1,9 @@
 use crate::avm2::amf::serialize_value;
-use crate::avm2::error::make_error_2126;
+use crate::avm2::error::{make_error_2126, make_error_2146};
+use crate::avm2::function::FunctionArgs;
 pub use crate::avm2::object::net_connection_allocator;
-use crate::avm2::object::TObject;
 use crate::avm2::parameters::ParametersExt;
+use crate::config::NetworkingAccessMode;
 use crate::net_connection::NetConnections;
 use crate::string::AvmString;
 use crate::{
@@ -15,12 +16,11 @@ use flash_lso::types::ObjectId;
 use flash_lso::types::Value as AMFValue;
 use fnv::FnvHashMap;
 use ruffle_wstr::WStr;
-use std::rc::Rc;
 
 pub fn connect<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -28,24 +28,34 @@ pub fn connect<'gc>(
         .as_net_connection()
         .expect("Must be NetConnection object");
 
-    if let Value::Null = args[0] {
-        NetConnections::connect_to_local(activation.context, connection);
-        return Ok(Value::Undefined);
-    }
+    let url = args.try_get_string(0);
 
-    let url = args.get_string(activation, 0)?;
-    if url.starts_with(WStr::from_units(b"http://"))
-        || url.starts_with(WStr::from_units(b"https://"))
-    {
-        // HTTP(S) is for Flash Remoting, which is just POST requests to the URL.
-        NetConnections::connect_to_flash_remoting(activation.context, connection, url.to_string());
+    if let Some(url) = url {
+        if activation.context.allow_networking == NetworkingAccessMode::None {
+            return Err(make_error_2146(activation, "NetConnection.connect"));
+        }
+
+        let url_lower = url.to_ascii_lowercase();
+
+        if url_lower.starts_with(WStr::from_units(b"http://"))
+            || url_lower.starts_with(WStr::from_units(b"https://"))
+        {
+            // HTTP(S) is for Flash Remoting, which is just POST requests to the URL.
+            NetConnections::connect_to_flash_remoting(
+                activation.context,
+                connection,
+                url.to_string(),
+            );
+        } else {
+            avm2_stub_method!(
+                activation,
+                "flash.net.NetConnection",
+                "connect",
+                "with non-null, non-http command"
+            );
+        }
     } else {
-        avm2_stub_method!(
-            activation,
-            "flash.net.NetConnection",
-            "connect",
-            "with non-null, non-http command"
-        );
+        NetConnections::connect_to_local(activation.context, connection);
     }
 
     Ok(Value::Undefined)
@@ -54,7 +64,7 @@ pub fn connect<'gc>(
 pub fn close<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -71,7 +81,7 @@ pub fn close<'gc>(
 pub fn get_connected<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -93,7 +103,7 @@ pub fn get_connected<'gc>(
 pub fn get_connected_proxy_type<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -116,7 +126,7 @@ pub fn get_connected_proxy_type<'gc>(
 pub fn get_far_id<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -137,7 +147,7 @@ pub fn get_far_id<'gc>(
 pub fn get_far_nonce<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -158,7 +168,7 @@ pub fn get_far_nonce<'gc>(
 pub fn get_near_id<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -179,7 +189,7 @@ pub fn get_near_id<'gc>(
 pub fn get_near_nonce<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -200,7 +210,7 @@ pub fn get_near_nonce<'gc>(
 pub fn get_protocol<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -221,7 +231,7 @@ pub fn get_protocol<'gc>(
 pub fn get_uri<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -242,7 +252,7 @@ pub fn get_uri<'gc>(
 pub fn get_using_tls<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -263,7 +273,7 @@ pub fn get_using_tls<'gc>(
 pub fn call<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -271,18 +281,14 @@ pub fn call<'gc>(
         .as_net_connection()
         .expect("Must be NetConnection object");
 
-    let command = args.get_string(activation, 0)?;
-    let responder = args
-        .try_get_object(activation, 1)
-        .and_then(|o| o.as_responder());
+    let command = args.get_string(activation, 0);
+    let responder = args.try_get_object(1).and_then(|o| o.as_responder());
     let mut arguments = Vec::new();
 
     let mut object_table = FnvHashMap::default();
-    for arg in &args[2..] {
-        if let Some(value) = serialize_value(activation, *arg, AMFVersion::AMF0, &mut object_table)
-        {
-            arguments.push(Rc::new(value));
-        }
+    for arg in args.get_slice_from(2..) {
+        let value = serialize_value(activation, arg, AMFVersion::AMF0, &mut object_table);
+        arguments.push(value);
     }
 
     if let Some(handle) = connection.handle() {
@@ -291,7 +297,10 @@ pub fn call<'gc>(
                 activation.context,
                 handle,
                 command.to_string(),
-                AMFValue::StrictArray(ObjectId::INVALID, arguments),
+                AMFValue::StrictArray {
+                    id: ObjectId::INVALID,
+                    values: arguments,
+                },
                 responder,
             );
         } else {
@@ -299,7 +308,10 @@ pub fn call<'gc>(
                 activation.context,
                 handle,
                 command.to_string(),
-                AMFValue::StrictArray(ObjectId::INVALID, arguments),
+                AMFValue::StrictArray {
+                    id: ObjectId::INVALID,
+                    values: arguments,
+                },
             );
         }
 
@@ -312,7 +324,7 @@ pub fn call<'gc>(
 pub fn add_header<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -329,16 +341,15 @@ pub fn add_header<'gc>(
     // `addHeader(name)` - but this is clearly false. It instead replaces the value of the header
     // with a null value, sending that over the wire.
 
-    let name = args.get_string(activation, 0)?;
+    let name = args.get_string(activation, 0);
     let must_understand = args.get_bool(1);
     // FIXME - do we re-use the same object reference table for all headers?
     let value = serialize_value(
         activation,
-        args[2],
+        args.get_value(2),
         AMFVersion::AMF0,
         &mut Default::default(),
-    )
-    .unwrap_or(AMFValue::Null);
+    );
 
     if let Some(handle) = connection.handle() {
         activation.context.net_connections.set_header(
@@ -346,7 +357,7 @@ pub fn add_header<'gc>(
             Header {
                 name: name.to_string(),
                 must_understand,
-                value: Rc::new(value),
+                value,
             },
         );
     }

@@ -13,7 +13,7 @@ use crate::display_object::stage::Stage;
 use crate::display_object::{Depth, DisplayObject, TDisplayObject, TInteractiveObject};
 use crate::focus_tracker::TabOrder;
 use crate::string::WStr;
-use crate::tag_utils::SwfMovie;
+use crate::tag_utils::SwfMovieData;
 use gc_arena::{Collect, Mutation};
 use ruffle_macros::{enum_trait_object, istr};
 use ruffle_render::commands::CommandHandler;
@@ -21,9 +21,8 @@ use std::cell::{Ref, RefMut};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
-use std::ops::{Bound, RangeBounds};
+use std::ops::Bound;
 use std::rc::Rc;
-use std::sync::Arc;
 
 /// Dispatch the `removedFromStage` event on a child and all of it's
 /// grandchildren, recursively.
@@ -31,9 +30,9 @@ pub fn dispatch_removed_from_stage_event<'gc>(
     child: DisplayObject<'gc>,
     context: &mut UpdateContext<'gc>,
 ) {
-    if let Avm2Value::Object(object) = child.object2() {
+    if let Some(object) = child.object2() {
         let removed_evt = Avm2EventObject::bare_default_event(context, "removedFromStage");
-        Avm2::dispatch_event(context, removed_evt, object);
+        Avm2::dispatch_event(context, removed_evt, object.into());
     }
 
     if let Some(child_container) = child.as_container() {
@@ -46,9 +45,9 @@ pub fn dispatch_removed_from_stage_event<'gc>(
 /// Dispatch the `removed` event on a child and log any errors encountered
 /// whilst doing so.
 pub fn dispatch_removed_event<'gc>(child: DisplayObject<'gc>, context: &mut UpdateContext<'gc>) {
-    if let Avm2Value::Object(object) = child.object2() {
+    if let Some(object) = child.object2() {
         let removed_evt = Avm2EventObject::bare_event(context, "removed", true, false);
-        Avm2::dispatch_event(context, removed_evt, object);
+        Avm2::dispatch_event(context, removed_evt, object.into());
 
         if child.is_on_stage(context) {
             dispatch_removed_from_stage_event(child, context)
@@ -61,9 +60,9 @@ pub fn dispatch_added_to_stage_event_only<'gc>(
     child: DisplayObject<'gc>,
     context: &mut UpdateContext<'gc>,
 ) {
-    if let Avm2Value::Object(object) = child.object2() {
+    if let Some(object) = child.object2() {
         let added_evt = Avm2EventObject::bare_default_event(context, "addedToStage");
-        Avm2::dispatch_event(context, added_evt, object);
+        Avm2::dispatch_event(context, added_evt, object.into());
     }
 }
 
@@ -80,19 +79,19 @@ pub fn dispatch_added_to_stage_event<'gc>(
             dispatch_added_to_stage_event(grandchild, context)
         }
     }
-    if let Some(button) = child.as_avm2_button() {
-        if let Some(child) = button.get_state_child(button.state().into()) {
-            dispatch_added_to_stage_event(child, context);
-        }
+    if let Some(button) = child.as_avm2_button()
+        && let Some(child) = button.get_state_child(button.state().into())
+    {
+        dispatch_added_to_stage_event(child, context);
     }
 }
 
 /// Dispatch an `added` event to one object, and log any errors encountered
 /// whilst doing so.
 pub fn dispatch_added_event_only<'gc>(child: DisplayObject<'gc>, context: &mut UpdateContext<'gc>) {
-    if let Avm2Value::Object(object) = child.object2() {
+    if let Some(object) = child.object2() {
         let added_evt = Avm2EventObject::bare_event(context, "added", true, false);
-        Avm2::dispatch_event(context, added_evt, object);
+        Avm2::dispatch_event(context, added_evt, object.into());
     }
 }
 
@@ -144,6 +143,7 @@ pub trait TDisplayObjectContainer<'gc>:
     ///
     /// The `index` provided here should not be confused with the `Depth`s used
     /// to index the depth list.
+    #[no_dynamic]
     fn child_by_index(self, index: usize) -> Option<DisplayObject<'gc>> {
         self.raw_container().get_id(index)
     }
@@ -152,8 +152,15 @@ pub trait TDisplayObjectContainer<'gc>:
     ///
     /// The `Depth` provided here should not be confused with the `index`s used
     /// to index the render list.
+    #[no_dynamic]
     fn child_by_depth(self, depth: Depth) -> Option<DisplayObject<'gc>> {
         self.raw_container().get_depth(depth)
+    }
+
+    /// Checks if there's a child at a given depth.
+    #[no_dynamic]
+    fn has_child_at_depth(self, depth: Depth) -> bool {
+        self.raw_container().has_depth(depth)
     }
 
     /// Get a child display object by its instance/timeline name.
@@ -164,16 +171,19 @@ pub trait TDisplayObjectContainer<'gc>:
     /// If multiple children with the same name exist, the one with the lowest
     /// depth wins. Children not on the depth list will not be accessible via
     /// this mechanism.
+    #[no_dynamic]
     fn child_by_name(self, name: &WStr, case_sensitive: bool) -> Option<DisplayObject<'gc>> {
         self.raw_container().get_name(name, case_sensitive)
     }
 
     /// Returns the number of children on the render list.
+    #[no_dynamic]
     fn num_children(self) -> usize {
         self.raw_container().num_children()
     }
 
     /// Returns the highest depth among children.
+    #[no_dynamic]
     fn highest_depth(self) -> Depth {
         self.raw_container().highest_depth()
     }
@@ -193,6 +203,7 @@ pub trait TDisplayObjectContainer<'gc>:
     ///
     /// Note: this method specifically does *not* dispatch events on any
     /// children it modifies. You must do this yourself.
+    #[no_dynamic]
     fn replace_at_depth(
         self,
         context: &mut UpdateContext<'gc>,
@@ -207,15 +218,19 @@ pub trait TDisplayObjectContainer<'gc>:
         child.set_place_frame(0);
         child.set_depth(depth);
 
-        if let Some(removed_child) = removed_child {
-            if !self.raw_container().movie().is_action_script_3() {
-                removed_child.avm1_unload(context);
-            }
-            removed_child.set_parent(context, None);
+        if let Some(removed_child) = removed_child
+            && !self.raw_container().is_action_script_3()
+        {
+            // The parent of `removed_child` should NOT be set to `None` here.
+            // It's theoretically impossible for an AVM2 child to end up here(?),
+            // and doing so for AVM1 can e.g. break the logic of the audio
+            // manager's `stop_sounds_on_parent_and_children` method.
+            // (See https://github.com/ruffle-rs/ruffle/issues/21500)
+            removed_child.avm1_unload(context);
         }
 
         let this: DisplayObject<'_> = self.into();
-        this.invalidate_cached_bitmap(context.gc());
+        this.invalidate_cached_bitmap();
 
         removed_child
     }
@@ -227,6 +242,7 @@ pub trait TDisplayObjectContainer<'gc>:
     /// also be swapped. If no child has been displaced by the swap operation,
     /// then the render list position of the child will be determined in the same
     /// way as `replace_at_depth`.
+    #[no_dynamic]
     fn swap_at_depth(
         &mut self,
         context: &mut UpdateContext<'gc>,
@@ -242,7 +258,7 @@ pub trait TDisplayObjectContainer<'gc>:
         self.raw_container_mut(context.gc())
             .swap_at_depth(context, this, child, depth);
 
-        this.invalidate_cached_bitmap(context.gc());
+        this.invalidate_cached_bitmap();
     }
 
     /// Insert a child display object into the container at a specific position
@@ -251,6 +267,7 @@ pub trait TDisplayObjectContainer<'gc>:
     /// Callers of this method should be aware that reordering items onto or off of the
     /// render list can make further depth list manipulations (e.g. from the
     /// timeline) produce unusual results.
+    #[no_dynamic]
     fn insert_at_index(
         &mut self,
         context: &mut UpdateContext<'gc>,
@@ -276,7 +293,7 @@ pub trait TDisplayObjectContainer<'gc>:
 
         child.set_place_frame(0);
         child.set_parent(context, Some(this));
-        if !self.raw_container().movie().is_action_script_3() {
+        if !self.raw_container().is_action_script_3() {
             child.set_avm1_removed(false);
         }
 
@@ -287,22 +304,24 @@ pub trait TDisplayObjectContainer<'gc>:
             dispatch_added_event(this, child, child_was_on_stage, context);
         }
 
-        this.invalidate_cached_bitmap(context.gc());
+        this.invalidate_cached_bitmap();
     }
 
     /// Swap two children in the render list.
     ///
     /// No changes to the depth or render lists are made by this function.
+    #[no_dynamic]
     fn swap_at_index(&mut self, context: &mut UpdateContext<'gc>, index1: usize, index2: usize) {
         self.raw_container_mut(context.gc())
             .swap_at_id(index1, index2);
         let this: DisplayObject<'_> = (*self).into();
-        this.invalidate_cached_bitmap(context.gc());
+        this.invalidate_cached_bitmap();
     }
 
     /// Remove (and unloads) a child display object from this container's render and depth lists.
     ///
     /// Will also handle AVM1 delayed clip removal, when a unload listener is present
+    #[no_dynamic]
     fn remove_child(&mut self, context: &mut UpdateContext<'gc>, child: DisplayObject<'gc>) {
         let this: DisplayObject<'_> = (*self).into();
 
@@ -313,7 +332,7 @@ pub trait TDisplayObjectContainer<'gc>:
         ));
 
         // Check if this child should have delayed removal (AVM1 only)
-        if !self.raw_container().movie().is_action_script_3() {
+        if !self.raw_container().is_action_script_3() {
             let should_delay_removal = {
                 let mut activation = Activation::from_nothing(
                     context,
@@ -340,7 +359,7 @@ pub trait TDisplayObjectContainer<'gc>:
                 raw_container.insert_child_into_depth_list(child.depth(), child);
 
                 drop(raw_container);
-                this.invalidate_cached_bitmap(context.gc());
+                this.invalidate_cached_bitmap();
 
                 return;
             }
@@ -350,32 +369,39 @@ pub trait TDisplayObjectContainer<'gc>:
     }
 
     /// Remove (and unloads) a child display object from this container's render and depth lists.
+    #[no_dynamic]
     fn remove_child_directly(&self, context: &mut UpdateContext<'gc>, child: DisplayObject<'gc>) {
         dispatch_removed_event(child, context);
-        let this: DisplayObjectContainer<'gc> = (*self).into();
-        let mut write = self.raw_container_mut(context.gc());
-        write.remove_child_from_depth_list(child);
-        drop(write);
+
+        // Event listeners might have moved the child to another container,
+        // in which case it's removed from there instead. They might also
+        // have removed it already, in which case there's nothing left to do.
+        let Some(this) = child.parent().and_then(|parent| parent.as_container()) else {
+            return;
+        };
+        this.raw_container_mut(context.gc())
+            .remove_child_from_depth_list(child);
 
         let removed_from_render_list =
             ChildContainer::remove_child_from_render_list(this, child, context);
 
         if removed_from_render_list {
-            if !self.raw_container().movie.is_action_script_3() {
+            if !this.raw_container().is_action_script_3() {
                 child.avm1_unload(context);
-            } else if !matches!(child.object2(), Avm2Value::Null) {
+            } else if child.object2().is_some() {
                 //TODO: This is an awful, *awful* hack to deal with the fact
                 //that unloaded AVM1 clips see their parents, while AVM2 clips
                 //don't.
                 child.set_parent(context, None);
             }
 
-            let this: DisplayObject<'_> = (*self).into();
-            this.invalidate_cached_bitmap(context.gc());
+            let this: DisplayObject<'_> = this.into();
+            this.invalidate_cached_bitmap();
         }
     }
 
     /// Insert a child directly into this container's depth list.
+    #[no_dynamic]
     fn insert_child_into_depth_list(
         &mut self,
         context: &mut UpdateContext<'gc>,
@@ -389,10 +415,11 @@ pub trait TDisplayObjectContainer<'gc>:
         self.raw_container_mut(context.gc())
             .insert_child_into_depth_list(depth, child);
 
-        this.invalidate_cached_bitmap(context.gc());
+        this.invalidate_cached_bitmap();
     }
 
     /// Removes (without unloading) a child display object from this container's depth list.
+    #[no_dynamic]
     fn remove_child_from_depth_list(
         &mut self,
         context: &mut UpdateContext<'gc>,
@@ -407,54 +434,11 @@ pub trait TDisplayObjectContainer<'gc>:
             .remove_child_from_depth_list(child);
 
         let this: DisplayObject<'_> = (*self).into();
-        this.invalidate_cached_bitmap(context.gc());
-    }
-
-    /// Remove a set of children identified by their render list indices from
-    /// this container's render and depth lists.
-    fn remove_range<R>(&mut self, context: &mut UpdateContext<'gc>, range: R)
-    where
-        R: RangeBounds<usize>,
-    {
-        let removed_list: Vec<DisplayObject<'gc>> = self
-            .raw_container()
-            .iter_render_list()
-            .enumerate()
-            .filter(|(i, _)| range.contains(i))
-            .map(|(_, child)| child)
-            .collect();
-
-        for removed in removed_list.iter() {
-            dispatch_removed_event(*removed, context);
-        }
-
-        let mut write = self.raw_container_mut(context.gc());
-
-        for removed in removed_list {
-            // The `remove_range` method is only ever called as a result of an ActionScript
-            // call
-            removed.set_placed_by_script(true);
-            write.remove_child_from_depth_list(removed);
-            drop(write);
-
-            let this: DisplayObjectContainer<'gc> = (*self).into();
-            ChildContainer::remove_child_from_render_list(this, removed, context);
-
-            if !self.raw_container().movie.is_action_script_3() {
-                removed.avm1_unload(context);
-            } else if !matches!(removed.object2(), Avm2Value::Null) {
-                removed.set_parent(context, None);
-            }
-
-            write = self.raw_container_mut(context.gc());
-        }
-
-        drop(write);
-        let this: DisplayObject<'_> = (*self).into();
-        this.invalidate_cached_bitmap(context.gc());
+        this.invalidate_cached_bitmap();
     }
 
     /// Determine if the container is empty.
+    #[no_dynamic]
     fn is_empty(self) -> bool {
         self.raw_container().is_empty()
     }
@@ -468,11 +452,12 @@ pub trait TDisplayObjectContainer<'gc>:
     ///
     /// The iterator's concrete type is stated here due to Rust language
     /// limitations.
+    #[no_dynamic]
     fn iter_render_list(self) -> RenderIter<'gc> {
-        RenderIter::from_container(self.into())
+        RenderIter::from_container(self)
     }
 
-    fn is_tab_children_avm1(&self, _context: &mut UpdateContext<'gc>) -> bool {
+    fn is_tab_children_avm1(self, _context: &mut UpdateContext<'gc>) -> bool {
         true
     }
 
@@ -484,24 +469,27 @@ pub trait TDisplayObjectContainer<'gc>:
     /// _NOTE:_
     /// According to the AS2 documentation, it should affect only automatic tab ordering.
     /// However, that does not seem to be the case, as it also affects custom ordering.
+    #[no_dynamic]
     fn is_tab_children(&self, context: &mut UpdateContext<'gc>) -> bool {
-        let this: DisplayObject<'_> = (*self).into();
-        if this.movie().is_action_script_3() {
-            self.raw_container().tab_children
+        let container = self.raw_container();
+        if container.is_action_script_3() {
+            container.tab_children
         } else {
             self.is_tab_children_avm1(context)
         }
     }
 
+    #[no_dynamic]
     fn set_tab_children(&self, context: &mut UpdateContext<'gc>, value: bool) {
         let this: DisplayObject<'_> = (*self).into();
-        if this.movie().is_action_script_3() {
+        if self.raw_container().is_action_script_3() {
             self.raw_container_mut(context.gc()).tab_children = value;
         } else {
             this.set_avm1_property(istr!(context, "tabChildren"), value.into(), context);
         }
     }
 
+    #[no_dynamic]
     fn fill_tab_order(&self, tab_order: &mut TabOrder<'gc>, context: &mut UpdateContext<'gc>) {
         if !self.is_tab_children(context) {
             // AS3 docs say that objects with custom ordering (tabIndex set)
@@ -515,10 +503,10 @@ pub trait TDisplayObjectContainer<'gc>:
                 // Non-visible objects and their children are excluded from tab ordering.
                 continue;
             }
-            if let Some(child) = child.as_interactive() {
-                if child.is_tabbable(context) {
-                    tab_order.add_object(child);
-                }
+            if let Some(child) = child.as_interactive()
+                && child.is_tabbable(context)
+            {
+                tab_order.add_object(child);
             }
             if let Some(container) = child.as_container() {
                 container.fill_tab_order(tab_order, context);
@@ -527,6 +515,7 @@ pub trait TDisplayObjectContainer<'gc>:
     }
 
     /// Renders the children of this container in render list order.
+    #[no_dynamic]
     fn render_children(self, context: &mut RenderContext<'_, 'gc>) {
         let mut clip_depth = 0;
         let mut clip_depth_stack: Vec<(Depth, DisplayObject<'_>)> = vec![];
@@ -566,16 +555,6 @@ pub trait TDisplayObjectContainer<'gc>:
             context.commands.deactivate_mask();
             clip_child.render(context);
             context.commands.pop_mask();
-        }
-    }
-
-    #[cfg(not(feature = "avm_debug"))]
-    fn recurse_render_tree(&self, _depth: usize) {}
-
-    #[cfg(feature = "avm_debug")]
-    fn recurse_render_tree(&self, depth: usize) {
-        for child in self.iter_render_list() {
-            child.display_render_tree(depth);
         }
     }
 }
@@ -648,21 +627,21 @@ pub struct ChildContainer<'gc> {
 
     mouse_children: bool,
 
-    /// The movie this ChildContainer belongs to.
-    movie: Arc<SwfMovie>,
+    /// Specifies whether this container uses AVM1 or AVM2 semantics.
+    is_action_script_3: bool,
 
     /// Specifies whether children are present in the tab ordering.
     tab_children: bool,
 }
 
 impl<'gc> ChildContainer<'gc> {
-    pub fn new(movie: Arc<SwfMovie>) -> Self {
+    pub fn new(movie: &SwfMovieData) -> Self {
         Self {
             render_list: Rc::new(Vec::new()),
             depth_list: BTreeMap::new(),
             has_pending_removals: false,
             mouse_children: true,
-            movie,
+            is_action_script_3: movie.is_action_script_3(),
             tab_children: true,
         }
     }
@@ -719,35 +698,48 @@ impl<'gc> ChildContainer<'gc> {
 
             // Only set the parent's field to 'null' if the child was not placed/modified
             // on the render list by AVM2 code.
-            if !child.placed_by_script() {
+            if !child.placed_by_avm2_script() {
                 let parent = child.parent().expect(
                     "Parent must be removed *after* calling `remove_child_from_render_list`",
                 );
-                if child.has_explicit_name() {
-                    if let Some(name) = child.name() {
-                        if let Avm2Value::Object(parent_obj) = parent.object2() {
-                            let parent_obj = Avm2Value::from(parent_obj);
+                if child.has_explicit_name()
+                    && let Some(name) = child.name()
+                    && let Some(parent_obj) = parent.object2()
+                    && child.movie().is_action_script_3()
+                {
+                    let parent_obj = Avm2Value::from(parent_obj);
 
-                            let mut activation = Avm2Activation::from_nothing(context);
-                            let multiname =
-                                Avm2Multiname::new(activation.avm2().find_public_namespace(), name);
-                            let current_val = parent_obj.get_property(&multiname, &mut activation);
-                            match current_val {
-                                Ok(Avm2Value::Null) | Ok(Avm2Value::Undefined) => {}
-                                Ok(_other) => {
-                                    let res = parent_obj.set_property(
-                                        &multiname,
-                                        Avm2Value::Null,
-                                        &mut activation,
-                                    );
-                                    if let Err(e) = res {
-                                        tracing::error!("Failed to set child {} ({:?}) to null on parent obj {:?}: {:?}", name, child, parent_obj, e);
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::error!("Failed to get current value of child {} ({:?}) on parent obj {:?}: {:?}", name, child, parent_obj, e);
-                                }
+                    let mut activation = Avm2Activation::from_nothing(context);
+                    let multiname =
+                        Avm2Multiname::new(activation.avm2().find_public_namespace(), name);
+                    let current_val = parent_obj.get_property(&multiname, &mut activation);
+                    match current_val {
+                        Ok(Avm2Value::Null | Avm2Value::Undefined) => {
+                            // When the `get_property` returns null
+                            // or undefined, FP doesn't attempt to
+                            // set it to `null`. This is observable:
+                            // a setter method won't get called.
+                        }
+                        Ok(_other) => {
+                            let res = parent_obj.set_property(
+                                &multiname,
+                                Avm2Value::Null,
+                                &mut activation,
+                            );
+                            if let Err(err) = res {
+                                Avm2::uncaught_error(
+                                    &mut activation,
+                                    Some(child),
+                                    err,
+                                    &format!("Error setting AVM2 child named \"{}\" to null", name),
+                                );
                             }
+                        }
+                        Err(_) => {
+                            // In FP, errors when accessing the
+                            // original value are completely
+                            // swallowed. They don't make it to
+                            // flashlog or to uncaught error events.
                         }
                     }
                 }
@@ -782,7 +774,7 @@ impl<'gc> ChildContainer<'gc> {
                 .iter()
                 .position(|x| DisplayObject::ptr_eq(*x, prev_child))
             {
-                if !prev_child.placed_by_script() {
+                if !prev_child.placed_by_avm2_script() {
                     self.replace_id(position, child);
                     Some(prev_child)
                 } else {
@@ -810,15 +802,14 @@ impl<'gc> ChildContainer<'gc> {
                     .position(|x| DisplayObject::ptr_eq(*x, above_child))
                 {
                     self.insert_id(position, child);
-                    None
                 } else {
                     self.push_id(child);
-                    None
                 }
             } else {
                 self.push_id(child);
-                None
             }
+
+            None
         }
     }
 
@@ -835,6 +826,11 @@ impl<'gc> ChildContainer<'gc> {
     /// Get a child at a given depth.
     fn get_depth(&self, depth: Depth) -> Option<DisplayObject<'gc>> {
         self.depth_list.get(&depth).copied()
+    }
+
+    /// Checks if there's a child at a given depth.
+    fn has_depth(&self, depth: Depth) -> bool {
+        self.depth_list.contains_key(&depth)
     }
 
     /// Get a child by it's instance/timeline name.
@@ -918,12 +914,12 @@ impl<'gc> ChildContainer<'gc> {
         self.mouse_children = mouse_children;
     }
 
-    pub fn movie(&self) -> Arc<SwfMovie> {
-        self.movie.clone()
+    pub fn is_action_script_3(&self) -> bool {
+        self.is_action_script_3
     }
 
-    pub fn set_movie(&mut self, movie: Arc<SwfMovie>) {
-        self.movie = movie;
+    pub fn set_is_action_script_3(&mut self, is_action_script_3: bool) {
+        self.is_action_script_3 = is_action_script_3;
     }
 
     /// Insert a child at a given render list position.
@@ -1073,11 +1069,10 @@ impl<'gc> ChildContainer<'gc> {
             if mc.has_unload_handler() {
                 return true;
             // otherwise, check for a dynamic unload handler
-            } else {
-                let obj = child.object().coerce_to_object(activation);
-                if obj.has_property(activation, istr!("onUnload")) {
-                    return true;
-                }
+            } else if let Some(obj) = child.object1()
+                && obj.has_property(activation, istr!("onUnload"))
+            {
+                return true;
             }
         }
 

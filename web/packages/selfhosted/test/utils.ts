@@ -1,5 +1,6 @@
 import { expect } from "chai";
 import { Player, Setup } from "ruffle-core";
+import type { ChainablePromiseElement } from "webdriverio";
 
 declare global {
     interface Window {
@@ -9,7 +10,7 @@ declare global {
 
 declare module "ruffle-core/dist/public/player" {
     interface PlayerElement {
-        __ruffle_log__: string;
+        __ruffle_log__: string[];
     }
 }
 
@@ -24,15 +25,14 @@ export async function isRuffleLoaded(browser: WebdriverIO.Browser) {
 
 export async function isRufflePlayerLoaded(
     browser: WebdriverIO.Browser,
-    player: ChainablePromiseElement,
+    player: WebdriverIO.Element,
 ) {
     return (
         (await browser.execute(
             (player) =>
-                // https://github.com/webdriverio/webdriverio/issues/6486
                 // TODO: How can we import ReadyState enum?
-                (player as unknown as Player.PlayerElement).ruffle().readyState,
-            await player,
+                (player as Player.PlayerElement).ruffle().readyState,
+            player,
         )) === 2
     );
 }
@@ -86,65 +86,91 @@ export async function injectRuffle(browser: WebdriverIO.Browser) {
 
 export async function playAndMonitor(
     browser: WebdriverIO.Browser,
-    player: ChainablePromiseElement,
-    expectedOutput: string = "Hello from Flash!\n",
+    player: WebdriverIO.Element,
+    expectedOutput: string[] = ["Hello from Flash!"],
 ) {
     await throwIfError(browser);
-    await waitForPlayerToLoad(browser, await player);
-    await setupAndPlay(browser, await player);
+    await waitForPlayerToLoad(browser, player);
+    await setupAndPlay(browser, player);
 
-    const actualOutput = await getTraceOutput(browser, player);
-    expect(actualOutput).to.eql(expectedOutput);
+    await expectTraceOutput(browser, player, expectedOutput);
 }
 
 export async function setupAndPlay(
     browser: WebdriverIO.Browser,
-    player: ChainablePromiseElement,
+    player: WebdriverIO.Element,
 ) {
-    await browser.execute(
-        (playerElement) => {
-            // https://github.com/webdriverio/webdriverio/issues/6486
-            const player = playerElement as unknown as Player.PlayerElement;
-            player.__ruffle_log__ = "";
-            player.ruffle().traceObserver = (msg) => {
-                player.__ruffle_log__ += msg + "\n";
-            };
-            player.ruffle().resume();
-        },
-        await player,
-    );
+    await browser.execute((playerElement) => {
+        const player = playerElement as Player.PlayerElement;
+        player.__ruffle_log__ = [];
+        player.ruffle().traceObserver = (msg) => {
+            player.__ruffle_log__.push(msg);
+            console.log(`[trace] ${msg}`);
+        };
+        player.ruffle().resume();
+    }, player);
 }
 
 export async function getTraceOutput(
     browser: WebdriverIO.Browser,
-    player: ChainablePromiseElement,
-) {
-    // Await any trace output
+    player: WebdriverIO.Element,
+    messageCount: number = 1,
+): Promise<string[]> {
+    // Await trace output
     await browser.waitUntil(
         async () => {
-            return (
-                (await browser.execute(
-                    (player) => {
-                        // https://github.com/webdriverio/webdriverio/issues/6486
-                        return (player as unknown as Player.PlayerElement)
-                            .__ruffle_log__;
-                    },
-                    await player,
-                )) !== ""
-            );
+            const log = await browser.execute((player) => {
+                return (player as Player.PlayerElement).__ruffle_log__;
+            }, player);
+            return log.length >= messageCount;
         },
         {
-            timeoutMsg: "Expected Ruffle to trace a message",
+            timeoutMsg: `Expected Ruffle to trace ${messageCount} messages`,
         },
     );
 
-    // Get the output, and replace it with an empty string for any future test
-    return await browser.execute((playerElement) => {
-        // https://github.com/webdriverio/webdriverio/issues/6486
-        const player = playerElement as unknown as Player.PlayerElement;
-        const log = player.__ruffle_log__;
-        player.__ruffle_log__ = "";
-        return log;
+    // Get the output
+    return await browser.execute(
+        (playerElement, messageCount) => {
+            const player = playerElement as Player.PlayerElement;
+            const m = messageCount as unknown as number;
+            return player.__ruffle_log__.splice(0, m);
+        },
+        player,
+        messageCount,
+    );
+}
+
+export async function expectTraceOutput(
+    browser: WebdriverIO.Browser,
+    player: WebdriverIO.Element,
+    messages: string[],
+) {
+    expect(
+        await getTraceOutput(browser, player, messages.length),
+    ).to.deep.equal(messages);
+}
+
+export async function clearTraceOutput(
+    browser: WebdriverIO.Browser,
+    player: WebdriverIO.Element,
+) {
+    await browser.execute((playerElement) => {
+        const player = playerElement as Player.PlayerElement;
+        player.__ruffle_log__ = [];
+    }, player);
+}
+
+export async function assertNoMoreTraceOutput(
+    browser: WebdriverIO.Browser,
+    player: WebdriverIO.Element,
+) {
+    await browser.execute((playerElement) => {
+        const player = playerElement as Player.PlayerElement;
+        if (player.__ruffle_log__.length > 0) {
+            const log = player.__ruffle_log__.join("\n");
+            throw new Error(`Unexpected trace:\n${log}`);
+        }
     }, player);
 }
 
@@ -155,7 +181,7 @@ export async function injectRuffleAndWait(browser: WebdriverIO.Browser) {
 
 export async function waitForPlayerToLoad(
     browser: WebdriverIO.Browser,
-    player: ChainablePromiseElement,
+    player: WebdriverIO.Element,
 ) {
     await browser.waitUntil(
         async () => await isRufflePlayerLoaded(browser, player),
@@ -171,39 +197,80 @@ export async function openTest(
     browser: WebdriverIO.Browser,
     directory: string,
     filename: string = "index.html",
-) {
-    await browser.url(`http://localhost:4567/test/${directory}/${filename}`);
+): Promise<WebdriverIO.BrowsingContext> {
+    return await browser.url(
+        `http://localhost:4567/test/${directory}/${filename}`,
+    );
+}
+
+/**
+ * Returns the browsing context of the frame on `page` matching `selector`.
+ *
+ * WebDriver Classic sessions (e.g. Safari on BrowserStack) have no separate
+ * browsing context per frame, so there the whole session is switched into the
+ * frame instead, and `page` is returned standing for it. Use `getTopDocument`
+ * to get back to the top-level document in a way that works for both.
+ */
+export async function getFrame(
+    browser: WebdriverIO.Browser,
+    page: WebdriverIO.BrowsingContext,
+    selector: string,
+): Promise<WebdriverIO.BrowsingContext> {
+    if (browser.isBidi) {
+        return await page.frame({ selector });
+    }
+    await browser.switchFrame(null);
+    await browser.switchFrame(await browser.$(selector));
+    return page;
+}
+
+/**
+ * Returns the inner HTML of `element`, without its shadow DOM.
+ *
+ * This is used instead of `getHTML({ pierceShadowRoot: false })`, which in
+ * WebdriverIO 10 always runs in the top-level document, so it fails for
+ * elements inside a frame.
+ */
+export async function getInnerHTML(
+    element: ChainablePromiseElement,
+): Promise<string> {
+    const resolved = await element.getElement();
+    return await resolved.execute((el) => el.innerHTML);
+}
+
+/** Returns `page`, switching a WebDriver Classic session back to it first. */
+export async function getTopDocument(
+    browser: WebdriverIO.Browser,
+    page: WebdriverIO.BrowsingContext,
+): Promise<WebdriverIO.BrowsingContext> {
+    if (!browser.isBidi) {
+        await browser.switchFrame(null);
+    }
+    return page;
 }
 
 /** Test set-up for JS API testing. */
 export function loadJsAPI(swf?: string) {
-    let player = null;
-
     before("Loads the test", async () => {
         await browser.url("http://localhost:4567/test_assets/js_api.html");
 
         await injectRuffleAndWait(browser);
 
-        player = (await browser.execute(() => {
+        await browser.execute(() => {
             const ruffle = (window.RufflePlayer as Setup.PublicAPI).newest();
             const player = ruffle!.createPlayer();
+            player.id = "ruffle-player";
             const container = document.getElementById("test-container");
             container!.appendChild(player);
-            return player;
-            // https://github.com/webdriverio/webdriverio/issues/6486
-        })) as unknown as WebdriverIO.Element;
+        });
+
+        const player = await $("#ruffle-player").getElement();
 
         if (swf) {
-            await browser.execute(
-                async (player, swf) => {
-                    // https://github.com/webdriverio/webdriverio/issues/6486
-                    await (player as unknown as Player.PlayerElement)
-                        .ruffle()
-                        .load(swf);
-                },
-                player,
-                swf,
-            );
+            await browser.execute(async (swf) => {
+                const player = document.getElementById("ruffle-player");
+                await (player as Player.PlayerElement).ruffle().load(swf);
+            }, swf);
             await playAndMonitor(browser, player);
         }
     });
@@ -211,23 +278,20 @@ export function loadJsAPI(swf?: string) {
 
 export async function closeAllModals(
     browser: WebdriverIO.Browser,
-    player: ChainablePromiseElement,
+    player: WebdriverIO.Element,
 ) {
-    await browser.execute(
-        (modals) => {
-            for (const modal of modals) {
-                const m = modal as unknown as HTMLElement;
-                const cl = m.querySelector(".close-modal")! as HTMLElement;
-                cl.click();
-            }
-        },
-        await player.$$(".modal:not(.hidden)"),
-    );
+    const modals = Array.from(await player.$$(".modal:not(.hidden)"));
+    await browser.execute((modals) => {
+        for (const m of modals) {
+            const cl = m.querySelector(".close-modal")! as HTMLElement;
+            cl.click();
+        }
+    }, modals);
 }
 
 export async function hideHardwareAccelerationModal(
     browser: WebdriverIO.Browser,
-    player: ChainablePromiseElement,
+    player: WebdriverIO.Element,
 ) {
     // Trigger it if not triggered yet
     await player.moveTo();

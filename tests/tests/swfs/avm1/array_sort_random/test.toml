@@ -1,2 +1,7 @@
-num_frames = 1
-known_failure = true
+num_ticks = 1
+
+[[compilers]]
+type = "Rascal"
+target = "test.swf"
+classes = ["Test"]
+swf_version = 7

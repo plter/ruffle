@@ -26,17 +26,38 @@
     "settings_log_level_info": {
         "message": "信息"
     },
+    "settings_log_level_debug": {
+        "message": "调试"
+    },
+    "settings_log_level_trace": {
+        "message": "跟踪"
+    },
     "settings_max_execution_duration": {
         "message": "允许的 ActionScript 执行时间上限(秒)"
     },
     "settings_player_version": {
         "message": "要模拟的 Flash 播放器版本号 (范围 1-32)"
     },
+    "settings_background_execution_mode": {
+        "message": "后台运行"
+    },
+    "settings_background_execution_mode_none": {
+        "message": "暂停"
+    },
+    "settings_background_execution_mode_main_thread": {
+        "message": "在主线程运行"
+    },
     "settings_preferred_renderer": {
         "message": "首选渲染器"
     },
     "settings_preferred_renderer_auto": {
         "message": "自动"
+    },
+    "settings_device_font_renderer": {
+        "message": "设备字体渲染器"
+    },
+    "device_font_renderer_embedded": {
+        "message": "内置的"
     },
     "settings_advanced_options": {
         "message": "高级选项"

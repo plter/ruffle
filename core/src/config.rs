@@ -1,3 +1,4 @@
+use std::fmt;
 use std::str::FromStr;
 
 /// Controls whether the content is letterboxed or pillarboxed when the
@@ -26,6 +27,16 @@ pub enum Letterbox {
     On,
 }
 
+impl fmt::Display for Letterbox {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Letterbox::Off => "off",
+            Letterbox::Fullscreen => "fullscreen",
+            Letterbox::On => "on",
+        })
+    }
+}
+
 pub struct ParseEnumError;
 
 impl FromStr for Letterbox {
@@ -43,7 +54,6 @@ impl FromStr for Letterbox {
 }
 
 /// The networking API access mode of the Ruffle player.
-/// This setting is only used on web.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum NetworkingAccessMode {

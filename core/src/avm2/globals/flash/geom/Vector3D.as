@@ -1,10 +1,9 @@
 package flash.geom {
     public class Vector3D {
-
         // `describeType` returns these in this weird order
-        public static const Z_AXIS : Vector3D = new Vector3D(0, 0, 1);
-        public static const X_AXIS : Vector3D = new Vector3D(1, 0, 0);
-        public static const Y_AXIS : Vector3D = new Vector3D(0, 1, 0);
+        public static const Z_AXIS:Vector3D = new Vector3D(0, 0, 1);
+        public static const X_AXIS:Vector3D = new Vector3D(1, 0, 0);
+        public static const Y_AXIS:Vector3D = new Vector3D(0, 1, 0);
 
         public static function angleBetween(a:Vector3D, b:Vector3D):Number {
             return Math.acos(a.dotProduct(b) / (a.length * b.length));
@@ -21,9 +20,16 @@ package flash.geom {
             this.w = w;
         }
 
+        [Ruffle(NativeAccessible)]
         public var w:Number;
+
+        [Ruffle(NativeAccessible)]
         public var x:Number;
+
+        [Ruffle(NativeAccessible)]
         public var y:Number;
+
+        [Ruffle(NativeAccessible)]
         public var z:Number;
 
         public function get length():Number {
@@ -81,15 +87,17 @@ package flash.geom {
         public function nearEquals(toCompare:Vector3D, tolerance:Number, allFour:Boolean = false):Boolean {
             // Looks like there is a Flash Player bug here:
             // With allFour=true, this.w is ignored, only toCompare.w is compared
-            // with tolerance ... I think they forgot to do the subtraction there.
+            // with tolerance. Moreover, when all previous conditions pass,
+            // this.w is updated to toCompare.w, suggesting that assignment was
+            // used instead of subtraction.
             return (Math.abs(this.x - toCompare.x) < tolerance)
                 && (Math.abs(this.y - toCompare.y) < tolerance)
                 && (Math.abs(this.z - toCompare.z) < tolerance)
-                && (!allFour || Math.abs(toCompare.w) < tolerance); // FP BUG
+                && (!allFour || Math.abs(this.w = toCompare.w) < tolerance); // FP BUG
         }
 
         [API("674")]
-        public function setTo(xa:Number, ya:Number, za: Number):void {
+        public function setTo(xa:Number, ya:Number, za:Number):void {
             this.x = xa;
             this.y = ya;
             this.z = za;
@@ -118,19 +126,17 @@ package flash.geom {
         }
 
         public function normalize():Number {
-            var len : Number = this.length;
+            var len:Number = this.length;
 
             if (len == 0) {
                 this.x = 0;
                 this.y = 0;
                 this.z = 0;
-            }
-            else if (len > 0) {
+            } else if (len > 0) {
                 this.x /= len;
                 this.y /= len;
                 this.z /= len;
-            }
-            else { // if len (so any of the components) is NaN or undefined
+            } else { // if len (so any of the components) is NaN or undefined
                 this.x = NaN;
                 this.y = NaN;
                 this.z = NaN;
@@ -148,7 +154,9 @@ package flash.geom {
                 this.y * a.z - this.z * a.y,
                 this.z * a.x - this.x * a.z,
                 this.x * a.y - this.y * a.x,
-                1); // for whatever reason w is always set to 1
+                // for whatever reason w is always set to 1
+                1
+            );
         }
     }
 }

@@ -1,6 +1,4 @@
-use image::{EncodableLayout, ImageBuffer, ImageFormat, Pixel, PixelWithColorType};
-use std::io::{Cursor, Read, Write};
-use std::ops::Deref;
+use std::io::{Read, Write};
 use vfs::{VfsError, VfsPath};
 
 pub fn read_bytes(path: &VfsPath) -> Result<Vec<u8>, VfsError> {
@@ -14,18 +12,42 @@ pub fn write_bytes(path: &VfsPath, data: &[u8]) -> Result<(), VfsError> {
     Ok(())
 }
 
-pub fn write_image<P, Container>(
+/// Write `data` to `path`. If `verify` is true, return an error in case `path`
+/// changed.
+pub fn write_bytes_and_verify_if_changed(
     path: &VfsPath,
-    image: &ImageBuffer<P, Container>,
-    format: ImageFormat,
-) -> anyhow::Result<()>
-where
-    P: Pixel + PixelWithColorType,
-    [P::Subpixel]: EncodableLayout,
-    Container: Deref<Target = [P::Subpixel]>,
-{
-    let mut buffer = vec![];
-    image.write_to(&mut Cursor::new(&mut buffer), format)?;
-    write_bytes(path, &buffer)?;
-    Ok(())
+    data: &[u8],
+    verify: bool,
+) -> anyhow::Result<()> {
+    use crate::util::{read_bytes, write_bytes};
+    use sha2::Digest as _;
+    use sha2::Sha256;
+
+    if verify {
+        if !path.is_file()? {
+            write_bytes(path, data)?;
+            return Err(anyhow::anyhow!(
+                "Output file '{}' does not exist or is not a file",
+                path.as_str()
+            ));
+        }
+
+        let mut existing_hash = Sha256::new();
+        existing_hash.update(read_bytes(path)?);
+
+        let mut new_hash = Sha256::new();
+        new_hash.update(data);
+
+        if existing_hash.finalize() != new_hash.finalize() {
+            write_bytes(path, data)?;
+            Err(anyhow::anyhow!(
+                "Output file '{}' has changed during compilation",
+                path.as_str()
+            ))
+        } else {
+            Ok(())
+        }
+    } else {
+        Ok(write_bytes(path, data)?)
+    }
 }

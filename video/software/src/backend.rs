@@ -1,10 +1,10 @@
 use crate::decoder::VideoDecoder;
 use ruffle_render::backend::RenderBackend;
 use ruffle_render::bitmap::{BitmapHandle, BitmapInfo, PixelRegion};
+use ruffle_video::VideoStreamHandle;
 use ruffle_video::backend::VideoBackend;
 use ruffle_video::error::Error;
 use ruffle_video::frame::{EncodedFrame, FrameDependency};
-use ruffle_video::VideoStreamHandle;
 use slotmap::SlotMap;
 use swf::{VideoCodec, VideoDeblocking};
 
@@ -86,23 +86,27 @@ impl VideoBackend for SoftwareVideoBackend {
             .get_mut(stream)
             .ok_or(Error::VideoStreamIsNotRegistered)?;
 
-        let frame = stream.decoder.decode_frame(encoded_frame)?;
+        stream.decoder.decode_frame(encoded_frame, |frame| {
+            let width = frame.width();
+            let height = frame.height();
 
-        let w = frame.width();
-        let h = frame.height();
+            let handle = if let Some(bitmap) = stream.bitmap.clone() {
+                renderer.update_texture(
+                    &bitmap,
+                    frame,
+                    PixelRegion::for_whole_size(width, height),
+                )?;
+                bitmap
+            } else {
+                renderer.register_bitmap(frame)?
+            };
+            stream.bitmap = Some(handle.clone());
 
-        let handle = if let Some(bitmap) = stream.bitmap.clone() {
-            renderer.update_texture(&bitmap, frame, PixelRegion::for_whole_size(w, h))?;
-            bitmap
-        } else {
-            renderer.register_bitmap(frame)?
-        };
-        stream.bitmap = Some(handle.clone());
-
-        Ok(BitmapInfo {
-            handle,
-            width: w as u16,
-            height: h as u16,
+            Ok(BitmapInfo {
+                handle,
+                width,
+                height,
+            })
         })
     }
 }

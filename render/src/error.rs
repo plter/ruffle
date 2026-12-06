@@ -9,17 +9,22 @@ pub enum Error {
     #[error("Bitmap texture is larger than the rendering device supports")]
     TooLarge,
 
-    #[error("Bitmap texture has a size of 0 and is invalid")]
-    InvalidSize,
-
     #[error("Unknown bitmap format")]
     UnknownType,
 
-    #[error("Invalid ZLIB compression")]
-    InvalidZlibCompression,
+    #[error("Invalid ZLIB compression: {0}")]
+    InvalidZlibCompression(std::io::Error),
 
     #[error("Invalid JPEG")]
-    InvalidJpeg(#[from] jpeg_decoder::Error),
+    InvalidJpeg(#[from] zune_jpeg::errors::DecodeErrors),
+
+    #[cfg(feature = "jpegxr")]
+    #[error("Invalid JPEG-XR: {0}")]
+    InvalidJpegXr(#[from] jpegxr::JXRError),
+
+    #[cfg(feature = "jpegxr")]
+    #[error("Error decoding TIFF from JPEG-XR: {0}")]
+    MalformedTiffFromJpegXr(#[from] image::ImageError),
 
     #[error("Invalid PNG")]
     InvalidPng(#[from] png::DecodingError),
@@ -29,9 +34,6 @@ pub enum Error {
 
     #[error("Empty GIF")]
     EmptyGif,
-
-    #[error("Unsupported DefineBitsLossless{0} format {1:?}")]
-    UnsupportedLosslessFormat(u8, swf::BitmapFormat),
 
     #[cfg(feature = "web")]
     #[error("Javascript error")]

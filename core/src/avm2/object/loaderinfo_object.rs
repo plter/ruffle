@@ -2,23 +2,20 @@
 
 use crate::avm2::activation::Activation;
 use crate::avm2::object::script_object::ScriptObjectData;
-use crate::avm2::object::{EventObject, Object, ObjectPtr, StageObject, TObject};
-use crate::avm2::{Avm2, Error, Value};
+use crate::avm2::object::{EventObject, Object, StageObject, TObject};
+use crate::avm2::{Avm2, Error};
 use crate::context::UpdateContext;
-use crate::display_object::{DisplayObject, TDisplayObject};
+use crate::display_object::{DisplayObject, TDisplayObject, TDisplayObjectContainer};
 use crate::loader::ContentType;
-use crate::tag_utils::SwfMovie;
+use crate::tag_utils::{SwfMovie, SwfMovieData};
 use core::fmt;
 use gc_arena::barrier::unlock;
-use gc_arena::{
-    lock::{Lock, RefLock},
-    Collect, Gc, GcWeak, Mutation,
-};
-use std::cell::{Cell, Ref};
-use std::sync::Arc;
+use gc_arena::{Collect, Gc, GcWeak, Mutation, lock::Lock};
+use ruffle_common::utils::HasPrefixField;
+use std::cell::Cell;
 
 /// Represents a thing which can be loaded by a loader.
-#[derive(Collect, Clone)]
+#[derive(Clone, Collect, Copy)]
 #[collect(no_drop)]
 pub enum LoaderStream<'gc> {
     /// An SWF movie that has not yet loaded.
@@ -35,19 +32,19 @@ pub enum LoaderStream<'gc> {
     /// The `bool` parameter indicates if this is the `Stage`'s loader info;
     /// this is because certain `Stage` properties are accessible even when the
     /// associated movie is not yet loaded.
-    NotYetLoaded(Arc<SwfMovie>, Option<DisplayObject<'gc>>, bool),
+    NotYetLoaded(SwfMovie<'gc>, Option<DisplayObject<'gc>>, bool),
 
     /// A loaded SWF movie.
     ///
     /// The associated `DisplayObject` is the root movieclip.
-    Swf(Arc<SwfMovie>, DisplayObject<'gc>),
+    Swf(SwfMovie<'gc>, DisplayObject<'gc>),
 }
 
-impl LoaderStream<'_> {
-    pub fn movie(&self) -> &Arc<SwfMovie> {
+impl<'gc> LoaderStream<'gc> {
+    pub fn movie(&self) -> SwfMovie<'gc> {
         match self {
-            LoaderStream::NotYetLoaded(movie, _, _) => movie,
-            LoaderStream::Swf(movie, _) => movie,
+            LoaderStream::NotYetLoaded(movie, _, _) => *movie,
+            LoaderStream::Swf(movie, _) => *movie,
         }
     }
 }
@@ -70,7 +67,7 @@ impl fmt::Debug for LoaderInfoObject<'_> {
     }
 }
 
-#[derive(Collect, Clone)]
+#[derive(Collect, Clone, HasPrefixField)]
 #[collect(no_drop)]
 #[repr(C, align(8))]
 pub struct LoaderInfoObjectData<'gc> {
@@ -78,9 +75,9 @@ pub struct LoaderInfoObjectData<'gc> {
     base: ScriptObjectData<'gc>,
 
     /// The loaded stream that this gets its info from.
-    loaded_stream: RefLock<LoaderStream<'gc>>,
+    loaded_stream: Lock<LoaderStream<'gc>>,
 
-    loader: Option<Object<'gc>>,
+    loader: Option<StageObject<'gc>>,
 
     /// Whether or not we've fired our 'init' event
     init_event_fired: Cell<bool>,
@@ -95,8 +92,6 @@ pub struct LoaderInfoObjectData<'gc> {
 
     uncaught_error_events: Object<'gc>,
 
-    cached_avm1movie: Lock<Option<Object<'gc>>>,
-
     content_type: Cell<ContentType>,
 
     expose_content: Cell<bool>,
@@ -104,79 +99,26 @@ pub struct LoaderInfoObjectData<'gc> {
     errored: Cell<bool>,
 }
 
-const _: () = assert!(std::mem::offset_of!(LoaderInfoObjectData, base) == 0);
-const _: () = assert!(
-    std::mem::align_of::<LoaderInfoObjectData>() == std::mem::align_of::<ScriptObjectData>()
-);
-
 impl<'gc> LoaderInfoObject<'gc> {
-    /// Box a movie into a loader info object.
-    pub fn from_movie(
-        activation: &mut Activation<'_, 'gc>,
-        movie: Arc<SwfMovie>,
-        root: DisplayObject<'gc>,
-        loader: Option<Object<'gc>>,
-    ) -> Result<Object<'gc>, Error<'gc>> {
-        let class = activation.avm2().classes().loaderinfo;
-        let base = ScriptObjectData::new(class);
-        let loaded_stream = LoaderStream::Swf(movie, root);
-
-        let this: Object<'gc> = LoaderInfoObject(Gc::new(
-            activation.gc(),
-            LoaderInfoObjectData {
-                base,
-                loaded_stream: RefLock::new(loaded_stream),
-                loader,
-                init_event_fired: Cell::new(false),
-                complete_event_fired: Cell::new(false),
-                shared_events: activation
-                    .context
-                    .avm2
-                    .classes()
-                    .eventdispatcher
-                    .construct(activation, &[])?
-                    .as_object()
-                    .unwrap(),
-                uncaught_error_events: activation
-                    .context
-                    .avm2
-                    .classes()
-                    .uncaughterrorevents
-                    .construct(activation, &[])?
-                    .as_object()
-                    .unwrap(),
-                cached_avm1movie: Lock::new(None),
-                content_type: Cell::new(ContentType::Swf),
-                expose_content: Cell::new(false),
-                errored: Cell::new(false),
-            },
-        ))
-        .into();
-
-        class.call_init(this.into(), &[], activation)?;
-
-        Ok(this)
-    }
-
     /// Create a loader info object that has not yet been loaded.
     ///
     /// Use `None` as the root clip to indicate that this is the stage's loader
     /// info.
     pub fn not_yet_loaded(
         activation: &mut Activation<'_, 'gc>,
-        movie: Arc<SwfMovie>,
-        loader: Option<Object<'gc>>,
+        movie: SwfMovie<'gc>,
+        loader: Option<StageObject<'gc>>,
         root_clip: Option<DisplayObject<'gc>>,
         is_stage: bool,
-    ) -> Result<Object<'gc>, Error<'gc>> {
+    ) -> Result<Self, Error<'gc>> {
         let class = activation.avm2().classes().loaderinfo;
         let base = ScriptObjectData::new(class);
 
-        let this: Object<'gc> = LoaderInfoObject(Gc::new(
+        let object = LoaderInfoObject(Gc::new(
             activation.gc(),
             LoaderInfoObjectData {
                 base,
-                loaded_stream: RefLock::new(LoaderStream::NotYetLoaded(movie, root_clip, is_stage)),
+                loaded_stream: Lock::new(LoaderStream::NotYetLoaded(movie, root_clip, is_stage)),
                 loader,
                 init_event_fired: Cell::new(false),
                 complete_event_fired: Cell::new(false),
@@ -196,35 +138,31 @@ impl<'gc> LoaderInfoObject<'gc> {
                     .construct(activation, &[])?
                     .as_object()
                     .unwrap(),
-                cached_avm1movie: Lock::new(None),
                 content_type: Cell::new(ContentType::Unknown),
                 expose_content: Cell::new(false),
                 errored: Cell::new(false),
             },
-        ))
-        .into();
+        ));
 
-        class.call_init(this.into(), &[], activation)?;
-
-        Ok(this)
+        Ok(object)
     }
 
-    pub fn loader(&self) -> Option<Object<'gc>> {
+    pub fn loader(self) -> Option<StageObject<'gc>> {
         self.0.loader
     }
 
-    pub fn shared_events(&self) -> Object<'gc> {
+    pub fn shared_events(self) -> Object<'gc> {
         self.0.shared_events
     }
 
-    pub fn uncaught_error_events(&self) -> Object<'gc> {
+    pub fn uncaught_error_events(self) -> Object<'gc> {
         self.0.uncaught_error_events
     }
 
     /// Gets the `ContentType`, 'hiding' it by returning `ContentType::Unknown`
     /// if we haven't yet fired the 'init' event. The real ContentType first becomes
     /// visible to ActionScript in the 'init' event.
-    pub fn content_type_hide_before_init(&self) -> ContentType {
+    pub fn content_type_hide_before_init(self) -> ContentType {
         if self.0.init_event_fired.get() {
             self.0.content_type.get()
         } else {
@@ -232,19 +170,19 @@ impl<'gc> LoaderInfoObject<'gc> {
         }
     }
 
-    pub fn set_errored(&self, val: bool) {
+    pub fn set_errored(self, val: bool) {
         self.0.errored.set(val);
     }
 
-    pub fn errored(&self) -> bool {
+    pub fn errored(self) -> bool {
         self.0.errored.get()
     }
 
-    pub fn init_event_fired(&self) -> bool {
+    pub fn init_event_fired(self) -> bool {
         self.0.init_event_fired.get()
     }
 
-    pub fn reset_init_and_complete_events(&self) {
+    pub fn reset_init_and_complete_events(self) {
         self.0.init_event_fired.set(false);
         self.0.complete_event_fired.set(false);
     }
@@ -253,7 +191,7 @@ impl<'gc> LoaderInfoObject<'gc> {
     /// Returns `true` if both events have been fired (either as a result of
     /// this call, or due to a previous call).
     pub fn fire_init_and_complete_events(
-        &self,
+        self,
         context: &mut UpdateContext<'gc>,
         status: u16,
         redirected: bool,
@@ -265,34 +203,55 @@ impl<'gc> LoaderInfoObject<'gc> {
             // TODO - 'init' should be fired earlier during the download.
             // Right now, we fire it when downloading is fully completed.
             let init_evt = EventObject::bare_default_event(context, "init");
-            Avm2::dispatch_event(context, init_evt, (*self).into());
+            Avm2::dispatch_event(context, init_evt, self.into());
         }
 
         if !self.0.complete_event_fired.get() {
             // NOTE: We have to check load progress here because this function
             // is called unconditionally at the end of every frame.
-            let (should_complete, from_url) = match &*self.0.loaded_stream.borrow() {
-                LoaderStream::Swf(ref movie, root) => (
+            let (should_complete, from_bytes) = match self.0.loaded_stream.get() {
+                LoaderStream::Swf(movie, root) => (
                     root.as_movie_clip()
                         .map(|mc| mc.loaded_bytes() as i32 >= mc.total_bytes())
                         .unwrap_or(true),
-                    movie.loader_url().is_some(),
+                    movie.is_from_bytes(),
                 ),
                 _ => (false, false),
             };
 
             if should_complete {
+                // Set first: a goto in any of the handlers below runs a nested frame,
+                // which calls us again and would fire these events a second time.
+                self.0.complete_event_fired.set(true);
+
                 let mut activation = Activation::from_nothing(context);
-                if from_url {
+
+                // The root movie's final 'progress' event, which Flash fires between
+                // 'init' and 'complete'. `Player::preload` leaves it to us: the root
+                // movie usually finishes preloading before its first frame runs, so
+                // a preloader that starts listening there would never see 100%.
+                if self.0.loader.is_none()
+                    && let LoaderStream::Swf(movie, _) = self.0.loaded_stream.get()
+                {
+                    let total_len = movie.compressed_len();
+                    let progress_evt = EventObject::progress_event(
+                        &mut activation,
+                        "progress",
+                        total_len,
+                        total_len,
+                    );
+                    Avm2::dispatch_event(activation.context, progress_evt, self.into());
+                }
+
+                if !from_bytes {
                     let http_status_evt =
                         EventObject::http_status_event(&mut activation, status, redirected);
 
-                    Avm2::dispatch_event(context, http_status_evt, (*self).into());
+                    Avm2::dispatch_event(context, http_status_evt, self.into());
                 }
 
-                self.0.complete_event_fired.set(true);
                 let complete_evt = EventObject::bare_default_event(context, "complete");
-                Avm2::dispatch_event(context, complete_evt, (*self).into());
+                Avm2::dispatch_event(context, complete_evt, self.into());
                 return true;
             }
             return false;
@@ -301,94 +260,65 @@ impl<'gc> LoaderInfoObject<'gc> {
     }
 
     /// Unwrap this object's loader stream
-    pub fn loader_stream(&self) -> Ref<LoaderStream<'gc>> {
-        self.0.loaded_stream.borrow()
+    pub fn loader_stream(self) -> LoaderStream<'gc> {
+        self.0.loaded_stream.get()
     }
 
-    pub fn expose_content(&self) -> bool {
+    pub fn expose_content(self) -> bool {
         self.0.expose_content.get()
     }
 
     /// Makes the 'content' visible to ActionScript.
     /// This is used by certain special loaders (the stage and root movie),
     /// which expose the loaded content before the 'init' event is fired.
-    pub fn set_expose_content(&self) {
+    pub fn set_expose_content(self) {
         self.0.expose_content.set(true);
     }
 
     pub fn set_loader_stream(&self, stream: LoaderStream<'gc>, mc: &Mutation<'gc>) {
-        *unlock!(Gc::write(mc, self.0), LoaderInfoObjectData, loaded_stream).borrow_mut() = stream;
+        unlock!(Gc::write(mc, self.0), LoaderInfoObjectData, loaded_stream).set(stream);
     }
 
-    pub fn set_content_type(&self, content_type: ContentType) {
+    pub fn set_content_type(self, content_type: ContentType) {
         self.0.content_type.set(content_type);
     }
 
-    /// Returns the AVM1Movie corresponding to the loaded movie- if
-    /// it doesn't exist yet, creates it.
-    pub fn get_or_init_avm1movie(
-        &self,
-        activation: &mut Activation<'_, 'gc>,
-        obj: DisplayObject<'gc>,
-    ) -> Object<'gc> {
-        let cached_avm1movie = self.0.cached_avm1movie.get();
-        if cached_avm1movie.is_none() {
-            let class_object = activation.avm2().classes().avm1movie;
-            let object = StageObject::for_display_object(activation, obj, class_object)
-                .expect("for_display_object cannot return Err");
+    pub fn unload(self, context: &mut UpdateContext<'gc>) {
+        let mut loader = self
+            .0
+            .loader
+            .expect("LoaderInfo must have been created by Loader")
+            .display_object()
+            .as_container()
+            .unwrap();
 
-            class_object
-                .call_init(object.into(), &[], activation)
-                .expect("Native init should succeed");
+        let content = loader.child_by_index(0);
 
-            unlock!(
-                Gc::write(activation.gc(), self.0),
-                LoaderInfoObjectData,
-                cached_avm1movie
-            )
-            .set(Some(object.into()));
+        if content.is_some() {
+            let unload_evt = EventObject::bare_default_event(context, "unload");
+            Avm2::dispatch_event(context, unload_evt, self.into());
         }
 
-        self.0.cached_avm1movie.get().unwrap()
-    }
-
-    pub fn unload(&self, activation: &mut Activation<'_, 'gc>) {
         // Reset properties
-        let empty_swf = Arc::new(SwfMovie::empty(activation.context.swf.version()));
+        let movie = &context.root_swf;
+        let empty_swf = SwfMovie::new(
+            context.gc(),
+            SwfMovieData::empty(movie.version(), Some(movie.url().into())),
+        );
         let loader_stream = LoaderStream::NotYetLoaded(empty_swf, None, false);
-        self.set_loader_stream(loader_stream, activation.gc());
+        self.set_loader_stream(loader_stream, context.gc());
         self.set_errored(false);
         self.reset_init_and_complete_events();
 
-        let loader = self
-            .0
-            .loader
-            .expect("LoaderInfo must have been created by Loader");
-
-        // Remove the Loader's content element, and ignore the resulting
-        // error if the loader hadn't loaded it.
-        let _ = crate::avm2::globals::flash::display::display_object_container::remove_child_at(
-            activation,
-            Value::Object(loader),
-            &[0.into()],
-        );
+        // Remove the Loader's content element if it exists.
+        if let Some(child) = content {
+            loader.remove_child(context, child);
+        }
     }
 }
 
 impl<'gc> TObject<'gc> for LoaderInfoObject<'gc> {
     fn gc_base(&self) -> Gc<'gc, ScriptObjectData<'gc>> {
-        // SAFETY: Object data is repr(C), and a compile-time assert ensures
-        // that the ScriptObjectData stays at offset 0 of the struct- so the
-        // layouts are compatible
-
-        unsafe { Gc::cast(self.0) }
-    }
-
-    fn as_ptr(&self) -> *const ObjectPtr {
-        Gc::as_ptr(self.0) as *const ObjectPtr
-    }
-
-    fn as_loader_info_object(&self) -> Option<&LoaderInfoObject<'gc>> {
-        Some(self)
+        HasPrefixField::as_prefix_gc(self.0)
     }
 }

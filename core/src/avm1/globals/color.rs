@@ -6,22 +6,31 @@
 use crate::avm1::activation::Activation;
 use crate::avm1::error::Error;
 use crate::avm1::property::Attribute;
-use crate::avm1::property_decl::{define_properties_on, Declaration};
+use crate::avm1::property_decl::{DeclContext, PropertyOrder, StaticDeclarations, SystemClass};
 use crate::avm1::{Object, Value};
 use crate::display_object::{DisplayObject, TDisplayObject};
-use crate::string::{AvmString, StringContext};
+use crate::string::AvmString;
 
 use ruffle_macros::istr;
 use swf::Fixed8;
 
-const PROTO_DECLS: &[Declaration] = declare_properties! {
-    "getRGB" => method(get_rgb; DONT_ENUM | DONT_DELETE | READ_ONLY);
-    "getTransform" => method(get_transform; DONT_ENUM | DONT_DELETE | READ_ONLY);
+const PROTO_DECLS: StaticDeclarations = declare_static_properties! {
     "setRGB" => method(set_rgb; DONT_ENUM | DONT_DELETE | READ_ONLY);
     "setTransform" => method(set_transform; DONT_ENUM | DONT_DELETE | READ_ONLY);
+    "getRGB" => method(get_rgb; DONT_ENUM | DONT_DELETE | READ_ONLY);
+    "getTransform" => method(get_transform; DONT_ENUM | DONT_DELETE | READ_ONLY);
 };
 
-pub fn constructor<'gc>(
+pub fn create_class<'gc>(
+    context: &mut DeclContext<'_, 'gc>,
+    super_proto: Object<'gc>,
+) -> SystemClass<'gc> {
+    let class = context.class(constructor, super_proto, PropertyOrder::PrototypeLast);
+    context.define_properties_on(class.proto, PROTO_DECLS(context));
+    class
+}
+
+fn constructor<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Object<'gc>,
     args: &[Value<'gc>],
@@ -36,16 +45,6 @@ pub fn constructor<'gc>(
         Attribute::DONT_DELETE | Attribute::READ_ONLY | Attribute::DONT_ENUM,
     );
     Ok(Value::Undefined)
-}
-
-pub fn create_proto<'gc>(
-    context: &mut StringContext<'gc>,
-    proto: Object<'gc>,
-    fn_proto: Object<'gc>,
-) -> Object<'gc> {
-    let object = Object::new(context, Some(proto));
-    define_properties_on(PROTO_DECLS, context, object, fn_proto);
-    object
 }
 
 /// Gets the target display object of this color transform.
@@ -93,32 +92,32 @@ fn get_transform<'gc>(
         let color_transform = base.color_transform();
         let out = Object::new(
             &activation.context.strings,
-            Some(activation.context.avm1.prototypes().object),
+            Some(activation.prototypes().object),
         );
         out.set(
             istr!("ra"),
-            (color_transform.r_multiply.to_f64() * 100.0).into(),
+            color_transform.r_multiply.to_f64() * 100.0,
             activation,
         )?;
         out.set(
             istr!("ga"),
-            (color_transform.g_multiply.to_f64() * 100.0).into(),
+            color_transform.g_multiply.to_f64() * 100.0,
             activation,
         )?;
         out.set(
             istr!("ba"),
-            (color_transform.b_multiply.to_f64() * 100.0).into(),
+            color_transform.b_multiply.to_f64() * 100.0,
             activation,
         )?;
         out.set(
             istr!("aa"),
-            (color_transform.a_multiply.to_f64() * 100.0).into(),
+            color_transform.a_multiply.to_f64() * 100.0,
             activation,
         )?;
-        out.set(istr!("rb"), color_transform.r_add.into(), activation)?;
-        out.set(istr!("gb"), color_transform.g_add.into(), activation)?;
-        out.set(istr!("bb"), color_transform.b_add.into(), activation)?;
-        out.set(istr!("ab"), color_transform.a_add.into(), activation)?;
+        out.set(istr!("rb"), color_transform.r_add, activation)?;
+        out.set(istr!("gb"), color_transform.g_add, activation)?;
+        out.set(istr!("bb"), color_transform.b_add, activation)?;
+        out.set(istr!("ab"), color_transform.a_add, activation)?;
         Ok(out.into())
     } else {
         Ok(Value::Undefined)
@@ -133,7 +132,7 @@ fn set_rgb<'gc>(
     if let Some(target) = target(activation, this)? {
         target.set_transformed_by_script(true);
         if let Some(parent) = target.parent() {
-            parent.invalidate_cached_bitmap(activation.gc());
+            parent.invalidate_cached_bitmap();
         }
 
         let rgb = args
@@ -142,14 +141,15 @@ fn set_rgb<'gc>(
             .coerce_to_i32(activation)?;
         let [b, g, r, _] = rgb.to_le_bytes();
 
-        let mut base = target.base_mut(activation.gc());
-        let color_transform = base.color_transform_mut();
+        let base = target.base();
+        let mut color_transform = base.color_transform();
         color_transform.r_multiply = Fixed8::ZERO;
         color_transform.g_multiply = Fixed8::ZERO;
         color_transform.b_multiply = Fixed8::ZERO;
         color_transform.r_add = r.into();
         color_transform.g_add = g.into();
         color_transform.b_add = b.into();
+        base.set_color_transform(color_transform);
     }
     Ok(Value::Undefined)
 }
@@ -195,15 +195,15 @@ fn set_transform<'gc>(
     if let Some(target) = target(activation, this)? {
         target.set_transformed_by_script(true);
         if let Some(parent) = target.parent() {
-            parent.invalidate_cached_bitmap(activation.gc());
+            parent.invalidate_cached_bitmap();
         }
 
-        let mut base = target.base_mut(activation.gc());
-        let color_transform = base.color_transform_mut();
+        let base = target.base();
+        let mut color_transform = base.color_transform();
         let transform = args
             .get(0)
             .unwrap_or(&Value::Undefined)
-            .coerce_to_object(activation);
+            .coerce_to_object_or_bare(activation)?;
         set_color_mult(
             activation,
             transform,
@@ -252,6 +252,8 @@ fn set_transform<'gc>(
             istr!("ab"),
             &mut color_transform.a_add,
         )?;
+
+        base.set_color_transform(color_transform);
     }
 
     Ok(Value::Undefined)

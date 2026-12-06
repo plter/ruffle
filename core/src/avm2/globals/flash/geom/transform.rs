@@ -1,18 +1,19 @@
+use crate::avm2::function::FunctionArgs;
 use crate::avm2::globals::slots::flash_geom_color_transform as ct_slots;
 use crate::avm2::globals::slots::flash_geom_matrix as matrix_slots;
-use crate::avm2::globals::slots::flash_geom_matrix_3d as matrix3d_slots;
 use crate::avm2::globals::slots::flash_geom_perspective_projection as pp_slots;
+use crate::avm2::globals::slots::flash_geom_point as point_slots;
 use crate::avm2::globals::slots::flash_geom_transform as transform_slots;
-use crate::avm2::object::VectorObject;
+use crate::avm2::object::Matrix3DObject;
 use crate::avm2::parameters::ParametersExt;
-use crate::avm2::vector::VectorStorage;
-use crate::avm2::{Activation, Error, Object, TObject, Value};
-use crate::display_object::TDisplayObject;
-use crate::prelude::{DisplayObject, Matrix, Twips};
-use crate::{avm2_stub_getter, avm2_stub_setter};
+use crate::avm2::{Activation, Error, Object, TObject as _, Value};
+use crate::display_object::{BoundsMode, DisplayObject, TDisplayObject};
+use crate::{avm2_stub_getter, avm2_stub_method, avm2_stub_setter};
+use ruffle_render::matrix::Matrix;
 use ruffle_render::matrix3d::Matrix3D;
+use ruffle_render::perspective_projection::PerspectiveProjection;
 use ruffle_render::quality::StageQuality;
-use swf::{ColorTransform, Fixed8, Rectangle};
+use swf::{ColorTransform, Fixed8, Rectangle, Twips};
 
 fn get_display_object(this: Object<'_>) -> DisplayObject<'_> {
     this.get_slot(transform_slots::DISPLAY_OBJECT)
@@ -25,7 +26,7 @@ fn get_display_object(this: Object<'_>) -> DisplayObject<'_> {
 pub fn get_color_transform<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -36,18 +37,18 @@ pub fn get_color_transform<'gc>(
 pub fn set_color_transform<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    let ct = object_to_color_transform(
-        args.get_object(activation, 0, "colorTransform")?,
-        activation,
-    )?;
+    let ct = args.get_object(activation, 0, "colorTransform")?;
+    let ct = object_to_color_transform(ct);
+
     let dobj = get_display_object(this);
-    dobj.set_color_transform(activation.gc(), ct);
+    dobj.set_color_transform(ct);
+    dobj.set_transformed_by_script(true);
     if let Some(parent) = dobj.parent() {
-        parent.invalidate_cached_bitmap(activation.gc());
+        parent.invalidate_cached_bitmap();
     }
     Ok(Value::Undefined)
 }
@@ -55,7 +56,7 @@ pub fn set_color_transform<'gc>(
 pub fn get_matrix<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -68,24 +69,25 @@ pub fn get_matrix<'gc>(
 }
 
 pub fn set_matrix<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     let dobj = get_display_object(this);
-    let Some(obj) = args.try_get_object(activation, 0) else {
+    let Some(obj) = args.try_get_object(0) else {
         dobj.base().set_has_matrix3d_stub(true);
         return Ok(Value::Undefined);
     };
 
-    let matrix = object_to_matrix(obj, activation)?;
-    dobj.set_matrix(activation.gc(), matrix);
+    let matrix = object_to_matrix(obj);
+    dobj.set_matrix(matrix);
+    dobj.set_transformed_by_script(true);
     if let Some(parent) = dobj.parent() {
         // Self-transform changes are automatically handled,
         // we only want to inform ancestors to avoid unnecessary invalidations for tx/ty
-        parent.invalidate_cached_bitmap(activation.gc());
+        parent.invalidate_cached_bitmap();
     }
     dobj.base().set_has_matrix3d_stub(false);
     Ok(Value::Undefined)
@@ -94,7 +96,7 @@ pub fn set_matrix<'gc>(
 pub fn get_concatenated_matrix<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -123,7 +125,7 @@ pub fn get_concatenated_matrix<'gc>(
             StageQuality::High16x16 | StageQuality::High16x16Linear => 1.25,
         };
 
-        let mut mat = *dobj.base().matrix();
+        let mut mat = dobj.base().matrix();
         mat.a *= scale;
         mat.d *= scale;
 
@@ -138,47 +140,28 @@ pub fn has_matrix3d_from_transform_object(transform_object: Object<'_>) -> bool 
 }
 
 pub fn matrix_from_transform_object(transform_object: Object<'_>) -> Matrix {
-    *get_display_object(transform_object).base().matrix()
+    get_display_object(transform_object).base().matrix()
 }
 
 pub fn color_transform_from_transform_object(transform_object: Object<'_>) -> ColorTransform {
-    *get_display_object(transform_object)
+    get_display_object(transform_object)
         .base()
         .color_transform()
 }
 
 // FIXME - handle clamping. We're throwing away precision here in converting to an integer:
 // is that what we should be doing?
-pub fn object_to_color_transform<'gc>(
-    object: Object<'gc>,
-    activation: &mut Activation<'_, 'gc>,
-) -> Result<ColorTransform, Error<'gc>> {
-    let red_multiplier = object
-        .get_slot(ct_slots::RED_MULTIPLIER)
-        .coerce_to_number(activation)?;
-    let green_multiplier = object
-        .get_slot(ct_slots::GREEN_MULTIPLIER)
-        .coerce_to_number(activation)?;
-    let blue_multiplier = object
-        .get_slot(ct_slots::BLUE_MULTIPLIER)
-        .coerce_to_number(activation)?;
-    let alpha_multiplier = object
-        .get_slot(ct_slots::ALPHA_MULTIPLIER)
-        .coerce_to_number(activation)?;
-    let red_offset = object
-        .get_slot(ct_slots::RED_OFFSET)
-        .coerce_to_number(activation)?;
-    let green_offset = object
-        .get_slot(ct_slots::GREEN_OFFSET)
-        .coerce_to_number(activation)?;
-    let blue_offset = object
-        .get_slot(ct_slots::BLUE_OFFSET)
-        .coerce_to_number(activation)?;
-    let alpha_offset = object
-        .get_slot(ct_slots::ALPHA_OFFSET)
-        .coerce_to_number(activation)?;
+pub fn object_to_color_transform(object: Object) -> ColorTransform {
+    let red_multiplier = object.get_slot(ct_slots::RED_MULTIPLIER).as_f64();
+    let green_multiplier = object.get_slot(ct_slots::GREEN_MULTIPLIER).as_f64();
+    let blue_multiplier = object.get_slot(ct_slots::BLUE_MULTIPLIER).as_f64();
+    let alpha_multiplier = object.get_slot(ct_slots::ALPHA_MULTIPLIER).as_f64();
+    let red_offset = object.get_slot(ct_slots::RED_OFFSET).as_f64();
+    let green_offset = object.get_slot(ct_slots::GREEN_OFFSET).as_f64();
+    let blue_offset = object.get_slot(ct_slots::BLUE_OFFSET).as_f64();
+    let alpha_offset = object.get_slot(ct_slots::ALPHA_OFFSET).as_f64();
 
-    Ok(ColorTransform {
+    ColorTransform {
         r_multiply: Fixed8::from_f64(red_multiplier),
         g_multiply: Fixed8::from_f64(green_multiplier),
         b_multiply: Fixed8::from_f64(blue_multiplier),
@@ -187,7 +170,7 @@ pub fn object_to_color_transform<'gc>(
         g_add: green_offset as i16,
         b_add: blue_offset as i16,
         a_add: alpha_offset as i16,
-    })
+    }
 }
 
 pub fn color_transform_to_object<'gc>(
@@ -209,43 +192,29 @@ pub fn color_transform_to_object<'gc>(
     Ok(object)
 }
 
-fn matrix3d_to_object<'gc>(
-    matrix: Matrix3D,
-    activation: &mut Activation<'_, 'gc>,
-) -> Result<Value<'gc>, Error<'gc>> {
-    let number = activation.avm2().class_defs().number;
-    let mut raw_data_storage = VectorStorage::new(16, true, Some(number), activation);
-    for (i, data) in matrix.raw_data.iter().enumerate() {
-        raw_data_storage.set(i, Value::Number(*data), activation)?;
-    }
-    let vector = VectorObject::from_vector(raw_data_storage, activation)?.into();
-    let object = activation
-        .avm2()
-        .classes()
-        .matrix3d
-        .construct(activation, &[vector])?;
-    Ok(object)
-}
-
-fn object_to_matrix3d<'gc>(
+pub fn object_to_perspective_projection<'gc>(
     object: Object<'gc>,
-    activation: &mut Activation<'_, 'gc>,
-) -> Result<Matrix3D, Error<'gc>> {
-    let raw_data = object
-        .get_slot(matrix3d_slots::_RAW_DATA)
-        .as_object()
-        .expect("rawData cannot be null");
-    let raw_data = raw_data
-        .as_vector_storage()
-        .expect("rawData is not a Vector");
-    let raw_data: Vec<f64> = (0..16)
-        .map(|i| -> Result<f64, Error<'gc>> { Ok(raw_data.get(i, activation)?.as_f64()) })
-        .collect::<Result<Vec<f64>, _>>()?;
-    let raw_data = raw_data
-        .as_slice()
-        .try_into()
-        .expect("rawData size must be 16");
-    Ok(Matrix3D { raw_data })
+    _activation: &mut Activation<'_, 'gc>,
+) -> Result<PerspectiveProjection, Error<'gc>> {
+    if let Some(display_object) = object.get_slot(pp_slots::DISPLAY_OBJECT).as_object() {
+        return Ok(display_object
+            .as_display_object()
+            .unwrap()
+            .base()
+            .perspective_projection()
+            .unwrap_or_default());
+    }
+
+    let fov = object.get_slot(pp_slots::FOV).as_f64();
+
+    let center = object.get_slot(pp_slots::CENTER).as_object().unwrap();
+    let x = center.get_slot(point_slots::X).as_f64();
+    let y = center.get_slot(point_slots::Y).as_f64();
+
+    Ok(PerspectiveProjection {
+        field_of_view: fov,
+        center: (x, y),
+    })
 }
 
 pub fn matrix_to_object<'gc>(
@@ -268,45 +237,26 @@ pub fn matrix_to_object<'gc>(
     Ok(object)
 }
 
-pub fn object_to_matrix<'gc>(
-    object: Object<'gc>,
-    activation: &mut Activation<'_, 'gc>,
-) -> Result<Matrix, Error<'gc>> {
-    let a = object
-        .get_slot(matrix_slots::A)
-        .coerce_to_number(activation)? as f32;
-    let b = object
-        .get_slot(matrix_slots::B)
-        .coerce_to_number(activation)? as f32;
-    let c = object
-        .get_slot(matrix_slots::C)
-        .coerce_to_number(activation)? as f32;
-    let d = object
-        .get_slot(matrix_slots::D)
-        .coerce_to_number(activation)? as f32;
-    let tx = Twips::from_pixels(
-        object
-            .get_slot(matrix_slots::TX)
-            .coerce_to_number(activation)?,
-    );
-    let ty = Twips::from_pixels(
-        object
-            .get_slot(matrix_slots::TY)
-            .coerce_to_number(activation)?,
-    );
+pub fn object_to_matrix(object: Object) -> Matrix {
+    let a = object.get_slot(matrix_slots::A).as_f64() as f32;
+    let b = object.get_slot(matrix_slots::B).as_f64() as f32;
+    let c = object.get_slot(matrix_slots::C).as_f64() as f32;
+    let d = object.get_slot(matrix_slots::D).as_f64() as f32;
+    let tx = Twips::from_pixels(object.get_slot(matrix_slots::TX).as_f64());
+    let ty = Twips::from_pixels(object.get_slot(matrix_slots::TY).as_f64());
 
-    Ok(Matrix { a, b, c, d, tx, ty })
+    Matrix { a, b, c, d, tx, ty }
 }
 
 pub fn get_pixel_bounds<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     let display_object = get_display_object(this);
-    rectangle_to_object(display_object.pixel_bounds(), activation)
+    rectangle_to_object(display_object.pixel_bounds(BoundsMode::Script), activation)
 }
 
 fn rectangle_to_object<'gc>(
@@ -328,7 +278,7 @@ fn rectangle_to_object<'gc>(
 pub fn get_matrix_3d<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -339,9 +289,10 @@ pub fn get_matrix_3d<'gc>(
 
     let display_object = get_display_object(this);
     if display_object.base().has_matrix3d_stub() {
-        let matrix = *get_display_object(this).base().matrix();
-        let matrix3d = Matrix3D::from(matrix);
-        matrix3d_to_object(matrix3d, activation)
+        let matrix = get_display_object(this).base().matrix();
+        let mut matrix3d = Matrix3D::from_matrix(matrix);
+        matrix3d.set_tz(display_object.z() as f32);
+        Ok(Matrix3DObject::new(activation.context, matrix3d).into())
     } else {
         Ok(Value::Null)
     }
@@ -350,7 +301,7 @@ pub fn get_matrix_3d<'gc>(
 pub fn set_matrix_3d<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -360,23 +311,20 @@ pub fn set_matrix_3d<'gc>(
 
     let display_object = get_display_object(this);
 
-    let (matrix, has_matrix3d) = {
-        match args.try_get_object(activation, 0) {
+    let (matrix, has_matrix3d, tz) = {
+        match args.try_get_object(0) {
             Some(obj) => {
-                let matrix3d = object_to_matrix3d(obj, activation)?;
-                let matrix = Matrix::from(matrix3d);
-                (matrix, true)
+                let matrix3d = obj.as_matrix3d_object().unwrap().matrix();
+                let matrix = matrix3d.to_matrix();
+                let tz = matrix3d.tz();
+                (matrix, true, tz)
             }
-            None => (Matrix::IDENTITY, false),
+            None => (Matrix::IDENTITY, false, 0.0),
         }
     };
 
-    display_object.set_matrix(activation.gc(), matrix);
-    if let Some(parent) = display_object.parent() {
-        // Self-transform changes are automatically handled,
-        // we only want to inform ancestors to avoid unnecessary invalidations for tx/ty
-        parent.invalidate_cached_bitmap(activation.gc());
-    }
+    display_object.set_matrix(matrix);
+    display_object.set_z(tz as f64);
     display_object.base().set_has_matrix3d_stub(has_matrix3d);
 
     Ok(Value::Undefined)
@@ -385,48 +333,29 @@ pub fn set_matrix_3d<'gc>(
 pub fn get_perspective_projection<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    avm2_stub_getter!(activation, "flash.geom.Transform", "perspectiveProjection");
-
-    let display_object = get_display_object(this);
-    let has_perspective_projection = if display_object.is_root() {
-        true
-    } else {
-        display_object.base().has_perspective_projection_stub()
-    };
-
-    if has_perspective_projection {
-        let result = activation
+    if get_display_object(this)
+        .base()
+        .perspective_projection()
+        .is_some()
+    {
+        let object = activation
             .avm2()
             .classes()
             .perspectiveprojection
-            .construct(activation, &[])?;
+            .construct(activation, &[])?
+            .as_object()
+            .unwrap();
 
-        let object = result.as_object().unwrap();
         object.set_slot(
             pp_slots::DISPLAY_OBJECT,
             this.get_slot(transform_slots::DISPLAY_OBJECT),
             activation,
         )?;
-
-        if display_object.is_root() && display_object.as_stage().is_none() {
-            // TODO: Move this special PerspectiveProjection assignment to `root` object initialization time.
-            // This should be assigned to `root.transform` from the beginning.
-
-            let (width, height) = activation.context.stage.stage_size();
-
-            let center = activation.avm2().classes().point.construct(
-                activation,
-                &[(width as f64 / 2.0).into(), (height as f64 / 2.0).into()],
-            )?;
-
-            object.set_slot(pp_slots::CENTER, center, activation)?;
-        }
-
-        Ok(result)
+        Ok(object.into())
     } else {
         Ok(Value::Null)
     }
@@ -435,19 +364,38 @@ pub fn get_perspective_projection<'gc>(
 pub fn set_perspective_projection<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
+    // FIXME: Render with the given PerspectiveProjection.
     avm2_stub_setter!(activation, "flash.geom.Transform", "perspectiveProjection");
 
-    let set = args
-        .get(0)
-        .map(|arg| arg.as_object().is_some())
-        .unwrap_or_default();
-    let display_object = get_display_object(this);
-    display_object
-        .base()
-        .set_has_perspective_projection_stub(set);
+    let perspective_projection = args
+        .try_get_object(0)
+        .map(|object| object_to_perspective_projection(object, activation))
+        .transpose()?;
+
+    get_display_object(this).set_perspective_projection(perspective_projection);
+
     Ok(Value::Undefined)
+}
+
+pub fn get_relative_matrix_3d<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    this: Value<'gc>,
+    args: FunctionArgs<'_, 'gc>,
+) -> Result<Value<'gc>, Error<'gc>> {
+    let this = this.as_object().unwrap();
+
+    let _relative_to = args.get_object(activation, 0, "relativeTo")?;
+
+    avm2_stub_method!(activation, "flash.geom.Transform", "getRelativeMatrix3D");
+
+    let display_object = get_display_object(this);
+    if !display_object.base().has_matrix3d_stub() {
+        return Ok(Value::Null);
+    }
+
+    Ok(Matrix3DObject::new(activation.context, Matrix3D::IDENTITY).into())
 }

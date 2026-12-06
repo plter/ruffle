@@ -1,13 +1,13 @@
-use crate::avm2::error::{eof_error, make_error_2006};
 use crate::avm2::Activation;
 use crate::avm2::Error;
-use crate::string::{FromWStr, WStr};
-use flate2::read::*;
+use crate::avm2::error::{Error2006Type, make_error_2006, make_error_2030};
+use crate::context::UpdateContext;
 use flate2::Compression;
+use flate2::read::*;
 use gc_arena::Collect;
+use ruffle_macros::Avm2Enum;
 use std::cell::Cell;
 use std::cmp;
-use std::fmt::{self, Display, Formatter};
 use std::io::prelude::*;
 use std::io::{self, SeekFrom};
 
@@ -18,10 +18,13 @@ pub enum Endian {
     Little,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Avm2Enum)]
 pub enum CompressionAlgorithm {
+    #[avm2_variant("zlib")]
     Zlib,
+    #[avm2_variant("deflate")]
     Deflate,
+    #[avm2_variant("lzma")]
     Lzma,
 }
 
@@ -35,42 +38,10 @@ impl ByteArrayError {
     #[inline(never)]
     pub fn to_avm<'gc>(self, activation: &mut Activation<'_, 'gc>) -> Error<'gc> {
         match self {
-            ByteArrayError::EndOfFile => match eof_error(
-                activation,
-                "Error #2030: End of file was encountered.",
-                2030,
-            ) {
-                Ok(e) => Error::AvmError(e),
-                Err(e) => e,
-            },
-            ByteArrayError::IndexOutOfBounds => make_error_2006(activation),
-        }
-    }
-}
-
-impl Display for CompressionAlgorithm {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let s = match *self {
-            CompressionAlgorithm::Zlib => "zlib",
-            CompressionAlgorithm::Deflate => "deflate",
-            CompressionAlgorithm::Lzma => "lzma",
-        };
-        f.write_str(s)
-    }
-}
-
-impl FromWStr for CompressionAlgorithm {
-    type Err = ();
-
-    fn from_wstr(s: &WStr) -> Result<Self, Self::Err> {
-        if s == b"zlib" {
-            Ok(CompressionAlgorithm::Zlib)
-        } else if s == b"deflate" {
-            Ok(CompressionAlgorithm::Deflate)
-        } else if s == b"lzma" {
-            Ok(CompressionAlgorithm::Lzma)
-        } else {
-            Err(())
+            ByteArrayError::EndOfFile => make_error_2030(activation),
+            ByteArrayError::IndexOutOfBounds => {
+                make_error_2006(activation, Error2006Type::RangeError)
+            }
         }
     }
 }
@@ -99,22 +70,22 @@ pub struct ByteArrayStorage {
 
 impl ByteArrayStorage {
     /// Create a new ByteArrayStorage
-    pub fn new() -> ByteArrayStorage {
+    pub fn new(context: &mut UpdateContext<'_>) -> ByteArrayStorage {
         ByteArrayStorage {
             bytes: Vec::new(),
             position: Cell::new(0),
             endian: Endian::Big,
-            object_encoding: ObjectEncoding::Amf3,
+            object_encoding: context.avm2.default_bytearray_encoding,
         }
     }
 
     /// Create a new ByteArrayStorage using an already existing vector
-    pub fn from_vec(bytes: Vec<u8>) -> ByteArrayStorage {
+    pub fn from_vec(context: &mut UpdateContext<'_>, bytes: Vec<u8>) -> ByteArrayStorage {
         ByteArrayStorage {
             bytes,
             position: Cell::new(0),
             endian: Endian::Big,
-            object_encoding: ObjectEncoding::Amf3,
+            object_encoding: context.avm2.default_bytearray_encoding,
         }
     }
 
@@ -332,6 +303,13 @@ impl ByteArrayStorage {
         *self.bytes.get_mut(item).unwrap() = value;
     }
 
+    /// Swap all data stored in this bytearray with the passed `Vec<u8>`. This
+    /// method sets the bytearray's `position` to 0.
+    pub fn swap_storage_with(&mut self, new_data: &mut Vec<u8>) {
+        self.position.set(0);
+        std::mem::swap(&mut self.bytes, new_data);
+    }
+
     /// Write a single byte at any offset in the bytearray, panicking if out of bounds.
     pub fn set_nongrowing(&mut self, item: usize, value: u8) {
         self.bytes[item] = value;
@@ -487,9 +465,3 @@ macro_rules! impl_read{
 
 impl_write!(write_float f32, write_double f64, write_int i32, write_unsigned_int u32, write_short i16, write_unsigned_short u16);
 impl_read!(read_float read_float_at 4; f32, read_double read_double_at 8; f64, read_int read_int_at 4; i32, read_unsigned_int read_unsigned_int_at 4; u32, read_short read_short_at 2; i16, read_unsigned_short read_unsigned_short_at 2; u16, read_byte read_byte_at 1; i8, read_unsigned_byte read_unsigned_byte_at 1; u8);
-
-impl Default for ByteArrayStorage {
-    fn default() -> Self {
-        Self::new()
-    }
-}

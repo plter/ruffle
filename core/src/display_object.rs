@@ -2,27 +2,30 @@ use crate::avm1::{
     ActivationIdentifier as Avm1ActivationIdentifier, Object as Avm1Object, Value as Avm1Value,
 };
 use crate::avm2::{
-    Activation as Avm2Activation, Avm2, Error as Avm2Error, EventObject as Avm2EventObject,
-    Multiname as Avm2Multiname, Object as Avm2Object, TObject as Avm2TObject, Value as Avm2Value,
+    Activation as Avm2Activation, Avm2, Error as Avm2Error, LoaderInfoObject,
+    Multiname as Avm2Multiname, Object as Avm2Object, StageObject as Avm2StageObject, TObject as _,
+    Value as Avm2Value,
 };
 use crate::context::{RenderContext, UpdateContext};
 use crate::drawing::Drawing;
-use crate::loader::LoadManager;
-use crate::prelude::*;
 use crate::string::{AvmString, WString};
 use crate::tag_utils::SwfMovie;
 use crate::types::{Degrees, Percent};
 use crate::vminterface::Instantiator;
 use bitflags::bitflags;
-use gc_arena::{Collect, Mutation};
+use gc_arena::barrier::{Write, unlock};
+use gc_arena::lock::Lock;
+use gc_arena::{Collect, Gc, Mutation};
 use ruffle_macros::{enum_trait_object, istr};
+use ruffle_render::matrix::Matrix;
+use ruffle_render::perspective_projection::PerspectiveProjection;
 use ruffle_render::pixel_bender::PixelBenderShaderHandle;
 use ruffle_render::transform::{Transform, TransformStack};
-use std::cell::{Cell, Ref, RefMut};
+use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::fmt::Debug;
 use std::hash::Hash;
-use std::sync::Arc;
-use swf::{ColorTransform, Fixed8};
+use std::num::NonZero;
+use swf::{CharacterId, Color, ColorTransform, Fixed8, Point, Rectangle, Twips};
 
 mod avm1_button;
 mod avm2_button;
@@ -36,13 +39,14 @@ mod morph_shape;
 mod movie_clip;
 mod stage;
 mod text;
+mod text_line;
 mod video;
 
 use crate::avm1::Activation;
 use crate::display_object::bitmap::BitmapWeak;
 pub use crate::display_object::container::{
-    dispatch_added_event_only, dispatch_added_to_stage_event_only, DisplayObjectContainer,
-    TDisplayObjectContainer,
+    DisplayObjectContainer, TDisplayObjectContainer, dispatch_added_event_only,
+    dispatch_added_to_stage_event_only,
 };
 pub use avm1_button::{Avm1Button, ButtonState, ButtonTracking};
 pub use avm2_button::Avm2Button;
@@ -54,14 +58,15 @@ pub use graphic::Graphic;
 pub use interactive::{Avm2MousePick, InteractiveObject, TInteractiveObject};
 pub use loader_display::LoaderDisplay;
 pub use morph_shape::MorphShape;
-pub use movie_clip::{MovieClip, MovieClipWeak, Scene};
+pub use movie_clip::{GotoInfo, MovieClip, MovieClipHandle, MovieClipWeak, Scene, StopOrPlay};
 use ruffle_render::backend::{BitmapCacheEntry, RenderBackend};
-use ruffle_render::bitmap::{BitmapHandle, BitmapInfo, PixelSnapping};
+use ruffle_render::bitmap::{BitmapInfo, PixelSnapping};
 use ruffle_render::blend::ExtendedBlendMode;
 use ruffle_render::commands::{CommandHandler, CommandList, RenderBlendMode};
 use ruffle_render::filters::Filter;
 pub use stage::{Stage, StageAlign, StageDisplayState, StageScaleMode, WindowMode};
-pub use text::Text;
+pub use text::{Text, TextSnapshot};
+pub use text_line::TextLine;
 pub use video::Video;
 
 use self::loader_display::LoaderDisplayWeak;
@@ -94,10 +99,10 @@ pub struct BitmapCache {
     matrix_d: f32,
 
     /// The width of the original bitmap, pre-filters
-    source_width: u16,
+    source_width: u32,
 
     /// The height of the original bitmap, pre-filters
-    source_height: u16,
+    source_height: u32,
 
     /// The offset used to draw the final bitmap (i.e. if a filter increases the size)
     draw_offset: Point<i32>,
@@ -118,7 +123,7 @@ impl BitmapCache {
         self.matrix_a = f32::NAN;
     }
 
-    fn is_dirty(&self, other: &Matrix, source_width: u16, source_height: u16) -> bool {
+    fn is_dirty(&self, other: &Matrix, source_width: u32, source_height: u32) -> bool {
         self.matrix_a != other.a
             || self.matrix_b != other.b
             || self.matrix_c != other.c
@@ -129,15 +134,15 @@ impl BitmapCache {
     }
 
     /// Clears any dirtiness and ensure there's an appropriately sized texture allocated
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn update(
         &mut self,
         renderer: &mut dyn RenderBackend,
         matrix: Matrix,
-        source_width: u16,
-        source_height: u16,
-        actual_width: u16,
-        actual_height: u16,
+        source_width: u32,
+        source_height: u32,
+        actual_width: u32,
+        actual_height: u32,
         draw_offset: Point<i32>,
         swf_version: u8,
     ) {
@@ -148,26 +153,28 @@ impl BitmapCache {
         self.source_width = source_width;
         self.source_height = source_height;
         self.draw_offset = draw_offset;
-        if let Some(current) = &mut self.bitmap {
-            if current.width == actual_width && current.height == actual_height {
-                return; // No need to resize it
-            }
+        if let Some(current) = &mut self.bitmap
+            && current.width == actual_width
+            && current.height == actual_height
+        {
+            return; // No need to resize it
         }
         let acceptable_size = if swf_version > 9 {
-            let total = actual_width as u32 * actual_height as u32;
+            let total = actual_width * actual_height;
             actual_width < 8191 && actual_height < 8191 && total < 16777215
         } else {
             actual_width < 2880 && actual_height < 2880
         };
+
         if renderer.is_offscreen_supported()
-            && actual_width > 0
-            && actual_height > 0
+            && let Some(actual_width) = NonZero::new(actual_width)
+            && let Some(actual_height) = NonZero::new(actual_height)
             && acceptable_size
         {
-            let handle = renderer.create_empty_texture(actual_width as u32, actual_height as u32);
+            let handle = renderer.create_empty_texture(actual_width, actual_height);
             self.bitmap = handle.ok().map(|handle| BitmapInfo {
-                width: actual_width,
-                height: actual_height,
+                width: actual_width.get(),
+                height: actual_height.get(),
                 handle,
             });
         } else {
@@ -182,23 +189,89 @@ impl BitmapCache {
         self.bitmap = None;
     }
 
-    fn handle(&self) -> Option<BitmapHandle> {
-        self.bitmap.as_ref().map(|b| b.handle.clone())
+    fn bitmap(&self) -> Option<BitmapInfo> {
+        self.bitmap.clone()
     }
+}
+
+#[derive(Clone)]
+pub struct RenderOptions {
+    /// Whether to skip rendering masks.
+    ///
+    /// Masks are usually skipped when rendering, but when e.g. rendering
+    /// the mask itself, it can't be skipped.
+    ///
+    /// Masks are skipped by default.
+    pub skip_masks: bool,
+
+    /// Whether to apply object's base transform.
+    ///
+    /// For instance, when calling BitmapData.draw, object's transform is not
+    /// applied.
+    ///
+    /// Transform is applied by default.
+    pub apply_transform: bool,
+
+    /// Whether to apply base transform's matrix when rendering.
+    ///
+    /// Sometimes we need to render an object without applying its matrix, but
+    /// with applying other parts of its transform (e.g. color transform).
+    /// This happens e.g. when rendering alpha masks.
+    ///
+    /// Matrix is applied by default.
+    pub apply_matrix: bool,
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self {
+            apply_transform: true,
+            skip_masks: true,
+            apply_matrix: true,
+        }
+    }
+}
+
+#[derive(Clone, Collect, Debug)]
+#[collect(no_drop)]
+pub enum RenderMask<'gc> {
+    /// There's no mask.
+    None,
+
+    /// Stencil masks are the classic, default masks used in Flash Player.
+    ///
+    /// The masker behaves like a stencil, and masks everything outside its
+    /// rendered pixels irrespectively of the pixels themselves.
+    /// The maskee acts like being masked with the masker's hit test image.
+    Stencil(DisplayObject<'gc>),
+
+    /// Alpha masks are the more advanced (and more intuitive) masks used when
+    /// CAB is enabled.
+    ///
+    /// The maskee is being masked based on the value of the masker's alpha
+    /// channel.
+    Alpha(DisplayObject<'gc>),
 }
 
 #[derive(Clone, Collect)]
 #[collect(no_drop)]
+// Ensure this always has the same alignment as its subclasses (needed for `Gc` casts).
+#[repr(align(8))]
 pub struct DisplayObjectBase<'gc> {
-    parent: Option<DisplayObject<'gc>>,
+    cell: RefCell<DisplayObjectBaseMut>,
+    parent: Lock<Option<DisplayObject<'gc>>>,
     place_frame: Cell<u16>,
     depth: Cell<Depth>,
-    #[collect(require_static)]
-    transform: Transform,
-    name: Option<AvmString<'gc>>,
-    #[collect(require_static)]
-    filters: Vec<Filter>,
+    ratio: Cell<u16>,
+    name: Lock<Option<AvmString<'gc>>>,
     clip_depth: Cell<Depth>,
+
+    // The transform of this display object.
+    // (Split into several fields for easier access)
+    matrix: Cell<Matrix>,
+    color_transform: Cell<ColorTransform>,
+    perspective_projection: Cell<Option<PerspectiveProjection>>,
+    tz: Cell<f64>,
 
     // Cached transform properties `_xscale`, `_yscale`, `_rotation`.
     // These are expensive to calculate, so they will be calculated and cached
@@ -208,29 +281,22 @@ pub struct DisplayObjectBase<'gc> {
     scale_y: Cell<Percent>,
     skew: Cell<f64>,
 
-    /// The next display object in order of execution.
-    ///
-    /// `None` in an AVM2 movie.
-    next_avm1_clip: Option<DisplayObject<'gc>>,
-
     /// The sound transform of sounds playing via this display object.
-    #[collect(require_static)]
-    sound_transform: SoundTransform,
+    sound_transform: Cell<SoundTransform>,
 
     /// The display object that we are being masked by.
-    masker: Option<DisplayObject<'gc>>,
+    masker: Lock<Option<DisplayObject<'gc>>>,
 
     /// The display object we are currently masking.
-    maskee: Option<DisplayObject<'gc>>,
+    maskee: Lock<Option<DisplayObject<'gc>>>,
 
-    meta_data: Option<Avm2Object<'gc>>,
+    meta_data: Lock<Option<Avm2Object<'gc>>>,
 
     /// The blend mode used when rendering this display object.
     /// Values other than the default `BlendMode::Normal` implicitly cause cache-as-bitmap behavior.
     blend_mode: Cell<ExtendedBlendMode>,
 
     #[collect(require_static)]
-    blend_shader: Option<PixelBenderShaderHandle>,
 
     /// The opaque background color of this display object.
     /// The bounding box of the display object will be filled with the given color. This also
@@ -252,40 +318,51 @@ pub struct DisplayObjectBase<'gc> {
 
     /// Rectangle used for 9-slice scaling (`DisplayObject.scale9grid`).
     scaling_grid: Cell<Rectangle<Twips>>,
+}
+
+#[derive(Clone)]
+struct DisplayObjectBaseMut {
+    filters: Box<[Filter]>,
+
+    blend_shader: Option<PixelBenderShaderHandle>,
 
     /// If this Display Object should cacheAsBitmap - and if so, the cache itself.
     /// None means not cached, Some means cached.
-    #[collect(require_static)]
     cache: Option<BitmapCache>,
 }
 
 impl Default for DisplayObjectBase<'_> {
     fn default() -> Self {
         Self {
+            cell: RefCell::new(DisplayObjectBaseMut {
+                filters: Default::default(),
+                blend_shader: None,
+                cache: None,
+            }),
             parent: Default::default(),
-            place_frame: Cell::new(Default::default()),
-            depth: Cell::new(Default::default()),
-            transform: Default::default(),
-            name: None,
-            filters: Default::default(),
-            clip_depth: Cell::new(Default::default()),
+            place_frame: Default::default(),
+            depth: Default::default(),
+            ratio: Default::default(),
+            name: Lock::new(None),
+            clip_depth: Default::default(),
+            matrix: Default::default(),
+            color_transform: Default::default(),
+            perspective_projection: Default::default(),
+            tz: Cell::new(0.0),
             rotation: Cell::new(Degrees::from_radians(0.0)),
             scale_x: Cell::new(Percent::from_unit(1.0)),
             scale_y: Cell::new(Percent::from_unit(1.0)),
             skew: Cell::new(0.0),
-            next_avm1_clip: None,
-            masker: None,
-            maskee: None,
-            meta_data: None,
+            masker: Lock::new(None),
+            maskee: Lock::new(None),
+            meta_data: Lock::new(None),
             sound_transform: Default::default(),
-            blend_mode: Cell::new(Default::default()),
-            blend_shader: None,
-            opaque_background: Cell::new(Default::default()),
+            blend_mode: Default::default(),
+            opaque_background: Default::default(),
             flags: Cell::new(DisplayObjectFlags::VISIBLE),
             scroll_rect: Cell::new(None),
-            next_scroll_rect: Cell::new(Default::default()),
-            scaling_grid: Cell::new(Default::default()),
-            cache: None,
+            next_scroll_rect: Default::default(),
+            scaling_grid: Default::default(),
         }
     }
 }
@@ -323,54 +400,82 @@ impl<'gc> DisplayObjectBase<'gc> {
         self.place_frame.set(frame);
     }
 
-    fn transform(&self) -> &Transform {
-        &self.transform
+    fn transform(&self, apply_matrix: bool) -> Transform {
+        Transform {
+            matrix: if apply_matrix {
+                self.matrix.get()
+            } else {
+                Matrix::IDENTITY
+            },
+            color_transform: self.color_transform.get(),
+            perspective_projection: self.perspective_projection.get(),
+            tz: self.tz.get(),
+        }
     }
 
-    pub fn matrix(&self) -> &Matrix {
-        &self.transform.matrix
+    pub fn matrix(&self) -> Matrix {
+        self.matrix.get()
     }
 
-    pub fn matrix_mut(&mut self) -> &mut Matrix {
-        &mut self.transform.matrix
-    }
-
-    pub fn set_matrix(&mut self, matrix: Matrix) {
-        self.transform.matrix = matrix;
+    pub fn set_matrix(&self, matrix: Matrix) {
+        self.matrix.set(matrix);
         self.set_scale_rotation_cached(false);
     }
 
-    pub fn color_transform(&self) -> &ColorTransform {
-        &self.transform.color_transform
+    pub fn color_transform(&self) -> ColorTransform {
+        self.color_transform.get()
     }
 
-    pub fn color_transform_mut(&mut self) -> &mut ColorTransform {
-        &mut self.transform.color_transform
+    pub fn set_color_transform(&self, color_transform: ColorTransform) {
+        self.color_transform.set(color_transform);
     }
 
-    pub fn set_color_transform(&mut self, color_transform: ColorTransform) {
-        self.transform.color_transform = color_transform;
+    pub fn perspective_projection(&self) -> Option<PerspectiveProjection> {
+        self.perspective_projection.get()
+    }
+
+    pub fn set_perspective_projection(
+        &self,
+        perspective_projection: Option<PerspectiveProjection>,
+    ) -> bool {
+        let old = self.perspective_projection.replace(perspective_projection);
+        perspective_projection != old
     }
 
     fn x(&self) -> Twips {
-        self.transform.matrix.tx
+        self.matrix.get().tx
     }
 
-    fn set_x(&mut self, x: Twips) -> bool {
-        let changed = self.transform.matrix.tx != x;
+    fn set_x(&self, x: Twips) -> bool {
+        let mut matrix = self.matrix.get();
+        let changed = matrix.tx != x;
+        matrix.tx = x;
+        self.matrix.set(matrix);
         self.set_transformed_by_script(true);
-        self.transform.matrix.tx = x;
         changed
     }
 
     fn y(&self) -> Twips {
-        self.transform.matrix.ty
+        self.matrix.get().ty
     }
 
-    fn set_y(&mut self, y: Twips) -> bool {
-        let changed = self.transform.matrix.ty != y;
+    fn set_y(&self, y: Twips) -> bool {
+        let mut matrix = self.matrix.get();
+        let changed = matrix.ty != y;
+        matrix.ty = y;
+        self.matrix.set(matrix);
         self.set_transformed_by_script(true);
-        self.transform.matrix.ty = y;
+        changed
+    }
+
+    fn z(&self) -> f64 {
+        self.tz.get()
+    }
+
+    fn set_z(&self, tz: f64) -> bool {
+        let changed = self.tz.get() != tz;
+        self.set_transformed_by_script(true);
+        self.tz.set(tz);
         changed
     }
 
@@ -379,12 +484,12 @@ impl<'gc> DisplayObjectBase<'gc> {
     /// `_rotation` is accessed.
     fn cache_scale_rotation(&self) {
         if !self.scale_rotation_cached() {
-            let (a, b, c, d) = (
-                f64::from(self.transform.matrix.a),
-                f64::from(self.transform.matrix.b),
-                f64::from(self.transform.matrix.c),
-                f64::from(self.transform.matrix.d),
-            );
+            let Matrix { a, b, c, d, .. } = self.matrix.get();
+            let a = f64::from(a);
+            let b = f64::from(b);
+            let c = f64::from(c);
+            let d = f64::from(d);
+
             // If this object's transform matrix is:
             // [[a c tx]
             //  [b d ty]]
@@ -415,7 +520,7 @@ impl<'gc> DisplayObjectBase<'gc> {
         self.rotation.get()
     }
 
-    fn set_rotation(&mut self, degrees: Degrees) -> bool {
+    fn set_rotation(&self, degrees: Degrees) -> bool {
         self.set_transformed_by_script(true);
         self.cache_scale_rotation();
         let changed = self.rotation.get() != degrees;
@@ -441,11 +546,12 @@ impl<'gc> DisplayObjectBase<'gc> {
         let sin_y = f64::sin(degrees.into_radians() + skew);
         let scale_x = self.scale_x.get().unit();
         let scale_y = self.scale_y.get().unit();
-        let matrix = &mut self.transform.matrix;
+        let mut matrix = self.matrix.get();
         matrix.a = (scale_x * cos_x) as f32;
         matrix.b = (scale_x * sin_x) as f32;
         matrix.c = (scale_y * -sin_y) as f32;
         matrix.d = (scale_y * cos_y) as f32;
+        self.matrix.set(matrix);
 
         changed
     }
@@ -455,7 +561,7 @@ impl<'gc> DisplayObjectBase<'gc> {
         self.scale_x.get()
     }
 
-    fn set_scale_x(&mut self, mut value: Percent) -> bool {
+    fn set_scale_x(&self, mut value: Percent) -> bool {
         let changed = self.scale_x.get() != value;
         self.set_transformed_by_script(true);
         self.cache_scale_rotation();
@@ -477,9 +583,10 @@ impl<'gc> DisplayObjectBase<'gc> {
 
         let cos = f64::cos(rot);
         let sin = f64::sin(rot);
-        let matrix = &mut self.transform.matrix;
+        let mut matrix = self.matrix.get();
         matrix.a = (cos * value.unit()) as f32;
         matrix.b = (sin * value.unit()) as f32;
+        self.matrix.set(matrix);
 
         changed
     }
@@ -489,7 +596,7 @@ impl<'gc> DisplayObjectBase<'gc> {
         self.scale_y.get()
     }
 
-    fn set_scale_y(&mut self, mut value: Percent) -> bool {
+    fn set_scale_y(&self, mut value: Percent) -> bool {
         let changed = self.scale_y.get() != value;
         self.set_transformed_by_script(true);
         self.cache_scale_rotation();
@@ -512,43 +619,48 @@ impl<'gc> DisplayObjectBase<'gc> {
         let skew = self.skew.get();
         let cos = f64::cos(rot + skew);
         let sin = f64::sin(rot + skew);
-        let matrix = &mut self.transform.matrix;
+        let mut matrix = self.matrix.get();
         matrix.c = (-sin * value.unit()) as f32;
         matrix.d = (cos * value.unit()) as f32;
+        self.matrix.set(matrix);
 
         changed
     }
 
     fn name(&self) -> Option<AvmString<'gc>> {
-        self.name
+        self.name.get()
     }
 
-    fn set_name(&mut self, name: AvmString<'gc>) {
-        self.name = Some(name);
+    fn set_name(this: &Write<Self>, name: AvmString<'gc>) {
+        unlock!(this, Self, name).set(Some(name));
     }
 
-    fn filters(&self) -> Vec<Filter> {
-        self.filters.clone()
+    fn filters(&self) -> Ref<'_, [Filter]> {
+        Ref::map(self.cell.borrow(), |c| &*c.filters)
     }
 
-    fn set_filters(&mut self, filters: Vec<Filter>) -> bool {
-        if filters != self.filters {
-            self.filters = filters;
+    fn set_filters(&self, filters: Box<[Filter]>) -> bool {
+        let mut write = self.cell.borrow_mut();
+        let changed = filters != write.filters;
+        write.filters = filters;
+        drop(write);
+        if changed {
             self.recheck_cache_as_bitmap();
-            true
-        } else {
-            false
         }
+        changed
     }
 
     fn alpha(&self) -> f64 {
         f64::from(self.color_transform().a_multiply)
     }
 
-    fn set_alpha(&mut self, value: f64) -> bool {
-        let changed = self.alpha() != value;
+    fn set_alpha(&self, value: f64) -> bool {
         self.set_transformed_by_script(true);
-        self.color_transform_mut().a_multiply = Fixed8::from_f64(value);
+        let value = Fixed8::from_f64(value);
+        let mut tf = self.color_transform.get();
+        let changed = tf.a_multiply != value;
+        tf.a_multiply = value;
+        self.color_transform.set(tf);
         changed
     }
 
@@ -561,21 +673,13 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     fn parent(&self) -> Option<DisplayObject<'gc>> {
-        self.parent
+        self.parent.get()
     }
 
     /// You should almost always use `DisplayObject.set_parent` instead, which
     /// properly handles 'orphan' movie clips
-    fn set_parent_ignoring_orphan_list(&mut self, parent: Option<DisplayObject<'gc>>) {
-        self.parent = parent;
-    }
-
-    fn next_avm1_clip(&self) -> Option<DisplayObject<'gc>> {
-        self.next_avm1_clip
-    }
-
-    fn set_next_avm1_clip(&mut self, node: Option<DisplayObject<'gc>>) {
-        self.next_avm1_clip = node;
+    fn set_parent_ignoring_orphan_list(this: &Write<Self>, parent: Option<DisplayObject<'gc>>) {
+        unlock!(this, Self, parent).set(parent)
     }
 
     fn avm1_removed(&self) -> bool {
@@ -615,12 +719,12 @@ impl<'gc> DisplayObjectBase<'gc> {
         self.flags.set(flags);
     }
 
-    pub fn sound_transform(&self) -> &SoundTransform {
-        &self.sound_transform
+    pub fn sound_transform(&self) -> SoundTransform {
+        self.sound_transform.get()
     }
 
-    pub fn set_sound_transform(&mut self, sound_transform: SoundTransform) {
-        self.sound_transform = sound_transform;
+    pub fn set_sound_transform(&self, sound_transform: SoundTransform) {
+        self.sound_transform.set(sound_transform);
     }
 
     fn visible(&self) -> bool {
@@ -642,11 +746,11 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     fn blend_shader(&self) -> Option<PixelBenderShaderHandle> {
-        self.blend_shader.clone()
+        self.cell.borrow().blend_shader.clone()
     }
 
-    fn set_blend_shader(&mut self, value: Option<PixelBenderShaderHandle>) {
-        self.blend_shader = value;
+    fn set_blend_shader(&self, value: Option<PixelBenderShaderHandle>) {
+        self.cell.borrow_mut().blend_shader = value;
     }
 
     /// The opaque background color of this display object.
@@ -693,25 +797,49 @@ impl<'gc> DisplayObjectBase<'gc> {
         self.set_flag(DisplayObjectFlags::TRANSFORMED_BY_SCRIPT, value);
     }
 
-    fn placed_by_script(&self) -> bool {
-        self.contains_flag(DisplayObjectFlags::PLACED_BY_SCRIPT)
+    fn placed_by_avm1_script(&self) -> bool {
+        self.contains_flag(DisplayObjectFlags::PLACED_BY_AVM1_SCRIPT)
     }
 
-    fn set_placed_by_script(&self, value: bool) {
-        self.set_flag(DisplayObjectFlags::PLACED_BY_SCRIPT, value);
+    fn set_placed_by_avm1_script(&self, value: bool) {
+        self.set_flag(DisplayObjectFlags::PLACED_BY_AVM1_SCRIPT, value);
+    }
+
+    fn placed_by_avm2_script(&self) -> bool {
+        self.contains_flag(DisplayObjectFlags::PLACED_BY_AVM2_SCRIPT)
+    }
+
+    fn set_placed_by_avm2_script(&self, value: bool) {
+        self.set_flag(DisplayObjectFlags::PLACED_BY_AVM2_SCRIPT, value);
+    }
+
+    fn being_removed_by_avm2(&self) -> bool {
+        self.contains_flag(DisplayObjectFlags::BEING_REMOVED_BY_AVM2)
+    }
+
+    fn set_being_removed_by_avm2(&self, value: bool) {
+        self.set_flag(DisplayObjectFlags::BEING_REMOVED_BY_AVM2, value);
+    }
+
+    fn manual_frame_construct(&self) -> bool {
+        self.contains_flag(DisplayObjectFlags::MANUAL_FRAME_CONSTRUCT)
+    }
+
+    fn set_manual_frame_construct(&self, value: bool) {
+        self.set_flag(DisplayObjectFlags::MANUAL_FRAME_CONSTRUCT, value);
     }
 
     fn is_bitmap_cached_preference(&self) -> bool {
         self.contains_flag(DisplayObjectFlags::CACHE_AS_BITMAP)
     }
 
-    fn set_bitmap_cached_preference(&mut self, value: bool) {
+    fn set_bitmap_cached_preference(&self, value: bool) {
         self.set_flag(DisplayObjectFlags::CACHE_AS_BITMAP, value);
         self.recheck_cache_as_bitmap();
     }
 
-    fn bitmap_cache_mut(&mut self) -> Option<&mut BitmapCache> {
-        self.cache.as_mut()
+    fn bitmap_cache_mut(&self) -> RefMut<'_, Option<BitmapCache>> {
+        RefMut::map(self.cell.borrow_mut(), |c| &mut c.cache)
     }
 
     /// Invalidates a cached bitmap, if it exists.
@@ -719,11 +847,11 @@ impl<'gc> DisplayObjectBase<'gc> {
     /// if there was a cache.
     /// Any subsequent calls will return false, indicating that you do not need to invalidate the ancestors.
     /// This is reset during rendering.
-    fn invalidate_cached_bitmap(&mut self) -> bool {
+    fn invalidate_cached_bitmap(&self) -> bool {
         if self.contains_flag(DisplayObjectFlags::CACHE_INVALIDATED) {
             return false;
         }
-        if let Some(cache) = &mut self.cache {
+        if let Some(cache) = &mut *self.bitmap_cache_mut() {
             cache.make_dirty();
         }
         self.set_flag(DisplayObjectFlags::CACHE_INVALIDATED, true);
@@ -734,12 +862,13 @@ impl<'gc> DisplayObjectBase<'gc> {
         self.set_flag(DisplayObjectFlags::CACHE_INVALIDATED, false);
     }
 
-    fn recheck_cache_as_bitmap(&mut self) {
-        let should_cache = self.is_bitmap_cached_preference() || !self.filters.is_empty();
-        if should_cache && self.cache.is_none() {
-            self.cache = Some(Default::default());
-        } else if !should_cache && self.cache.is_some() {
-            self.cache = None;
+    fn recheck_cache_as_bitmap(&self) {
+        let mut write = self.cell.borrow_mut();
+        let should_cache = self.is_bitmap_cached_preference() || !write.filters.is_empty();
+        if should_cache {
+            write.cache.get_or_insert_default();
+        } else {
+            write.cache = None;
         }
     }
 
@@ -768,27 +897,27 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     fn masker(&self) -> Option<DisplayObject<'gc>> {
-        self.masker
+        self.masker.get()
     }
 
-    fn set_masker(&mut self, node: Option<DisplayObject<'gc>>) {
-        self.masker = node;
+    fn set_masker(this: &Write<Self>, node: Option<DisplayObject<'gc>>) {
+        unlock!(this, Self, masker).set(node);
     }
 
     fn maskee(&self) -> Option<DisplayObject<'gc>> {
-        self.maskee
+        self.maskee.get()
     }
 
-    fn set_maskee(&mut self, node: Option<DisplayObject<'gc>>) {
-        self.maskee = node;
+    fn set_maskee(this: &Write<Self>, node: Option<DisplayObject<'gc>>) {
+        unlock!(this, Self, maskee).set(node);
     }
 
     fn meta_data(&self) -> Option<Avm2Object<'gc>> {
-        self.meta_data
+        self.meta_data.get()
     }
 
-    fn set_meta_data(&mut self, value: Avm2Object<'gc>) {
-        self.meta_data = Some(value);
+    fn set_meta_data(this: &Write<Self>, value: Avm2Object<'gc>) {
+        unlock!(this, Self, meta_data).set(Some(value));
     }
 
     pub fn has_matrix3d_stub(&self) -> bool {
@@ -798,18 +927,37 @@ impl<'gc> DisplayObjectBase<'gc> {
     pub fn set_has_matrix3d_stub(&self, value: bool) {
         self.set_flag(DisplayObjectFlags::HAS_MATRIX3D_STUB, value)
     }
+}
 
-    pub fn has_perspective_projection_stub(&self) -> bool {
-        self.contains_flag(DisplayObjectFlags::HAS_PERSPECTIVE_PROJECTION_STUB)
-    }
+/// Indicates which kind of bounds should be returned by `self_bounds`.
+/// In most cases `BoundsMode::Engine` should be used.
+#[derive(Copy, Clone, Debug)]
+pub enum BoundsMode {
+    /// The bounds visible on the stage (e.g. takes MorphShape ratio into
+    /// account). Used for hit testing and rendering.
+    Engine,
 
-    pub fn set_has_perspective_projection_stub(&self, value: bool) {
-        self.set_flag(DisplayObjectFlags::HAS_PERSPECTIVE_PROJECTION_STUB, value)
+    /// The bounds returned by ActionScript (e.g. doesn't take MorphShape
+    /// ratio into account - always uses ratio 0 AKA start shape).
+    /// This is used in AVM1 in MovieClip::getBounds(), getRect(), _width, _height, hitTest (object)
+    /// Used in AVM2 in DO::getBounds(), width, height, hitTestObject()
+    /// Used in both AVM1 and AVM2 for Transform.pixelBounds.
+    Script,
+
+    /// Like `BoundsMode::Script`, but excludes drawing and shape strokes from
+    /// the final bounds. This is used to implement AVM2 `DisplayObject.getRect`
+    ScriptWithoutStrokes,
+}
+
+impl BoundsMode {
+    pub fn includes_strokes(self) -> bool {
+        // All bounds modes except `ScriptWithoutStrokes` include strokes.
+        !matches!(self, BoundsMode::ScriptWithoutStrokes)
     }
 }
 
 struct DrawCacheInfo {
-    handle: BitmapHandle,
+    bitmap: BitmapInfo,
     dirty: bool,
     base_transform: Transform,
     bounds: Rectangle<Twips>,
@@ -817,11 +965,21 @@ struct DrawCacheInfo {
     filters: Vec<Filter>,
 }
 
-pub fn render_base<'gc>(this: DisplayObject<'gc>, context: &mut RenderContext<'_, 'gc>) {
-    if this.maskee().is_some() {
+pub fn render_base<'gc>(
+    this: DisplayObject<'gc>,
+    context: &mut RenderContext<'_, 'gc>,
+    options: RenderOptions,
+) {
+    if options.skip_masks && this.maskee().is_some() {
+        // Skip rendering masks (unless we are rendering one explicitly).
         return;
     }
-    context.transform_stack.push(this.base().transform());
+
+    if options.apply_transform {
+        let transform = this.base().transform(options.apply_matrix);
+        context.transform_stack.push(&transform);
+    }
+
     let blend_mode = this.blend_mode();
     let original_commands = if blend_mode != ExtendedBlendMode::Normal {
         Some(std::mem::take(&mut context.commands))
@@ -838,16 +996,16 @@ pub fn render_base<'gc>(this: DisplayObject<'gc>, context: &mut RenderContext<'_
             &context.stage.view_matrix(),
         );
         let name = this.name();
-        let mut filters: Vec<Filter> = this.filters();
+        let mut filters: Vec<Filter> = this.filters().to_owned();
         let swf_version = this.swf_version();
         filters.retain(|f| !f.impotent());
 
-        if let Some(cache) = this.base_mut(context.gc()).bitmap_cache_mut() {
+        if let Some(cache) = &mut *this.base().bitmap_cache_mut() {
             let width = bounds.width().to_pixels().ceil().max(0.0);
             let height = bounds.height().to_pixels().ceil().max(0.0);
             if width <= u16::MAX as f64 && height <= u16::MAX as f64 {
-                let width = width as u16;
-                let height = height as u16;
+                let width = width as u32;
+                let height = height as u32;
                 let mut filter_rect = Rectangle {
                     x_min: Twips::ZERO,
                     x_max: Twips::from_pixels_i32(width as i32),
@@ -873,13 +1031,13 @@ pub fn render_base<'gc>(this: DisplayObject<'gc>, context: &mut RenderContext<'_
                         base_transform.matrix,
                         width,
                         height,
-                        filter_rect.width() as u16,
-                        filter_rect.height() as u16,
+                        filter_rect.width() as u32,
+                        filter_rect.height() as u32,
                         draw_offset,
                         swf_version,
                     );
-                    cache_info = cache.handle().map(|handle| DrawCacheInfo {
-                        handle,
+                    cache_info = cache.bitmap().map(|bitmap| DrawCacheInfo {
+                        bitmap,
                         dirty: true,
                         base_transform,
                         bounds,
@@ -887,8 +1045,8 @@ pub fn render_base<'gc>(this: DisplayObject<'gc>, context: &mut RenderContext<'_
                         filters,
                     });
                 } else {
-                    cache_info = cache.handle().map(|handle| DrawCacheInfo {
-                        handle,
+                    cache_info = cache.bitmap().map(|bitmap| DrawCacheInfo {
+                        bitmap,
                         dirty: false,
                         base_transform,
                         bounds,
@@ -932,6 +1090,8 @@ pub fn render_base<'gc>(this: DisplayObject<'gc>, context: &mut RenderContext<'_
                     ty: -offset_y,
                     ..cache_info.base_transform.matrix
                 },
+                perspective_projection: cache_info.base_transform.perspective_projection,
+                tz: Default::default(),
             });
             let mut offscreen_context = RenderContext {
                 renderer: context.renderer,
@@ -939,14 +1099,16 @@ pub fn render_base<'gc>(this: DisplayObject<'gc>, context: &mut RenderContext<'_
                 cache_draws: context.cache_draws,
                 gc_context: context.gc_context,
                 library: context.library,
+                ui: context.ui,
                 transform_stack: &mut transform_stack,
                 is_offscreen: true,
                 use_bitmap_cache: true,
                 stage: context.stage,
+                player_runtime: context.player_runtime,
             };
             this.render_self(&mut offscreen_context);
             offscreen_context.cache_draws.push(BitmapCacheEntry {
-                handle: cache_info.handle.clone(),
+                handle: cache_info.bitmap.handle.clone(),
                 commands: offscreen_context.commands,
                 clear: this.opaque_background().unwrap_or_default(),
                 filters: cache_info.filters,
@@ -954,21 +1116,30 @@ pub fn render_base<'gc>(this: DisplayObject<'gc>, context: &mut RenderContext<'_
         }
 
         // When rendering it back, ensure we're only keeping the translation - scale/rotation is within the image already
-        apply_standard_mask_and_scroll(this, context, |context| {
-            context.commands.render_bitmap(
-                cache_info.handle,
-                Transform {
-                    matrix: Matrix {
-                        tx: context.transform_stack.transform().matrix.tx + offset_x,
-                        ty: context.transform_stack.transform().matrix.ty + offset_y,
-                        ..Default::default()
+        apply_standard_mask_and_scroll(
+            this,
+            context,
+            |context| {
+                let region = cache_info.bitmap.full_region();
+                context.commands.render_bitmap(
+                    cache_info.bitmap.handle,
+                    Transform {
+                        matrix: Matrix {
+                            tx: context.transform_stack.transform().matrix.tx + offset_x,
+                            ty: context.transform_stack.transform().matrix.ty + offset_y,
+                            ..Default::default()
+                        },
+                        color_transform: cache_info.base_transform.color_transform,
+                        perspective_projection: cache_info.base_transform.perspective_projection,
+                        tz: cache_info.base_transform.tz,
                     },
-                    color_transform: cache_info.base_transform.color_transform,
-                },
-                true,
-                PixelSnapping::Always, // cacheAsBitmap forces pixel snapping
-            )
-        });
+                    true,
+                    PixelSnapping::Always, // cacheAsBitmap forces pixel snapping
+                    region,
+                )
+            },
+            &options,
+        );
     } else {
         if let Some(background) = this.opaque_background() {
             // This is intended for use with cacheAsBitmap, but can be set for non-cached objects too
@@ -982,7 +1153,12 @@ pub fn render_base<'gc>(this: DisplayObject<'gc>, context: &mut RenderContext<'_
                 .commands
                 .draw_rect(background, Matrix::create_box_from_rectangle(&bounds));
         }
-        apply_standard_mask_and_scroll(this, context, |context| this.render_self(context));
+        apply_standard_mask_and_scroll(
+            this,
+            context,
+            |context| this.render_self(context),
+            &options,
+        );
     }
 
     if let Some(original_commands) = original_commands {
@@ -990,11 +1166,14 @@ pub fn render_base<'gc>(this: DisplayObject<'gc>, context: &mut RenderContext<'_
         // If there's nothing to draw, throw away the blend entirely.
         if !sub_commands.is_empty() {
             let render_blend_mode = if let ExtendedBlendMode::Shader = blend_mode {
-                // Note - Flash appears to let you set `dobj.blendMode = BlendMode.SHADER` without
-                // having `dobj.blendShader` result, but the resulting rendered displayobject
-                // seems to be corrupted. For now, let's panic, and see if any swfs actually
-                // rely on this behavior.
-                RenderBlendMode::Shader(this.blend_shader().expect("Missing blend shader"))
+                // Note - Flash appears to let you set blend mode to shader
+                // without having blend shader set.  In this case, Flash seems
+                // to fall back to a normal blend.
+                if let Some(shader) = this.blend_shader() {
+                    RenderBlendMode::Shader(shader)
+                } else {
+                    RenderBlendMode::Builtin(swf::BlendMode::Normal)
+                }
             } else {
                 RenderBlendMode::Builtin(blend_mode.try_into().unwrap())
             };
@@ -1002,7 +1181,9 @@ pub fn render_base<'gc>(this: DisplayObject<'gc>, context: &mut RenderContext<'_
         }
     }
 
-    context.transform_stack.pop();
+    if options.apply_transform {
+        context.transform_stack.pop();
+    }
 }
 
 /// This applies the **standard** method of `mask` and `scrollRect`.
@@ -1013,6 +1194,7 @@ pub fn apply_standard_mask_and_scroll<'gc, F>(
     this: DisplayObject<'gc>,
     context: &mut RenderContext<'_, 'gc>,
     draw: F,
+    options: &RenderOptions,
 ) where
     F: FnOnce(&mut RenderContext<'_, 'gc>),
 {
@@ -1036,14 +1218,20 @@ pub fn apply_standard_mask_and_scroll<'gc, F>(
         context.transform_stack.push(&Transform {
             matrix: Matrix::translate(-rect.x_min, -rect.y_min),
             color_transform: Default::default(),
+            perspective_projection: None,
+            tz: 0.0,
         });
     }
 
-    let mask = this.masker();
+    let mask = this.get_render_mask();
     let mut mask_transform = ruffle_render::transform::Transform::default();
-    if let Some(m) = mask {
-        mask_transform.matrix = this.global_to_local_matrix().unwrap_or_default();
+    if let RenderMask::Stencil(m) | RenderMask::Alpha(m) = mask {
+        if options.apply_transform {
+            mask_transform.matrix = this.global_to_local_matrix().unwrap_or_default();
+        }
         mask_transform.matrix *= m.local_to_global_matrix();
+    }
+    if let RenderMask::Stencil(m) = mask {
         context.commands.push_mask();
         context.transform_stack.push(&mask_transform);
         m.render_self(context);
@@ -1069,7 +1257,30 @@ pub fn apply_standard_mask_and_scroll<'gc, F>(
         context.commands.activate_mask();
     }
 
-    draw(context);
+    if let RenderMask::Alpha(m) = mask {
+        let original_commands = std::mem::take(&mut context.commands);
+
+        draw(context);
+
+        let maskee_commands = std::mem::take(&mut context.commands);
+
+        context.transform_stack.push(&mask_transform);
+        let options = RenderOptions {
+            skip_masks: false,
+            apply_matrix: false,
+            ..Default::default()
+        };
+        m.render_with_options(context, options);
+        context.transform_stack.pop();
+
+        let mask_commands = std::mem::replace(&mut context.commands, original_commands);
+
+        context
+            .commands
+            .render_alpha_mask(maskee_commands, mask_commands);
+    } else {
+        draw(context);
+    }
 
     if let Some(rect_mat) = scroll_rect_matrix {
         // Draw the rectangle again after deactivating the mask,
@@ -1079,7 +1290,7 @@ pub fn apply_standard_mask_and_scroll<'gc, F>(
         context.commands.pop_mask();
     }
 
-    if let Some(m) = mask {
+    if let RenderMask::Stencil(m) = mask {
         context.commands.deactivate_mask();
         context.transform_stack.push(&mask_transform);
         m.render_self(context);
@@ -1102,6 +1313,7 @@ pub fn apply_standard_mask_and_scroll<'gc, F>(
         Avm1Button(Avm1Button<'gc>),
         Avm2Button(Avm2Button<'gc>),
         EditText(EditText<'gc>),
+        TextLine(TextLine<'gc>),
         Graphic(Graphic<'gc>),
         MorphShape(MorphShape<'gc>),
         MovieClip(MovieClip<'gc>),
@@ -1113,23 +1325,36 @@ pub fn apply_standard_mask_and_scroll<'gc, F>(
 pub trait TDisplayObject<'gc>:
     'gc + Clone + Copy + Collect<'gc> + Debug + Into<DisplayObject<'gc>>
 {
-    fn base<'a>(&'a self) -> Ref<'a, DisplayObjectBase<'gc>>;
-    fn base_mut<'a>(&'a self, mc: &Mutation<'gc>) -> RefMut<'a, DisplayObjectBase<'gc>>;
+    fn base(self) -> Gc<'gc, DisplayObjectBase<'gc>>;
+
+    #[no_dynamic]
+    fn as_ptr(self) -> *const DisplayObjectPtr {
+        Gc::as_ptr(self.base()).cast()
+    }
 
     /// The `SCALE_ROTATION_CACHED` flag should only be set in SWFv5+.
     /// So scaling/rotation values always have to get recalculated from the matrix in SWFv4.
-    fn set_scale_rotation_cached(&self) {
-        if self.swf_version() >= 5 {
+    /// SWF version 0 means non-SWF content (a loaded image); since loading images requires
+    /// `loadMovie` (SWFv5+) or `MovieClipLoader` (SWFv6+), this can't occur in a SWFv4 context.
+    /// Therefore, loaded images are supposed to work the way SWF >= 5 movies do in this regard,
+    /// but the SWF version of the MovieClips created for loaded images can't inherit their
+    /// version from the loading movie - they have to be reported as -1 to ActionScript.
+    #[no_dynamic]
+    fn set_scale_rotation_cached(self) {
+        if self.swf_version() == 0 || self.swf_version() >= 5 {
             self.base().set_scale_rotation_cached(true);
         }
     }
 
-    fn id(&self) -> CharacterId;
-    fn depth(&self) -> Depth {
+    fn id(self) -> CharacterId;
+
+    #[no_dynamic]
+    fn depth(self) -> Depth {
         self.base().depth()
     }
 
-    fn set_depth(&self, depth: Depth) {
+    #[no_dynamic]
+    fn set_depth(self, depth: Depth) {
         self.base().set_depth(depth)
     }
 
@@ -1137,47 +1362,64 @@ pub trait TDisplayObject<'gc>:
     /// These bounds do **not** include child DisplayObjects.
     /// To get the bounds including children, use `bounds`, `local_bounds`, or `world_bounds`.
     ///
+    /// The `mode` parameter indicates which kind of bounds to return:
+    /// - `BoundsMode::Engine`: Actual visual bounds (for hit testing, rendering)
+    /// - `BoundsMode::Script`: Bounds as reported by ActionScript (some objects like MorphShape
+    ///   always return the start shape's bounds)
+    ///
     /// Implementors must override this method.
     /// Leaf DisplayObjects should return their bounds.
-    /// Composite DisplayObjects that only contain children should return `&Default::default()`
-    fn self_bounds(&self) -> Rectangle<Twips>;
+    /// Composite DisplayObjects that only contain children should return `Default::default()`
+    fn self_bounds(self, mode: BoundsMode) -> Rectangle<Twips>;
 
     /// The untransformed bounding box of this object including children.
-    fn bounds(&self) -> Rectangle<Twips> {
-        self.bounds_with_transform(&Matrix::default())
+    #[no_dynamic]
+    fn bounds(self, mode: BoundsMode) -> Rectangle<Twips> {
+        self.bounds_with_transform(&Matrix::default(), mode)
     }
 
     /// The local bounding box of this object including children, in its parent's coordinate system.
-    fn local_bounds(&self) -> Rectangle<Twips> {
-        self.bounds_with_transform(self.base().matrix())
+    #[no_dynamic]
+    fn local_bounds(self, mode: BoundsMode) -> Rectangle<Twips> {
+        self.bounds_with_transform(&self.base().matrix(), mode)
     }
 
     /// The world bounding box of this object including children, relative to the stage.
-    fn world_bounds(&self) -> Rectangle<Twips> {
-        self.bounds_with_transform(&self.local_to_global_matrix())
+    ///
+    /// For an object with a scroll rect, this is the area of the stage the
+    /// scroll rect is visible in.
+    #[no_dynamic]
+    fn world_bounds(self, mode: BoundsMode) -> Rectangle<Twips> {
+        // `bounds_with_transform` returns the scroll rect's size starting at
+        // the origin, so we must not apply the scroll rect's own translation.
+        self.bounds_with_transform(&self.local_to_global_matrix_without_own_scroll_rect(), mode)
     }
 
     /// The world bounding box of this object, as reported by `Transform.pixelBounds`.
-    fn pixel_bounds(&self) -> Rectangle<Twips> {
-        self.world_bounds()
+    fn pixel_bounds(self, mode: BoundsMode) -> Rectangle<Twips> {
+        self.world_bounds(mode)
     }
 
     /// Bounds used for drawing debug rects and picking objects.
-    fn debug_rect_bounds(&self) -> Rectangle<Twips> {
+    #[no_dynamic]
+    fn debug_rect_bounds(self) -> Rectangle<Twips> {
         // Make the rect at least as big as highlight bounds to ensure that anything
         // interactive is also highlighted even if not included in world bounds.
         let highlight_bounds = self
             .as_interactive()
             .map(|int| int.highlight_bounds())
             .unwrap_or_default();
-        self.world_bounds().union(&highlight_bounds)
+        self.world_bounds(BoundsMode::Engine)
+            .union(&highlight_bounds)
     }
 
     /// Gets the bounds of this object and all children, transformed by a given matrix.
     /// This function recurses down and transforms the AABB each child before adding
     /// it to the bounding box. This gives a tighter AABB then if we simply transformed
     /// the overall AABB.
-    fn bounds_with_transform(&self, matrix: &Matrix) -> Rectangle<Twips> {
+    ///
+    /// The `mode` parameter indicates which kind of bounds to return.
+    fn bounds_with_transform(self, matrix: &Matrix, mode: BoundsMode) -> Rectangle<Twips> {
         // A scroll rect completely overrides an object's bounds,
         // and can even grow the bounding box to be larger than the actual content
         if let Some(scroll_rect) = self.scroll_rect() {
@@ -1190,12 +1432,12 @@ pub trait TDisplayObject<'gc>:
                 };
         }
 
-        let mut bounds = *matrix * self.self_bounds();
+        let mut bounds = *matrix * self.self_bounds(mode);
 
         if let Some(ctr) = self.as_container() {
             for child in ctr.iter_render_list() {
-                let matrix = *matrix * *child.base().matrix();
-                bounds = bounds.union(&child.bounds_with_transform(&matrix));
+                let matrix = *matrix * child.base().matrix();
+                bounds = bounds.union(&child.bounds_with_transform(&matrix, mode));
             }
         }
 
@@ -1206,25 +1448,26 @@ pub trait TDisplayObject<'gc>:
     /// This differs from the bounds that are exposed to Flash, in two main ways:
     /// - It may be larger if filters are applied which will increase the size of what's shown
     /// - It does not respect scroll rects
+    ///
+    /// Uses `BoundsMode::Engine` as this is for rendering purposes.
     fn render_bounds_with_transform(
-        &self,
+        self,
         matrix: &Matrix,
         include_own_filters: bool,
         view_matrix: &Matrix,
     ) -> Rectangle<Twips> {
-        let mut bounds = *matrix * self.self_bounds();
+        let mut bounds = *matrix * self.self_bounds(BoundsMode::Engine);
 
         if let Some(ctr) = self.as_container() {
             for child in ctr.iter_render_list() {
-                let matrix = *matrix * *child.base().matrix();
+                let matrix = *matrix * child.base().matrix();
                 bounds =
                     bounds.union(&child.render_bounds_with_transform(&matrix, true, view_matrix));
             }
         }
 
         if include_own_filters {
-            let filters = self.filters();
-            for mut filter in filters {
+            for mut filter in self.filters().iter().cloned() {
                 filter.scale(view_matrix.a, view_matrix.d);
                 bounds = filter.calculate_dest_rect(bounds);
             }
@@ -1233,32 +1476,51 @@ pub trait TDisplayObject<'gc>:
         bounds
     }
 
-    fn place_frame(&self) -> u16 {
+    #[no_dynamic]
+    fn place_frame(self) -> u16 {
         self.base().place_frame()
     }
-    fn set_place_frame(&self, frame: u16) {
+
+    #[no_dynamic]
+    fn set_place_frame(self, frame: u16) {
         self.base().set_place_frame(frame)
     }
 
     /// Sets the matrix of this object.
     /// This does NOT invalidate the cache, as it's often used with other operations.
     /// It is the callers responsibility to do so.
-    fn set_matrix(&self, gc_context: &Mutation<'gc>, matrix: Matrix) {
-        self.base_mut(gc_context).set_matrix(matrix);
+    fn set_matrix(self, matrix: Matrix) {
+        self.base().set_matrix(matrix);
     }
 
     /// Sets the color transform of this object.
     /// This does NOT invalidate the cache, as it's often used with other operations.
     /// It is the callers responsibility to do so.
-    fn set_color_transform(&self, gc_context: &Mutation<'gc>, color_transform: ColorTransform) {
-        self.base_mut(gc_context)
-            .set_color_transform(color_transform)
+    #[no_dynamic]
+    fn set_color_transform(self, color_transform: ColorTransform) {
+        self.base().set_color_transform(color_transform)
     }
 
-    /// Should only be used to implement 'Transform.concatenatedMatrix'
-    fn local_to_global_matrix_without_own_scroll_rect(&self) -> Matrix {
+    /// Sets the perspective projection of this object.
+    /// This invalidates any ancestors cacheAsBitmap automatically.
+    fn set_perspective_projection(self, perspective_projection: Option<PerspectiveProjection>) {
+        if self
+            .base()
+            .set_perspective_projection(perspective_projection)
+            && let Some(parent) = self.parent()
+        {
+            // Self-transform changes are automatically handled,
+            // we only want to inform ancestors to avoid unnecessary invalidations for tx/ty
+            parent.invalidate_cached_bitmap();
+        }
+    }
+
+    /// Returns the matrix for transforming from this object's local space to global stage space,
+    /// without applying the translation of this object's own scroll rect.
+    #[no_dynamic]
+    fn local_to_global_matrix_without_own_scroll_rect(self) -> Matrix {
         let mut node = self.parent();
-        let mut matrix = *self.base().matrix();
+        let mut matrix = self.base().matrix();
         while let Some(display_object) = node {
             // We want to transform to Stage-local coordinates,
             // so do *not* apply the Stage's matrix
@@ -1268,14 +1530,14 @@ pub trait TDisplayObject<'gc>:
             if let Some(rect) = display_object.scroll_rect() {
                 matrix = Matrix::translate(-rect.x_min, -rect.y_min) * matrix;
             }
-            matrix = *display_object.base().matrix() * matrix;
+            matrix = display_object.base().matrix() * matrix;
             node = display_object.parent();
         }
         matrix
     }
 
     /// Returns the matrix for transforming from this object's local space to global stage space.
-    fn local_to_global_matrix(&self) -> Matrix {
+    fn local_to_global_matrix(self) -> Matrix {
         let mut matrix = Matrix::IDENTITY;
         if let Some(rect) = self.scroll_rect() {
             matrix = Matrix::translate(-rect.x_min, -rect.y_min) * matrix;
@@ -1285,25 +1547,42 @@ pub trait TDisplayObject<'gc>:
 
     /// Returns the matrix for transforming from global stage to this object's local space.
     /// `None` is returned if the object has zero scale.
-    fn global_to_local_matrix(&self) -> Option<Matrix> {
+    #[no_dynamic]
+    fn global_to_local_matrix(self) -> Option<Matrix> {
         self.local_to_global_matrix().inverse()
     }
 
     /// Converts a local position to a global stage position
-    fn local_to_global(&self, local: Point<Twips>) -> Point<Twips> {
+    #[no_dynamic]
+    fn local_to_global(self, local: Point<Twips>) -> Point<Twips> {
         self.local_to_global_matrix() * local
     }
 
     /// Converts a local position on the stage to a local position on this display object
     /// Returns `None` if the object has zero scale.
-    fn global_to_local(&self, global: Point<Twips>) -> Option<Point<Twips>> {
+    #[no_dynamic]
+    fn global_to_local(self, global: Point<Twips>) -> Option<Point<Twips>> {
         self.global_to_local_matrix().map(|matrix| matrix * global)
+    }
+
+    /// Whether `global` falls inside this object's `scrollRect` viewport.
+    ///
+    /// No `scrollRect` means the object does not clip, so this returns `true`.
+    /// A singular transform (`global_to_local` is `None`) is treated as outside.
+    #[no_dynamic]
+    fn global_in_scroll_rect(self, global: Point<Twips>) -> bool {
+        let Some(scroll_rect) = self.scroll_rect() else {
+            return true;
+        };
+        self.global_to_local(global)
+            .is_some_and(|local| scroll_rect.contains(local))
     }
 
     /// Converts the mouse position on the stage to a local position on this display object.
     /// If the object has zero scale, then the stage `TWIPS_TO_PIXELS` matrix will be used.
     /// This matches Flash's behavior for `mouseX`/`mouseY` on an object with zero scale.
-    fn local_mouse_position(&self, context: &UpdateContext<'gc>) -> Point<Twips> {
+    #[no_dynamic]
+    fn local_mouse_position(self, context: &UpdateContext<'gc>) -> Point<Twips> {
         let stage = context.stage;
         let pixel_ratio = stage.view_matrix().a;
         let virtual_to_device = Matrix::scale(pixel_ratio, pixel_ratio);
@@ -1328,45 +1607,65 @@ pub trait TDisplayObject<'gc>:
 
     /// The `x` position in pixels of this display object in local space.
     /// Returned by the `_x`/`x` ActionScript properties.
-    fn x(&self) -> Twips {
+    fn x(self) -> Twips {
         self.base().x()
     }
 
     /// Sets the `x` position in pixels of this display object in local space.
     /// Set by the `_x`/`x` ActionScript properties.
     /// This invalidates any ancestors cacheAsBitmap automatically.
-    fn set_x(&self, gc_context: &Mutation<'gc>, x: Twips) {
-        if self.base_mut(gc_context).set_x(x) {
-            if let Some(parent) = self.parent() {
-                // Self-transform changes are automatically handled,
-                // we only want to inform ancestors to avoid unnecessary invalidations for tx/ty
-                parent.invalidate_cached_bitmap(gc_context);
-            }
+    fn set_x(self, x: Twips) {
+        if self.base().set_x(x)
+            && let Some(parent) = self.parent()
+        {
+            // Self-transform changes are automatically handled,
+            // we only want to inform ancestors to avoid unnecessary invalidations for tx/ty
+            parent.invalidate_cached_bitmap();
         }
     }
 
     /// The `y` position in pixels of this display object in local space.
     /// Returned by the `_y`/`y` ActionScript properties.
-    fn y(&self) -> Twips {
+    fn y(self) -> Twips {
         self.base().y()
     }
 
     /// Sets the `y` position in pixels of this display object in local space.
     /// Set by the `_y`/`y` ActionScript properties.
     /// This invalidates any ancestors cacheAsBitmap automatically.
-    fn set_y(&self, gc_context: &Mutation<'gc>, y: Twips) {
-        if self.base_mut(gc_context).set_y(y) {
-            if let Some(parent) = self.parent() {
-                // Self-transform changes are automatically handled,
-                // we only want to inform ancestors to avoid unnecessary invalidations for tx/ty
-                parent.invalidate_cached_bitmap(gc_context);
-            }
+    fn set_y(self, y: Twips) {
+        if self.base().set_y(y)
+            && let Some(parent) = self.parent()
+        {
+            // Self-transform changes are automatically handled,
+            // we only want to inform ancestors to avoid unnecessary invalidations for tx/ty
+            parent.invalidate_cached_bitmap();
+        }
+    }
+
+    /// The `z` position in local space.
+    /// Returned by the `z` ActionScript properties.
+    fn z(self) -> f64 {
+        self.base().z()
+    }
+
+    /// Sets the `z` position of this display object in local space.
+    /// Set by the `z` ActionScript properties.
+    /// This invalidates any ancestors cacheAsBitmap automatically.
+    fn set_z(self, z: f64) {
+        if self.base().set_z(z)
+            && let Some(parent) = self.parent()
+        {
+            // Self-transform changes are automatically handled,
+            // we only want to inform ancestors to avoid unnecessary invalidations for tx/ty
+            parent.invalidate_cached_bitmap();
         }
     }
 
     /// The rotation in degrees this display object in local space.
     /// Returned by the `_rotation`/`rotation` ActionScript properties.
-    fn rotation(&self) -> Degrees {
+    #[no_dynamic]
+    fn rotation(self) -> Degrees {
         let degrees = self.base().rotation();
         self.set_scale_rotation_cached();
         degrees
@@ -1375,20 +1674,22 @@ pub trait TDisplayObject<'gc>:
     /// Sets the rotation in degrees this display object in local space.
     /// Set by the `_rotation`/`rotation` ActionScript properties.
     /// This invalidates any ancestors cacheAsBitmap automatically.
-    fn set_rotation(&self, gc_context: &Mutation<'gc>, radians: Degrees) {
-        if self.base_mut(gc_context).set_rotation(radians) {
+    #[no_dynamic]
+    fn set_rotation(self, radians: Degrees) {
+        if self.base().set_rotation(radians) {
             self.set_scale_rotation_cached();
             if let Some(parent) = self.parent() {
                 // Self-transform changes are automatically handled,
                 // we only want to inform ancestors to avoid unnecessary invalidations for tx/ty
-                parent.invalidate_cached_bitmap(gc_context);
+                parent.invalidate_cached_bitmap();
             }
         }
     }
 
     /// The X axis scale for this display object in local space.
     /// Returned by the `_xscale`/`scaleX` ActionScript properties.
-    fn scale_x(&self) -> Percent {
+    #[no_dynamic]
+    fn scale_x(self) -> Percent {
         let percent = self.base().scale_x();
         self.set_scale_rotation_cached();
         percent
@@ -1397,20 +1698,22 @@ pub trait TDisplayObject<'gc>:
     /// Sets the X axis scale for this display object in local space.
     /// Set by the `_xscale`/`scaleX` ActionScript properties.
     /// This invalidates any ancestors cacheAsBitmap automatically.
-    fn set_scale_x(&self, gc_context: &Mutation<'gc>, value: Percent) {
-        if self.base_mut(gc_context).set_scale_x(value) {
+    #[no_dynamic]
+    fn set_scale_x(self, value: Percent) {
+        if self.base().set_scale_x(value) {
             self.set_scale_rotation_cached();
             if let Some(parent) = self.parent() {
                 // Self-transform changes are automatically handled,
                 // we only want to inform ancestors to avoid unnecessary invalidations for tx/ty
-                parent.invalidate_cached_bitmap(gc_context);
+                parent.invalidate_cached_bitmap();
             }
         }
     }
 
     /// The Y axis scale for this display object in local space.
     /// Returned by the `_yscale`/`scaleY` ActionScript properties.
-    fn scale_y(&self) -> Percent {
+    #[no_dynamic]
+    fn scale_y(self) -> Percent {
         let percent = self.base().scale_y();
         self.set_scale_rotation_cached();
         percent
@@ -1419,30 +1722,30 @@ pub trait TDisplayObject<'gc>:
     /// Sets the Y axis scale for this display object in local space.
     /// Returned by the `_yscale`/`scaleY` ActionScript properties.
     /// This invalidates any ancestors cacheAsBitmap automatically.
-    fn set_scale_y(&self, gc_context: &Mutation<'gc>, value: Percent) {
-        if self.base_mut(gc_context).set_scale_y(value) {
+    #[no_dynamic]
+    fn set_scale_y(self, value: Percent) {
+        if self.base().set_scale_y(value) {
             self.set_scale_rotation_cached();
             if let Some(parent) = self.parent() {
                 // Self-transform changes are automatically handled,
                 // we only want to inform ancestors to avoid unnecessary invalidations for tx/ty
-                parent.invalidate_cached_bitmap(gc_context);
+                parent.invalidate_cached_bitmap();
             }
         }
     }
 
     /// Gets the pixel width of the AABB containing this display object in local space.
     /// Returned by the ActionScript `_width`/`width` properties.
-    fn width(&self) -> f64 {
-        self.local_bounds().width().to_pixels()
+    fn width(self) -> f64 {
+        self.local_bounds(BoundsMode::Script).width().to_pixels()
     }
 
     /// Sets the pixel width of this display object in local space.
     /// The width is based on the AABB of the object.
     /// Set by the ActionScript `_width`/`width` properties.
     /// This does odd things on rotated clips to match the behavior of Flash.
-    fn set_width(&self, context: &mut UpdateContext<'gc>, value: f64) {
-        let gc_context = context.gc();
-        let object_bounds = self.bounds();
+    fn set_width(self, _context: &mut UpdateContext<'gc>, value: f64) {
+        let object_bounds = self.bounds(BoundsMode::Script);
         let object_width = object_bounds.width().to_pixels();
         let object_height = object_bounds.height().to_pixels();
         let aspect_ratio = object_height / object_width;
@@ -1475,22 +1778,21 @@ pub trait TDisplayObject<'gc>:
             new_scale_y = 0.0;
         }
 
-        self.set_scale_x(gc_context, Percent::from_unit(new_scale_x));
-        self.set_scale_y(gc_context, Percent::from_unit(new_scale_y));
+        self.set_scale_x(Percent::from_unit(new_scale_x));
+        self.set_scale_y(Percent::from_unit(new_scale_y));
     }
 
     /// Gets the pixel height of the AABB containing this display object in local space.
     /// Returned by the ActionScript `_height`/`height` properties.
-    fn height(&self) -> f64 {
-        self.local_bounds().height().to_pixels()
+    fn height(self) -> f64 {
+        self.local_bounds(BoundsMode::Script).height().to_pixels()
     }
 
     /// Sets the pixel height of this display object in local space.
     /// Set by the ActionScript `_height`/`height` properties.
     /// This does odd things on rotated clips to match the behavior of Flash.
-    fn set_height(&self, context: &mut UpdateContext<'gc>, value: f64) {
-        let gc_context = context.gc();
-        let object_bounds = self.bounds();
+    fn set_height(self, _context: &mut UpdateContext<'gc>, value: f64) {
+        let object_bounds = self.bounds(BoundsMode::Script);
         let object_width = object_bounds.width().to_pixels();
         let object_height = object_bounds.height().to_pixels();
         let aspect_ratio = object_width / object_height;
@@ -1523,14 +1825,29 @@ pub trait TDisplayObject<'gc>:
             new_scale_y = 0.0;
         }
 
-        self.set_scale_x(gc_context, Percent::from_unit(new_scale_x));
-        self.set_scale_y(gc_context, Percent::from_unit(new_scale_y));
+        self.set_scale_x(Percent::from_unit(new_scale_x));
+        self.set_scale_y(Percent::from_unit(new_scale_y));
     }
+
+    #[no_dynamic]
+    fn ratio(self) -> u16 {
+        self.base().ratio.get()
+    }
+
+    #[no_dynamic]
+    fn set_ratio(self, context: &mut UpdateContext<'gc>, ratio: u16) {
+        self.base().ratio.set(ratio);
+        self.invalidate_cached_bitmap();
+        self.on_ratio_changed(context, ratio);
+    }
+
+    fn on_ratio_changed(self, _context: &mut UpdateContext<'gc>, _new_ratio: u16) {}
 
     /// The opacity of this display object.
     /// 1 is fully opaque.
     /// Returned by the `_alpha`/`alpha` ActionScript properties.
-    fn alpha(&self) -> f64 {
+    #[no_dynamic]
+    fn alpha(self) -> f64 {
         self.base().alpha()
     }
 
@@ -1538,34 +1855,39 @@ pub trait TDisplayObject<'gc>:
     /// 1 is fully opaque.
     /// Set by the `_alpha`/`alpha` ActionScript properties.
     /// This invalidates any cacheAsBitmap automatically.
-    fn set_alpha(&self, gc_context: &Mutation<'gc>, value: f64) {
-        if self.base_mut(gc_context).set_alpha(value) {
-            if let Some(parent) = self.parent() {
-                // Self-transform changes are automatically handled
-                parent.invalidate_cached_bitmap(gc_context);
-            }
+    #[no_dynamic]
+    fn set_alpha(self, value: f64) {
+        if self.base().set_alpha(value)
+            && let Some(parent) = self.parent()
+        {
+            // Self-transform changes are automatically handled
+            parent.invalidate_cached_bitmap();
         }
     }
 
-    fn name(&self) -> Option<AvmString<'gc>> {
+    #[no_dynamic]
+    fn name(self) -> Option<AvmString<'gc>> {
         self.base().name()
     }
-    fn set_name(&self, gc_context: &Mutation<'gc>, name: AvmString<'gc>) {
-        self.base_mut(gc_context).set_name(name)
+
+    #[no_dynamic]
+    fn set_name(self, mc: &Mutation<'gc>, name: AvmString<'gc>) {
+        DisplayObjectBase::set_name(Gc::write(mc, self.base()), name)
     }
 
-    fn filters(&self) -> Vec<Filter> {
-        self.base().filters()
+    fn filters(self) -> Ref<'gc, [Filter]> {
+        Gc::as_ref(self.base()).filters()
     }
 
-    fn set_filters(&self, gc_context: &Mutation<'gc>, filters: Vec<Filter>) {
-        if self.base_mut(gc_context).set_filters(filters) {
-            self.invalidate_cached_bitmap(gc_context);
+    fn set_filters(self, filters: Box<[Filter]>) {
+        if self.base().set_filters(filters) {
+            self.invalidate_cached_bitmap();
         }
     }
 
     /// Returns the dot-syntax path to this display object, e.g. `_level0.foo.clip`
-    fn path(&self) -> WString {
+    #[no_dynamic]
+    fn path(self) -> WString {
         if let Some(parent) = self.avm1_parent() {
             let mut path = parent.path();
             path.push_byte(b'.');
@@ -1580,7 +1902,8 @@ pub trait TDisplayObject<'gc>:
 
     /// Returns the Flash 4 slash-syntax path to this display object, e.g. `/foo/clip`.
     /// Returned by the `_target` property in AVM1.
-    fn slash_path(&self) -> WString {
+    #[no_dynamic]
+    fn slash_path(self) -> WString {
         fn build_slash_path(object: DisplayObject<'_>) -> WString {
             if let Some(parent) = object.avm1_parent() {
                 let mut path = build_slash_path(parent);
@@ -1602,17 +1925,20 @@ pub trait TDisplayObject<'gc>:
         }
 
         if self.avm1_parent().is_some() {
-            build_slash_path((*self).into())
+            build_slash_path(self)
         } else {
             // _target of _level0 should just be '/'.
             WString::from_unit(b'/'.into())
         }
     }
 
-    fn clip_depth(&self) -> Depth {
+    #[no_dynamic]
+    fn clip_depth(self) -> Depth {
         self.base().clip_depth()
     }
-    fn set_clip_depth(&self, depth: Depth) {
+
+    #[no_dynamic]
+    fn set_clip_depth(self, depth: Depth) {
         self.base().set_clip_depth(depth);
     }
 
@@ -1620,17 +1946,18 @@ pub trait TDisplayObject<'gc>:
     ///
     /// This version of the function merely exposes the display object parent,
     /// without any further filtering.
-    fn parent(&self) -> Option<DisplayObject<'gc>> {
+    #[no_dynamic]
+    fn parent(self) -> Option<DisplayObject<'gc>> {
         self.base().parent()
     }
 
     /// Set the parent of this display object.
-    fn set_parent(&self, context: &mut UpdateContext<'gc>, parent: Option<DisplayObject<'gc>>) {
+    #[no_dynamic]
+    fn set_parent(self, context: &mut UpdateContext<'gc>, parent: Option<DisplayObject<'gc>>) {
         let had_parent = self.parent().is_some();
-        self.base_mut(context.gc())
-            .set_parent_ignoring_orphan_list(parent);
-        let has_parent = self.parent().is_some();
-        let parent_removed = had_parent && !has_parent;
+        let write = Gc::write(context.gc(), self.base());
+        DisplayObjectBase::set_parent_ignoring_orphan_list(write, parent);
+        let parent_removed = had_parent && parent.is_none();
 
         if parent_removed {
             if let Some(int) = self.as_interactive() {
@@ -1643,7 +1970,7 @@ pub trait TDisplayObject<'gc>:
 
     /// This method is called when the parent is removed.
     /// It may be overwritten to inject some implementation-specific behavior.
-    fn on_parent_removed(&self, _context: &mut UpdateContext<'gc>) {}
+    fn on_parent_removed(self, _context: &mut UpdateContext<'gc>) {}
 
     /// Retrieve the parent of this display object.
     ///
@@ -1651,7 +1978,8 @@ pub trait TDisplayObject<'gc>:
     /// seen in AVM1. Notably, it disallows access to the `Stage` and to
     /// non-AVM1 DisplayObjects; for an unfiltered concept of parent,
     /// use the `parent` method.
-    fn avm1_parent(&self) -> Option<DisplayObject<'gc>> {
+    #[no_dynamic]
+    fn avm1_parent(self) -> Option<DisplayObject<'gc>> {
         self.parent()
             .filter(|p| p.as_stage().is_none())
             .filter(|p| !p.movie().is_action_script_3())
@@ -1661,165 +1989,207 @@ pub trait TDisplayObject<'gc>:
     ///
     /// This version of the function implements the concept of parenthood as
     /// seen in AVM2. Notably, it disallows access to non-container parents.
-    fn avm2_parent(&self) -> Option<DisplayObject<'gc>> {
+    #[no_dynamic]
+    fn avm2_parent(self) -> Option<DisplayObject<'gc>> {
         self.parent().filter(|p| p.as_container().is_some())
     }
 
-    fn next_avm1_clip(&self) -> Option<DisplayObject<'gc>> {
-        self.base().next_avm1_clip()
-    }
-    fn set_next_avm1_clip(&self, gc_context: &Mutation<'gc>, node: Option<DisplayObject<'gc>>) {
-        self.base_mut(gc_context).set_next_avm1_clip(node);
-    }
-    fn masker(&self) -> Option<DisplayObject<'gc>> {
+    #[no_dynamic]
+    fn masker(self) -> Option<DisplayObject<'gc>> {
         self.base().masker()
     }
+
+    #[no_dynamic]
     fn set_masker(
-        &self,
-        gc_context: &Mutation<'gc>,
+        self,
+        mc: &Mutation<'gc>,
         node: Option<DisplayObject<'gc>>,
         remove_old_link: bool,
     ) {
         if remove_old_link {
             let old_masker = self.base().masker();
             if let Some(old_masker) = old_masker {
-                old_masker.set_maskee(gc_context, None, false);
+                old_masker.set_maskee(mc, None, false);
             }
             if let Some(parent) = self.parent() {
                 // Masks are natively handled by cacheAsBitmap - don't invalidate self, only parents
-                parent.invalidate_cached_bitmap(gc_context);
+                parent.invalidate_cached_bitmap();
             }
         }
-        self.base_mut(gc_context).set_masker(node);
+        DisplayObjectBase::set_masker(Gc::write(mc, self.base()), node);
     }
-    fn maskee(&self) -> Option<DisplayObject<'gc>> {
+
+    #[no_dynamic]
+    fn maskee(self) -> Option<DisplayObject<'gc>> {
         self.base().maskee()
     }
+
+    #[no_dynamic]
     fn set_maskee(
-        &self,
-        gc_context: &Mutation<'gc>,
+        self,
+        mc: &Mutation<'gc>,
         node: Option<DisplayObject<'gc>>,
         remove_old_link: bool,
     ) {
         if remove_old_link {
             let old_maskee = self.base().maskee();
             if let Some(old_maskee) = old_maskee {
-                old_maskee.set_masker(gc_context, None, false);
+                old_maskee.set_masker(mc, None, false);
             }
-            self.invalidate_cached_bitmap(gc_context);
+            self.invalidate_cached_bitmap();
         }
-        self.base_mut(gc_context).set_maskee(node);
+        DisplayObjectBase::set_maskee(Gc::write(mc, self.base()), node);
     }
 
-    fn scroll_rect(&self) -> Option<Rectangle<Twips>> {
+    #[no_dynamic]
+    fn get_render_mask(self) -> RenderMask<'gc> {
+        match self.masker() {
+            None => RenderMask::None,
+            Some(mask) if self.is_bitmap_cached() && mask.is_bitmap_cached() => {
+                RenderMask::Alpha(mask)
+            }
+            Some(mask) => RenderMask::Stencil(mask),
+        }
+    }
+
+    /// High level method for setting the mask. Sets both masker and maskee.
+    ///
+    /// Equivalent to setting the mask from AVM.
+    #[no_dynamic]
+    fn set_mask(self, mask: Option<DisplayObject<'gc>>, mc: &Mutation<'gc>) {
+        self.set_clip_depth(0);
+        self.set_masker(mc, mask, true);
+        if let Some(mask) = mask {
+            mask.set_clip_depth(0);
+            mask.set_maskee(mc, Some(self), true);
+        }
+    }
+
+    #[no_dynamic]
+    fn scroll_rect(self) -> Option<Rectangle<Twips>> {
         self.base().scroll_rect.get()
     }
 
-    fn next_scroll_rect(&self) -> Rectangle<Twips> {
+    #[no_dynamic]
+    fn next_scroll_rect(self) -> Rectangle<Twips> {
         self.base().next_scroll_rect.get()
     }
 
-    fn set_next_scroll_rect(&self, gc_context: &Mutation<'gc>, rectangle: Rectangle<Twips>) {
+    #[no_dynamic]
+    fn set_next_scroll_rect(self, rectangle: Rectangle<Twips>) {
         self.base().next_scroll_rect.set(rectangle);
 
         // Scroll rect is natively handled by cacheAsBitmap - don't invalidate self, only parents
         if let Some(parent) = self.parent() {
-            parent.invalidate_cached_bitmap(gc_context);
+            parent.invalidate_cached_bitmap();
         }
     }
 
-    fn scaling_grid(&self) -> Rectangle<Twips> {
+    #[no_dynamic]
+    fn scaling_grid(self) -> Rectangle<Twips> {
         self.base().scaling_grid.get()
     }
 
-    fn set_scaling_grid(&self, rect: Rectangle<Twips>) {
+    #[no_dynamic]
+    fn set_scaling_grid(self, rect: Rectangle<Twips>) {
         self.base().scaling_grid.set(rect);
     }
 
+    #[no_dynamic]
     /// Whether this object has been removed. Only applies to AVM1.
-    fn avm1_removed(&self) -> bool {
+    fn avm1_removed(self) -> bool {
         self.base().avm1_removed()
     }
 
+    #[no_dynamic]
     // Sets whether this object has been removed. Only applies to AVM1
-    fn set_avm1_removed(&self, value: bool) {
+    fn set_avm1_removed(self, value: bool) {
         self.base().set_avm1_removed(value)
     }
 
+    #[no_dynamic]
     /// Is this object waiting to be removed on the start of the next frame
-    fn avm1_pending_removal(&self) -> bool {
+    fn avm1_pending_removal(self) -> bool {
         self.base().avm1_pending_removal()
     }
 
-    fn set_avm1_pending_removal(&self, value: bool) {
+    #[no_dynamic]
+    fn set_avm1_pending_removal(self, value: bool) {
         self.base().set_avm1_pending_removal(value)
     }
 
     /// Whether this display object is visible.
     /// Invisible objects are not rendered, but otherwise continue to exist normally.
     /// Returned by the `_visible`/`visible` ActionScript properties.
-    fn visible(&self) -> bool {
+    #[no_dynamic]
+    fn visible(self) -> bool {
         self.base().visible()
     }
 
     /// Sets whether this display object will be visible.
     /// Invisible objects are not rendered, but otherwise continue to exist normally.
     /// Returned by the `_visible`/`visible` ActionScript properties.
-    fn set_visible(&self, context: &mut UpdateContext<'gc>, value: bool) {
-        if self.base().set_visible(value) {
-            if let Some(parent) = self.parent() {
-                // We don't need to invalidate ourselves, we're just toggling if the bitmap is rendered.
-                parent.invalidate_cached_bitmap(context.gc());
-            }
+    #[no_dynamic]
+    fn set_visible(self, context: &mut UpdateContext<'gc>, value: bool) {
+        if self.base().set_visible(value)
+            && let Some(parent) = self.parent()
+        {
+            // We don't need to invalidate ourselves, we're just toggling if the bitmap is rendered.
+            parent.invalidate_cached_bitmap();
         }
 
-        if !value {
-            if let Some(int) = self.as_interactive() {
-                // The focus is dropped when it's made invisible.
-                int.drop_focus(context);
-            }
+        if !value && let Some(int) = self.as_interactive() {
+            // The focus is dropped when it's made invisible.
+            int.drop_focus(context);
         }
     }
 
-    fn meta_data(&self) -> Option<Avm2Object<'gc>> {
+    #[no_dynamic]
+    fn meta_data(self) -> Option<Avm2Object<'gc>> {
         self.base().meta_data()
     }
 
-    fn set_meta_data(&self, gc_context: &Mutation<'gc>, value: Avm2Object<'gc>) {
-        self.base_mut(gc_context).set_meta_data(value);
+    #[no_dynamic]
+    fn set_meta_data(self, mc: &Mutation<'gc>, value: Avm2Object<'gc>) {
+        DisplayObjectBase::set_meta_data(Gc::write(mc, self.base()), value);
     }
 
     /// The blend mode used when rendering this display object.
     /// Values other than the default `BlendMode::Normal` implicitly cause cache-as-bitmap behavior.
-    fn blend_mode(&self) -> ExtendedBlendMode {
+    #[no_dynamic]
+    fn blend_mode(self) -> ExtendedBlendMode {
         self.base().blend_mode()
     }
 
     /// Sets the blend mode used when rendering this display object.
     /// Values other than the default `BlendMode::Normal` implicitly cause cache-as-bitmap behavior.
-    fn set_blend_mode(&self, gc_context: &Mutation<'gc>, value: ExtendedBlendMode) {
-        if self.base().set_blend_mode(value) {
-            if let Some(parent) = self.parent() {
-                // We don't need to invalidate ourselves, we're just toggling how the bitmap is rendered.
+    #[no_dynamic]
+    fn set_blend_mode(self, value: ExtendedBlendMode) {
+        if self.base().set_blend_mode(value)
+            && let Some(parent) = self.parent()
+        {
+            // We don't need to invalidate ourselves, we're just toggling how the bitmap is rendered.
 
-                // Note that Flash does not always invalidate on changing the blend mode;
-                // but that's a bug we don't need to copy :)
-                parent.invalidate_cached_bitmap(gc_context);
-            }
+            // Note that Flash does not always invalidate on changing the blend mode;
+            // but that's a bug we don't need to copy :)
+            parent.invalidate_cached_bitmap();
         }
     }
 
-    fn blend_shader(&self) -> Option<PixelBenderShaderHandle> {
+    #[no_dynamic]
+    fn blend_shader(self) -> Option<PixelBenderShaderHandle> {
         self.base().blend_shader()
     }
 
-    fn set_blend_shader(&self, gc_context: &Mutation<'gc>, value: Option<PixelBenderShaderHandle>) {
-        self.base_mut(gc_context).set_blend_shader(value);
-        self.set_blend_mode(gc_context, ExtendedBlendMode::Shader);
+    #[no_dynamic]
+    fn set_blend_shader(self, value: Option<PixelBenderShaderHandle>) {
+        self.base().set_blend_shader(value);
+        self.set_blend_mode(ExtendedBlendMode::Shader);
     }
 
+    #[no_dynamic]
     /// The opaque background color of this display object.
-    fn opaque_background(&self) -> Option<Color> {
+    fn opaque_background(self) -> Option<Color> {
         self.base().opaque_background()
     }
 
@@ -1827,111 +2197,161 @@ pub trait TDisplayObject<'gc>:
     /// The bounding box of the display object will be filled with the given color. This also
     /// triggers cache-as-bitmap behavior. Only solid backgrounds are supported; the alpha channel
     /// is ignored.
-    fn set_opaque_background(&self, gc_context: &Mutation<'gc>, value: Option<Color>) {
+    #[no_dynamic]
+    fn set_opaque_background(self, value: Option<Color>) {
         if self.base().set_opaque_background(value) {
-            self.invalidate_cached_bitmap(gc_context);
+            self.invalidate_cached_bitmap();
         }
     }
 
     /// Whether this display object represents the root of loaded content.
-    fn is_root(&self) -> bool {
+    #[no_dynamic]
+    fn is_root(self) -> bool {
         self.base().is_root()
     }
 
     /// Sets whether this display object represents the root of loaded content.
-    fn set_is_root(&self, value: bool) {
+    #[no_dynamic]
+    fn set_is_root(self, value: bool) {
         self.base().set_is_root(value);
     }
 
     /// The sound transform for sounds played inside this display object.
+    #[no_dynamic]
     fn set_sound_transform(
-        &self,
+        self,
         context: &mut UpdateContext<'gc>,
         sound_transform: SoundTransform,
     ) {
-        self.base_mut(context.gc())
-            .set_sound_transform(sound_transform);
+        self.base().set_sound_transform(sound_transform);
         context.set_sound_transforms_dirty();
     }
 
     /// Whether this display object is used as the _root of itself and its children.
     /// Returned by the `_lockroot` ActionScript property.
-    fn lock_root(&self) -> bool {
+    #[no_dynamic]
+    fn lock_root(self) -> bool {
         self.base().lock_root()
     }
 
     /// Sets whether this display object is used as the _root of itself and its children.
     /// Returned by the `_lockroot` ActionScript property.
-    fn set_lock_root(&self, value: bool) {
+    #[no_dynamic]
+    fn set_lock_root(self, value: bool) {
         self.base().set_lock_root(value);
     }
 
     /// Whether this display object has been transformed by ActionScript.
     /// When this flag is set, changes from SWF `PlaceObject` tags are ignored.
-    fn transformed_by_script(&self) -> bool {
+    #[no_dynamic]
+    fn transformed_by_script(self) -> bool {
         self.base().transformed_by_script()
     }
 
     /// Sets whether this display object has been transformed by ActionScript.
     /// When this flag is set, changes from SWF `PlaceObject` tags are ignored.
-    fn set_transformed_by_script(&self, value: bool) {
+    #[no_dynamic]
+    fn set_transformed_by_script(self, value: bool) {
         self.base().set_transformed_by_script(value)
     }
 
     /// Whether this display object prefers to be cached into a bitmap rendering.
     /// This is the PlaceObject `cacheAsBitmap` flag - and may be overridden if filters are applied.
     /// Consider `is_bitmap_cached` for if a bitmap cache is actually in use.
-    fn is_bitmap_cached_preference(&self) -> bool {
+    #[no_dynamic]
+    fn is_bitmap_cached_preference(self) -> bool {
         self.base().is_bitmap_cached_preference()
     }
 
     /// Whether this display object is using a bitmap cache, whether by preference or necessity.
-    fn is_bitmap_cached(&self) -> bool {
-        self.base().cache.is_some()
+    #[no_dynamic]
+    fn is_bitmap_cached(self) -> bool {
+        self.base().cell.borrow().cache.is_some()
     }
 
     /// Explicitly sets the preference of this display object to be cached into a bitmap rendering.
     /// Note that the object will still be bitmap cached if a filter is active.
-    fn set_bitmap_cached_preference(&self, gc_context: &Mutation<'gc>, value: bool) {
-        self.base_mut(gc_context)
-            .set_bitmap_cached_preference(value)
+    #[no_dynamic]
+    fn set_bitmap_cached_preference(self, value: bool) {
+        self.base().set_bitmap_cached_preference(value)
     }
 
     /// Whether this display object has a scroll rectangle applied.
-    fn has_scroll_rect(&self) -> bool {
+    #[no_dynamic]
+    fn has_scroll_rect(self) -> bool {
         self.base().has_scroll_rect()
     }
 
     /// Sets whether this display object has a scroll rectangle applied.
-    fn set_has_scroll_rect(&self, value: bool) {
+    #[no_dynamic]
+    fn set_has_scroll_rect(self, value: bool) {
         self.base().set_has_scroll_rect(value)
+    }
+
+    /// Whether this display object has been created by ActionScript 1/2.
+    #[no_dynamic]
+    fn placed_by_avm1_script(self) -> bool {
+        self.base().placed_by_avm1_script()
+    }
+
+    /// Sets whether this display object has been created by ActionScript 1/2.
+    #[no_dynamic]
+    fn set_placed_by_avm1_script(self, value: bool) {
+        self.base().set_placed_by_avm1_script(value);
     }
 
     /// Whether this display object has been created by ActionScript 3.
     /// When this flag is set, changes from SWF `RemoveObject` tags are
     /// ignored.
-    fn placed_by_script(&self) -> bool {
-        self.base().placed_by_script()
+    #[no_dynamic]
+    fn placed_by_avm2_script(self) -> bool {
+        self.base().placed_by_avm2_script()
     }
 
-    /// Sets whether this display object has been created by ActionScript 3.
     /// When this flag is set, changes from SWF `RemoveObject` tags are
     /// ignored.
-    fn set_placed_by_script(&self, value: bool) {
-        self.base().set_placed_by_script(value)
+    #[no_dynamic]
+    fn set_placed_by_avm2_script(self, value: bool) {
+        self.base().set_placed_by_avm2_script(value)
+    }
+
+    /// Whether this display object is being removed by `removeChild`,
+    /// `removeChildAt` or `removeChildren`.
+    #[no_dynamic]
+    fn being_removed_by_avm2(self) -> bool {
+        self.base().being_removed_by_avm2()
+    }
+
+    #[no_dynamic]
+    fn set_being_removed_by_avm2(self, value: bool) {
+        self.base().set_being_removed_by_avm2(value)
+    }
+
+    #[no_dynamic]
+    fn manual_frame_construct(&self) -> bool {
+        self.base().manual_frame_construct()
+    }
+
+    /// When this flag is set, the object will not be instantiated in-line with
+    /// normal frame construction by `MovieClip::construct_frame`.
+    #[no_dynamic]
+    fn set_manual_frame_construct(&self, value: bool) {
+        self.base().set_manual_frame_construct(value);
     }
 
     /// Whether this display object has been instantiated by the timeline.
     /// When this flag is set, attempts to change the object's name from AVM2
     /// throw an exception.
-    fn instantiated_by_timeline(&self) -> bool {
+    #[no_dynamic]
+    fn instantiated_by_timeline(self) -> bool {
         self.base().instantiated_by_timeline()
     }
 
     /// Sets whether this display object has been instantiated by the timeline.
     /// When this flag is set, attempts to change the object's name from AVM2
     /// throw an exception.
-    fn set_instantiated_by_timeline(&self, value: bool) {
+    #[no_dynamic]
+    fn set_instantiated_by_timeline(self, value: bool) {
         self.base().set_instantiated_by_timeline(value);
     }
 
@@ -1940,7 +2360,8 @@ pub trait TDisplayObject<'gc>:
     ///
     /// When this flag is set, the object will attempt to set a dynamic property
     /// on the parent with the same name as itself.
-    fn has_explicit_name(&self) -> bool {
+    #[no_dynamic]
+    fn has_explicit_name(self) -> bool {
         self.base().has_explicit_name()
     }
 
@@ -1949,17 +2370,20 @@ pub trait TDisplayObject<'gc>:
     ///
     /// When this flag is set, the object will attempt to set a dynamic property
     /// on the parent with the same name as itself.
-    fn set_has_explicit_name(&self, value: bool) {
+    #[no_dynamic]
+    fn set_has_explicit_name(self, value: bool) {
         self.base().set_has_explicit_name(value);
     }
     fn state(&self) -> Option<ButtonState> {
         None
     }
+
     fn set_state(self, _context: &mut UpdateContext<'gc>, _state: ButtonState) {}
+
     /// Run any start-of-frame actions for this display object.
     ///
     /// When fired on `Stage`, this also emits the AVM2 `enterFrame` broadcast.
-    fn enter_frame(&self, _context: &mut UpdateContext<'gc>) {}
+    fn enter_frame(self, _context: &mut UpdateContext<'gc>) {}
 
     /// Construct all display objects that the timeline indicates should exist
     /// this frame, and their children.
@@ -1970,7 +2394,7 @@ pub trait TDisplayObject<'gc>:
     /// 1. That the object itself has been allocated, if not constructed
     /// 2. That newly created children have been instantiated and are present
     ///    as properties on the class
-    fn construct_frame(&self, _context: &mut UpdateContext<'gc>) {}
+    fn construct_frame(self, _context: &mut UpdateContext<'gc>) {}
 
     /// To be called when an AVM2 display object has finished being constructed.
     ///
@@ -1988,20 +2412,20 @@ pub trait TDisplayObject<'gc>:
     /// Since we construct AVM2 display objects after they are allocated and
     /// placed on the render list, these steps have to be done by the child
     /// object to signal to its parent that it was added.
+    #[no_dynamic]
     #[inline(never)]
-    fn on_construction_complete(&self, context: &mut UpdateContext<'gc>) {
-        let placed_by_script = self.placed_by_script();
+    fn on_construction_complete(self, context: &mut UpdateContext<'gc>) {
+        let placed_by_avm2_script = self.placed_by_avm2_script();
         self.fire_added_events(context);
-        // Check `self.placed_by_script()` before we fire events, since those
-        // events might `placed_by_script`
-        if !placed_by_script {
+        // Check `self.placed_by_avm2_script()` before we fire events, since those
+        // events might `placed_by_avm2_script`
+        if !placed_by_avm2_script {
             self.set_on_parent_field(context);
         }
 
         if let Some(movie) = self.as_movie_clip() {
             let obj = movie
                 .object2()
-                .as_object()
                 .expect("MovieClip object should have been constructed");
             let movieclip_class = context.avm2.classes().movieclip.inner_class_definition();
             // It's possible to have a DefineSprite tag with multiple frames, but have
@@ -2015,62 +2439,53 @@ pub trait TDisplayObject<'gc>:
         }
     }
 
-    fn fire_added_events(&self, context: &mut UpdateContext<'gc>) {
-        if !self.placed_by_script() {
+    #[no_dynamic]
+    fn fire_added_events(self, context: &mut UpdateContext<'gc>) {
+        if !self.placed_by_avm2_script() {
             // Since we construct AVM2 display objects after they are
             // allocated and placed on the render list, we have to emit all
             // events after this point.
             //
             // Children added to buttons by the timeline do not emit events.
             if self.parent().and_then(|p| p.as_avm2_button()).is_none() {
-                dispatch_added_event_only((*self).into(), context);
+                dispatch_added_event_only(self, context);
                 if self.avm2_stage(context).is_some() {
-                    dispatch_added_to_stage_event_only((*self).into(), context);
+                    dispatch_added_to_stage_event_only(self, context);
                 }
             }
         }
     }
 
-    fn set_on_parent_field(&self, context: &mut UpdateContext<'gc>) {
-        //TODO: Don't report missing property errors.
-        //TODO: Don't attempt to set properties if object was placed without a name.
-        if self.has_explicit_name() {
-            if let Some(parent @ Avm2Value::Object(_)) = self.parent().map(|p| p.object2()) {
-                if let Avm2Value::Object(child) = self.object2() {
-                    if let Some(name) = self.name() {
-                        let domain = context
-                            .library
-                            .library_for_movie(self.movie())
-                            .unwrap()
-                            .avm2_domain();
-                        let mut activation = Avm2Activation::from_domain(context, domain);
-                        let multiname =
-                            Avm2Multiname::new(activation.avm2().find_public_namespace(), name);
-                        if let Err(e) =
-                            parent.init_property(&multiname, child.into(), &mut activation)
-                        {
-                            tracing::error!(
-                                "Got error when setting AVM2 child named \"{}\": {}",
-                                &name,
-                                e
-                            );
-                        }
-                    }
+    #[no_dynamic]
+    fn set_on_parent_field(self, context: &mut UpdateContext<'gc>) {
+        if self.has_explicit_name()
+            && let Some(parent) = self.parent().and_then(|p| p.object2())
+        {
+            let parent = Avm2Value::from(parent);
+
+            if let Some(child) = self.object2()
+                && let Some(name) = self.name()
+            {
+                let domain = context
+                    .library
+                    .library_for_movie(self.movie())
+                    .unwrap()
+                    .avm2_domain();
+
+                let mut activation = Avm2Activation::from_domain(context, domain);
+                let multiname = Avm2Multiname::new(activation.avm2().find_public_namespace(), name);
+                let set_result = parent.init_property(&multiname, child.into(), &mut activation);
+
+                if let Err(err) = set_result {
+                    Avm2::uncaught_error(
+                        &mut activation,
+                        Some(self),
+                        err,
+                        &format!("Error setting AVM2 child named \"{}\"", name),
+                    );
                 }
             }
         }
-    }
-
-    /// Execute all other timeline actions on this object.
-    fn run_frame_avm1(&self, _context: &mut UpdateContext<'gc>) {}
-
-    /// Emit a `frameConstructed` event on this DisplayObject and any children it
-    /// may have.
-    fn frame_constructed(&self, context: &mut UpdateContext<'gc>) {
-        let frame_constructed_evt =
-            Avm2EventObject::bare_default_event(context, "frameConstructed");
-        let dobject_constr = context.avm2.classes().display_object;
-        Avm2::broadcast_event(context, frame_constructed_evt, dobject_constr);
     }
 
     /// Run any frame scripts (if they exist and this object needs to run them).
@@ -2082,68 +2497,29 @@ pub trait TDisplayObject<'gc>:
         }
     }
 
-    /// Emit an `exitFrame` broadcast event.
-    fn exit_frame(&self, context: &mut UpdateContext<'gc>) {
-        let exit_frame_evt = Avm2EventObject::bare_default_event(context, "exitFrame");
-        let dobject_constr = context.avm2.classes().display_object;
-        Avm2::broadcast_event(context, exit_frame_evt, dobject_constr);
-
-        LoadManager::run_exit_frame(context);
-    }
-
     /// Called before the child is about to be rendered.
     /// Note that this happens even if the child is invisible
     /// (as long as the child is still on a render list)
-    fn pre_render(&self, _context: &mut RenderContext<'_, 'gc>) {
+    #[no_dynamic]
+    fn pre_render(self, _context: &mut RenderContext<'_, 'gc>) {
         let this = self.base();
         this.clear_invalidate_flag();
         this.scroll_rect
             .set(this.has_scroll_rect().then(|| this.next_scroll_rect.get()));
     }
 
-    fn render_self(&self, _context: &mut RenderContext<'_, 'gc>) {}
+    fn render_self(self, _context: &mut RenderContext<'_, 'gc>) {}
 
-    fn render(&self, context: &mut RenderContext<'_, 'gc>) {
-        render_base((*self).into(), context)
+    #[no_dynamic]
+    fn render(self, context: &mut RenderContext<'_, 'gc>) {
+        self.render_with_options(context, Default::default())
     }
 
-    #[cfg(not(feature = "avm_debug"))]
-    fn display_render_tree(&self, _depth: usize) {}
-
-    #[cfg(feature = "avm_debug")]
-    fn display_render_tree(&self, depth: usize) {
-        let mut self_str = &*format!("{self:?}");
-        if let Some(end_char) = self_str.find(|c: char| !c.is_ascii_alphanumeric()) {
-            self_str = &self_str[..end_char];
-        }
-
-        let bounds = self.world_bounds();
-
-        let mut classname = "".to_string();
-        if let Some(o) = self.object2().as_object() {
-            classname = format!("{:?}", o.base().debug_class_name());
-        }
-
-        println!(
-            "{} rel({},{}) abs({},{}) {} {} {} id={} depth={}",
-            " ".repeat(depth),
-            self.x(),
-            self.y(),
-            bounds.x_min.to_pixels(),
-            bounds.y_min.to_pixels(),
-            classname,
-            self.name().map(|s| s.to_string()).unwrap_or_default(),
-            self_str,
-            self.id(),
-            depth
-        );
-
-        if let Some(ctr) = self.as_container() {
-            ctr.recurse_render_tree(depth + 1);
-        }
+    fn render_with_options(self, context: &mut RenderContext<'_, 'gc>, options: RenderOptions) {
+        render_base(self.into(), context, options)
     }
 
-    fn avm1_unload(&self, context: &mut UpdateContext<'gc>) {
+    fn avm1_unload(self, context: &mut UpdateContext<'gc>) {
         // Unload children.
         if let Some(ctr) = self.as_container() {
             for child in ctr.iter_render_list() {
@@ -2158,7 +2534,7 @@ pub trait TDisplayObject<'gc>:
         }
 
         // Unregister any text field variable bindings, and replace them on the unbound list.
-        Avm1TextFieldBinding::unregister_bindings((*self).into(), context);
+        Avm1TextFieldBinding::unregister_bindings(self.into(), context);
 
         self.set_avm1_removed(true);
     }
@@ -2174,76 +2550,32 @@ pub trait TDisplayObject<'gc>:
         None
     }
 
-    fn as_stage(&self) -> Option<Stage<'gc>> {
-        None
-    }
-    fn as_avm1_button(&self) -> Option<Avm1Button<'gc>> {
-        None
-    }
-    fn as_avm2_button(&self) -> Option<Avm2Button<'gc>> {
-        None
-    }
-    fn as_movie_clip(&self) -> Option<MovieClip<'gc>> {
-        None
-    }
-    fn as_edit_text(&self) -> Option<EditText<'gc>> {
-        None
-    }
-    fn as_text(&self) -> Option<Text<'gc>> {
-        None
-    }
-    fn as_morph_shape(&self) -> Option<MorphShape<'gc>> {
-        None
-    }
-    fn as_container(self) -> Option<DisplayObjectContainer<'gc>> {
-        None
-    }
-    fn as_video(self) -> Option<Video<'gc>> {
-        None
-    }
-    fn as_drawing(&self, _gc_context: &Mutation<'gc>) -> Option<RefMut<'_, Drawing>> {
-        None
-    }
-    fn as_bitmap(self) -> Option<Bitmap<'gc>> {
-        None
-    }
-    fn as_interactive(self) -> Option<InteractiveObject<'gc>> {
-        None
-    }
-
-    fn apply_place_object(
-        &self,
-        context: &mut UpdateContext<'gc>,
-        place_object: &swf::PlaceObject,
-    ) {
+    #[no_dynamic]
+    fn apply_place_object(self, context: &mut UpdateContext<'gc>, place_object: &swf::PlaceObject) {
         // PlaceObject tags only apply if this object has not been dynamically moved by AS code.
         if !self.transformed_by_script() {
             if let Some(matrix) = place_object.matrix {
-                self.set_matrix(context.gc(), matrix.into());
+                self.set_matrix(matrix.into());
                 if let Some(parent) = self.parent() {
                     // Self-transform changes are automatically handled,
                     // we only want to inform ancestors to avoid unnecessary invalidations for tx/ty
-                    parent.invalidate_cached_bitmap(context.gc());
+                    parent.invalidate_cached_bitmap();
                 }
             }
             if let Some(color_transform) = &place_object.color_transform {
-                self.set_color_transform(context.gc(), *color_transform);
+                self.set_color_transform(*color_transform);
                 if let Some(parent) = self.parent() {
-                    parent.invalidate_cached_bitmap(context.gc());
+                    parent.invalidate_cached_bitmap();
                 }
             }
             if let Some(ratio) = place_object.ratio {
-                if let Some(morph_shape) = self.as_morph_shape() {
-                    morph_shape.set_ratio(context.gc(), ratio);
-                } else if let Some(video) = self.as_video() {
-                    video.seek(context, ratio.into());
-                }
+                self.set_ratio(context, ratio);
             }
             if let Some(is_bitmap_cached) = place_object.is_bitmap_cached {
-                self.set_bitmap_cached_preference(context.gc(), is_bitmap_cached);
+                self.set_bitmap_cached_preference(is_bitmap_cached);
             }
             if let Some(blend_mode) = place_object.blend_mode {
-                self.set_blend_mode(context.gc(), blend_mode.into());
+                self.set_blend_mode(blend_mode.into());
             }
             if self.swf_version() >= 11 {
                 if let Some(visible) = place_object.is_visible {
@@ -2257,11 +2589,11 @@ pub trait TDisplayObject<'gc>:
                     } else {
                         None
                     };
-                    self.set_opaque_background(context.gc(), color);
+                    self.set_opaque_background(color);
                 }
             }
             if let Some(filters) = &place_object.filters {
-                self.set_filters(context.gc(), filters.iter().map(Filter::from).collect());
+                self.set_filters(filters.iter().map(Filter::from).collect());
             }
             // Purposely omitted properties:
             // name, clip_depth, clip_actions
@@ -2271,34 +2603,62 @@ pub trait TDisplayObject<'gc>:
     }
 
     /// Called when this object should be replaced by a PlaceObject tag.
-    fn replace_with(&self, _context: &mut UpdateContext<'gc>, _id: CharacterId) {
+    fn replace_with(self, _context: &mut UpdateContext<'gc>, _id: CharacterId) {
         // Noop for most symbols; only shapes can replace their innards with another Graphic.
     }
 
-    fn object(&self) -> Avm1Value<'gc> {
-        Avm1Value::Undefined // TODO: Implement for every type and delete this fallback.
+    fn object1(self) -> Option<Avm1Object<'gc>>;
+
+    #[no_dynamic]
+    fn object1_or_undef(self) -> Avm1Value<'gc> {
+        self.object1()
+            .map(|o| o.into())
+            .unwrap_or(Avm1Value::Undefined)
     }
 
-    fn object2(&self) -> Avm2Value<'gc> {
-        Avm2Value::Undefined // TODO: See above. Also, unconstructed objects should return null.
+    #[no_dynamic]
+    fn object1_or_null(self) -> Avm1Value<'gc> {
+        self.object1().map(|o| o.into()).unwrap_or(Avm1Value::Null)
     }
 
-    fn set_object2(&self, _context: &mut UpdateContext<'gc>, _to: Avm2Object<'gc>) {}
+    /// Equivalent to `self.object1_or_undef().coerce_to_object_or_bare()`, but avoids
+    /// the need for an activation.
+    ///
+    /// [MOULINS]: Like `coerce_to_object_bare`, I suspect that usages of this method
+    /// are incorrect,
+    #[no_dynamic]
+    fn object1_or_bare(self, mc: &Mutation<'gc>) -> Avm1Object<'gc> {
+        self.object1()
+            .unwrap_or_else(|| Avm1Object::new_without_proto(mc))
+    }
+
+    fn object2(self) -> Option<Avm2StageObject<'gc>>;
+
+    fn set_object2(self, _context: &mut UpdateContext<'gc>, _to: Avm2StageObject<'gc>) {}
+
+    #[no_dynamic]
+    fn object2_or_null(self) -> Avm2Value<'gc> {
+        self.object2().map(|o| o.into()).unwrap_or(Avm2Value::Null)
+    }
 
     /// Tests if a given stage position point intersects with the world bounds of this object.
-    fn hit_test_bounds(&self, point: Point<Twips>) -> bool {
-        self.world_bounds().contains(point)
+    #[no_dynamic]
+    fn hit_test_bounds(self, point: Point<Twips>) -> bool {
+        self.world_bounds(BoundsMode::Engine).contains(point)
     }
 
     /// Tests if a given object's world bounds intersects with the world bounds
     /// of this object.
-    fn hit_test_object(&self, other: DisplayObject<'gc>) -> bool {
-        self.world_bounds().intersects(&other.world_bounds())
+    #[no_dynamic]
+    fn hit_test_object(self, other: DisplayObject<'gc>) -> bool {
+        // This is only used in ActionScript so it gets a BoundsMode::Script.
+        self.world_bounds(BoundsMode::Script)
+            .intersects(&other.world_bounds(BoundsMode::Script))
     }
 
     /// Tests if a given stage position point intersects within this object, considering the art.
     fn hit_test_shape(
-        &self,
+        self,
         _context: &mut UpdateContext<'gc>,
         point: Point<Twips>,
         options: HitTestOptions,
@@ -2309,36 +2669,31 @@ pub trait TDisplayObject<'gc>:
     }
 
     fn post_instantiation(
-        &self,
-        context: &mut UpdateContext<'gc>,
+        self,
+        _context: &mut UpdateContext<'gc>,
         _init_object: Option<Avm1Object<'gc>>,
         _instantiated_by: Instantiator,
-        run_frame: bool,
+        _run_frame: bool,
     ) {
-        if run_frame && !self.movie().is_action_script_3() {
-            self.run_frame_avm1(context);
-        }
+        // Noop.
     }
 
     /// Return the version of the SWF that created this movie clip.
-    fn swf_version(&self) -> u8 {
+    fn swf_version(self) -> u8 {
         self.movie().version()
     }
 
     /// Return the SWF that defines this display object.
-    fn movie(&self) -> Arc<SwfMovie>;
+    fn movie(self) -> SwfMovie<'gc>;
 
-    fn loader_info(&self) -> Option<Avm2Object<'gc>> {
+    fn loader_info(self) -> Option<LoaderInfoObject<'gc>> {
         None
     }
-
-    fn instantiate(&self, gc_context: &Mutation<'gc>) -> DisplayObject<'gc>;
-    fn as_ptr(&self) -> *const DisplayObjectPtr;
 
     /// Whether this object can be used as a mask.
     /// If this returns false and this object is used as a mask, the mask will not be applied.
     /// This is used by movie clips to disable the mask when there are no children, for example.
-    fn allow_as_mask(&self) -> bool {
+    fn allow_as_mask(self) -> bool {
         true
     }
 
@@ -2346,8 +2701,9 @@ pub trait TDisplayObject<'gc>:
     ///
     /// This function implements the AVM1 concept of root clips. For the AVM2
     /// version, see `avm2_root`.
-    fn avm1_root(&self) -> DisplayObject<'gc> {
-        let mut root = (*self).into();
+    #[no_dynamic]
+    fn avm1_root(self) -> DisplayObject<'gc> {
+        let mut root = self;
         loop {
             if root.lock_root() {
                 break;
@@ -2367,8 +2723,9 @@ pub trait TDisplayObject<'gc>:
     }
 
     /// `avm1_root`, but disregards _lockroot
-    fn avm1_root_no_lock(&self) -> DisplayObject<'gc> {
-        let mut root = (*self).into();
+    #[no_dynamic]
+    fn avm1_root_no_lock(self) -> DisplayObject<'gc> {
+        let mut root = self;
         while let Some(parent) = root.avm1_parent() {
             if !parent.movie().is_action_script_3() {
                 root = parent;
@@ -2381,8 +2738,9 @@ pub trait TDisplayObject<'gc>:
     }
 
     /// Obtain the top-most Stage or LoaderDisplay object of the display tree hierarchy, for use in mixed AVM.
-    fn avm1_stage(&self) -> DisplayObject<'gc> {
-        let mut root = (*self).into();
+    #[no_dynamic]
+    fn avm1_stage(self) -> DisplayObject<'gc> {
+        let mut root = self;
         loop {
             if let Some(parent) = root.parent() {
                 if matches!(
@@ -2403,17 +2761,18 @@ pub trait TDisplayObject<'gc>:
     ///
     /// This function implements the AVM2 concept of root clips. For the AVM1
     /// version, see `avm1_root`.
-    fn avm2_root(&self) -> Option<DisplayObject<'gc>> {
-        let mut parent = Some((*self).into());
+    #[no_dynamic]
+    fn avm2_root(self) -> Option<DisplayObject<'gc>> {
+        let mut parent = Some(self);
         while let Some(p) = parent {
             if p.is_root() {
                 return parent;
             }
-            if let Some(p_parent) = p.parent() {
-                if !p_parent.movie().is_action_script_3() {
-                    // We've traversed upwards into a loader AVM1 movie, so return the current parent.
-                    return parent;
-                }
+            if let Some(p_parent) = p.parent()
+                && !p_parent.movie().is_action_script_3()
+            {
+                // We've traversed upwards into a loader AVM1 movie, so return the current parent.
+                return parent;
             }
             parent = p.parent();
         }
@@ -2427,8 +2786,9 @@ pub trait TDisplayObject<'gc>:
     /// will fail to locate the current player's stage for objects that are not
     /// rooted to the DisplayObject hierarchy correctly. If you just want to
     /// access the current player's stage, grab it from the context.
-    fn avm2_stage(&self, _context: &UpdateContext<'gc>) -> Option<DisplayObject<'gc>> {
-        let mut parent = Some((*self).into());
+    #[no_dynamic]
+    fn avm2_stage(self, _context: &UpdateContext<'gc>) -> Option<DisplayObject<'gc>> {
+        let mut parent = Some(self);
         while let Some(p) = parent {
             if p.as_stage().is_some() {
                 return parent;
@@ -2439,6 +2799,7 @@ pub trait TDisplayObject<'gc>:
     }
 
     /// Determine if this display object is currently on the stage.
+    #[no_dynamic]
     fn is_on_stage(self, context: &UpdateContext<'gc>) -> bool {
         let mut ancestor = self.avm2_parent();
         while let Some(parent) = ancestor {
@@ -2449,12 +2810,13 @@ pub trait TDisplayObject<'gc>:
             }
         }
 
-        let ancestor = ancestor.unwrap_or_else(|| self.into());
+        let ancestor = ancestor.unwrap_or(self);
         DisplayObject::ptr_eq(ancestor, context.stage.into())
     }
 
     /// Assigns a default instance name `instanceN` to this object.
-    fn set_default_instance_name(&self, context: &mut UpdateContext<'gc>) {
+    #[no_dynamic]
+    fn set_default_instance_name(self, context: &mut UpdateContext<'gc>) {
         if self.base().name().is_none() {
             let name = format!("instance{}", *context.instance_counter);
             self.set_name(context.gc(), AvmString::new_utf8(context.gc(), name));
@@ -2466,7 +2828,8 @@ pub trait TDisplayObject<'gc>:
     ///
     /// The default root names change based on the AVM configuration of the
     /// clip; AVM2 clips get `rootN` while AVM1 clips get blank strings.
-    fn set_default_root_name(&self, context: &mut UpdateContext<'gc>) {
+    #[no_dynamic]
+    fn set_default_root_name(self, context: &mut UpdateContext<'gc>) {
         if self.movie().is_action_script_3() {
             let name = AvmString::new_utf8(context.gc(), format!("root{}", self.depth() + 1));
             self.set_name(context.gc(), name);
@@ -2477,11 +2840,12 @@ pub trait TDisplayObject<'gc>:
 
     /// Inform this object and its ancestors that it has visually changed and must be redrawn.
     /// If this object or any ancestor is marked as cacheAsBitmap, it will invalidate that cache.
-    fn invalidate_cached_bitmap(&self, mc: &Mutation<'gc>) {
-        if self.base_mut(mc).invalidate_cached_bitmap() {
+    #[no_dynamic]
+    fn invalidate_cached_bitmap(self) {
+        if self.base().invalidate_cached_bitmap() {
             // Don't inform ancestors if we've already done so this frame
             if let Some(parent) = self.parent() {
-                parent.invalidate_cached_bitmap(mc);
+                parent.invalidate_cached_bitmap();
             }
         }
     }
@@ -2489,6 +2853,7 @@ pub trait TDisplayObject<'gc>:
     /// Retrieve a named property from the AVM1 object.
     ///
     /// This is required as some boolean properties in AVM1 can in fact hold any value.
+    #[no_dynamic]
     fn get_avm1_boolean_property<F>(
         self,
         name: AvmString<'gc>,
@@ -2498,7 +2863,7 @@ pub trait TDisplayObject<'gc>:
     where
         F: FnOnce(&mut UpdateContext<'gc>) -> bool,
     {
-        if let Avm1Value::Object(object) = self.object() {
+        if let Some(object) = self.object1() {
             let mut activation = Activation::from_nothing(
                 context,
                 Avm1ActivationIdentifier::root("[AVM1 Boolean Property]"),
@@ -2517,13 +2882,14 @@ pub trait TDisplayObject<'gc>:
         }
     }
 
+    #[no_dynamic]
     fn set_avm1_property(
         self,
         name: AvmString<'gc>,
         value: Avm1Value<'gc>,
         context: &mut UpdateContext<'gc>,
     ) {
-        if let Avm1Value::Object(object) = self.object() {
+        if let Some(object) = self.object1() {
             let mut activation = Activation::from_nothing(
                 context,
                 Avm1ActivationIdentifier::root("[AVM1 Property Set]"),
@@ -2532,12 +2898,43 @@ pub trait TDisplayObject<'gc>:
             let _ = object.set(name, value, &mut activation);
         }
     }
+
+    fn as_drawing(&self) -> Option<RefMut<'_, Drawing>> {
+        None
+    }
+
+    #[no_dynamic]
+    fn as_container(self) -> Option<DisplayObjectContainer<'gc>> {
+        match self {
+            Self::Avm1Button(dobj) => Some(DisplayObjectContainer::Avm1Button(dobj)),
+            Self::LoaderDisplay(dobj) => Some(DisplayObjectContainer::LoaderDisplay(dobj)),
+            Self::MovieClip(dobj) => Some(DisplayObjectContainer::MovieClip(dobj)),
+            Self::Stage(dobj) => Some(DisplayObjectContainer::Stage(dobj)),
+            _ => None,
+        }
+    }
 }
 
 pub enum DisplayObjectPtr {}
 
+macro_rules! impl_downcast_methods {
+    ($(
+        $vis:vis fn $fn_name:ident for $variant:ident;
+    )*) => { $(
+        #[doc = concat!("Downcast this display object as a `", stringify!($variant), "`.")]
+        #[inline(always)]
+        $vis fn $fn_name(self) -> Option<$variant<'gc>> {
+            if let Self::$variant(obj) = self {
+                Some(obj)
+            } else {
+                None
+            }
+        }
+    )* }
+}
+
 impl<'gc> DisplayObject<'gc> {
-    pub fn ptr_eq(a: DisplayObject<'gc>, b: DisplayObject<'gc>) -> bool {
+    pub fn ptr_eq<T: TDisplayObject<'gc>>(a: T, b: T) -> bool {
         std::ptr::eq(a.as_ptr(), b.as_ptr())
     }
 
@@ -2545,12 +2942,38 @@ impl<'gc> DisplayObject<'gc> {
         a.map(|o| o.as_ptr()) == b.map(|o| o.as_ptr())
     }
 
+    impl_downcast_methods! {
+        pub fn as_stage for Stage;
+        pub fn as_avm1_button for Avm1Button;
+        pub fn as_avm2_button for Avm2Button;
+        pub fn as_movie_clip for MovieClip;
+        pub fn as_edit_text for EditText;
+        pub fn as_text_line for TextLine;
+        pub fn as_text for Text;
+        pub fn as_morph_shape for MorphShape;
+        pub fn as_video for Video;
+        pub fn as_bitmap for Bitmap;
+    }
+
+    pub fn as_interactive(self) -> Option<InteractiveObject<'gc>> {
+        match self {
+            Self::Avm1Button(dobj) => Some(InteractiveObject::Avm1Button(dobj)),
+            Self::Avm2Button(dobj) => Some(InteractiveObject::Avm2Button(dobj)),
+            Self::EditText(dobj) => Some(InteractiveObject::EditText(dobj)),
+            Self::TextLine(dobj) => Some(InteractiveObject::TextLine(dobj)),
+            Self::LoaderDisplay(dobj) => Some(InteractiveObject::LoaderDisplay(dobj)),
+            Self::MovieClip(dobj) => Some(InteractiveObject::MovieClip(dobj)),
+            Self::Stage(dobj) => Some(InteractiveObject::Stage(dobj)),
+            _ => None,
+        }
+    }
+
     pub fn downgrade(self) -> DisplayObjectWeak<'gc> {
         match self {
             DisplayObject::MovieClip(mc) => DisplayObjectWeak::MovieClip(mc.downgrade()),
             DisplayObject::LoaderDisplay(l) => DisplayObjectWeak::LoaderDisplay(l.downgrade()),
             DisplayObject::Bitmap(b) => DisplayObjectWeak::Bitmap(b.downgrade()),
-            _ => panic!("Downgrade not yet implemented for {:?}", self),
+            _ => panic!("Downgrade not yet implemented for {self:?}"),
         }
     }
 }
@@ -2558,7 +2981,7 @@ impl<'gc> DisplayObject<'gc> {
 bitflags! {
     /// Bit flags used by `DisplayObject`.
     #[derive(Clone, Copy)]
-    struct DisplayObjectFlags: u16 {
+    struct DisplayObjectFlags: u32 {
         /// Whether this object has been removed from the display list.
         /// Necessary in AVM1 to throw away queued actions from removed movie clips.
         const AVM1_REMOVED             = 1 << 0;
@@ -2575,7 +2998,8 @@ bitflags! {
 
         /// Whether this object has been placed in a container by ActionScript 3.
         /// When this flag is set, changes from SWF `RemoveObject` tags are ignored.
-        const PLACED_BY_SCRIPT         = 1 << 4;
+        // TODO [KJ] Can we repurpose it to cover PLACED_BY_AVM1_SCRIPT too?
+        const PLACED_BY_AVM2_SCRIPT    = 1 << 4;
 
         /// Whether this object has been instantiated by a SWF tag.
         /// When this flag is set, attempts to change the object's name from AVM2 throw an exception.
@@ -2614,8 +3038,28 @@ bitflags! {
         /// Whether this object has matrix3D (used for stubbing).
         const HAS_MATRIX3D_STUB        = 1 << 14;
 
-        /// Whether this object has perspectiveProjection (used for stubbing).
-        const HAS_PERSPECTIVE_PROJECTION_STUB = 1 << 15;
+        /// Whether this object has been placed by an AVM1 method,
+        /// i.e. attachMovie, createEmptyMovieClip, duplicateMovieClip.
+        // TODO [KJ] Can this be merged with PLACED_BY_AVM2_SCRIPT?
+        const PLACED_BY_AVM1_SCRIPT    = 1 << 15;
+
+        /// Whether this object was placed by the timeline on a `MovieClip`
+        /// before the `MovieClip` had its AVM2 object constructed. Such objects
+        /// are only instantiated by `Sprite.constructChildren`, which is
+        /// usually called when `super()` is called in a `Sprite` subclass.
+        /// However, if `super()` (and therefore `Sprite.constructChildren()`)
+        /// is never called, the object will never be instantiated. We mark all
+        /// objects placed by the timeline on a load frame with this flag to
+        /// ensure that `MovieClip::construct_frame` does not instantiate them
+        /// (they need to be instantiated "manually" by
+        /// `Sprite.constructChildren`).
+        const MANUAL_FRAME_CONSTRUCT  = 1 << 16;
+
+        /// Whether this object is being removed by `removeChild`,
+        /// `removeChildAt` or `removeChildren`, which dispatch its removal
+        /// events before removing it. Removing it again with these methods in
+        /// the meantime throws an error.
+        const BEING_REMOVED_BY_AVM2   = 1 << 17;
     }
 }
 
@@ -2680,7 +3124,7 @@ impl<'gc> Avm1TextFieldBinding<'gc> {
     /// Caller is responsible for placing the text field on the unbound list, if necessary.
     pub fn clear_binding(dobj: DisplayObject<'gc>, text_field: EditText<'gc>, mc: &Mutation<'gc>) {
         if let Some(mut bindings) = dobj.avm1_text_field_bindings_mut(mc) {
-            bindings.retain(|b| !DisplayObject::ptr_eq(text_field.into(), b.text_field.into()));
+            bindings.retain(|b| !DisplayObject::ptr_eq(text_field, b.text_field));
         }
     }
 
@@ -2701,7 +3145,7 @@ impl<'gc> Avm1TextFieldBinding<'gc> {
 /// Every value is a percentage (0-100), but out of range values are allowed.
 /// In AVM1, this is returned by `Sound.getTransform`.
 /// In AVM2, this is returned by `Sprite.soundTransform`.
-#[derive(Debug, PartialEq, Eq, Clone)]
+#[derive(Debug, PartialEq, Eq, Copy, Clone)]
 pub struct SoundTransform {
     pub volume: i32,
     pub left_to_left: i32,
@@ -2714,15 +3158,17 @@ impl SoundTransform {
     pub const MAX_VOLUME: i32 = 100;
 
     /// Applies another SoundTransform on top of this SoundTransform.
-    pub fn concat(&mut self, other: &SoundTransform) {
+    #[must_use]
+    pub fn concat(mut self, other: SoundTransform) -> SoundTransform {
         const MAX_VOLUME: i64 = SoundTransform::MAX_VOLUME as i64;
 
         // It seems like Flash masks the results below to 30-bit integers:
-        // * Negative values are equivalent to their absolute value (their sign bit is unset).
         // * Specifically, 0x40000000, -0x40000000 and -0x80000000 are equivalent to zero.
+        // Negative values are equivalent to their absolute value.
         const MASK: i32 = (1 << 30) - 1;
 
-        self.volume = (i64::from(self.volume) * i64::from(other.volume) / MAX_VOLUME) as i32 & MASK;
+        self.volume =
+            (i64::from(self.volume) * i64::from(other.volume) / MAX_VOLUME).abs() as i32 & MASK;
 
         // This is a 2x2 matrix multiply between the transforms.
         // Done with integer math to match Flash behavior.
@@ -2738,6 +3184,8 @@ impl SoundTransform {
         self.left_to_right = ((lr0 * ll1 + rr0 * lr1) / MAX_VOLUME) as i32 & MASK;
         self.right_to_left = ((ll0 * rl1 + rl0 * rr1) / MAX_VOLUME) as i32 & MASK;
         self.right_to_right = ((lr0 * rl1 + rr0 * rr1) / MAX_VOLUME) as i32 & MASK;
+
+        self
     }
 
     /// Returns the pan of this transform.
@@ -2753,10 +3201,11 @@ impl SoundTransform {
         }
     }
 
-    /// Sets this transform of this pan.
+    /// Modifies the pan of this transform.
     /// -100 is full left and 100 is full right.
     /// This matches the behavior of AVM1 `Sound.setPan()`.
-    pub fn set_pan(&mut self, pan: i32) {
+    #[must_use]
+    pub fn with_pan(mut self, pan: i32) -> SoundTransform {
         if pan >= 0 {
             self.left_to_left = Self::MAX_VOLUME - pan;
             self.right_to_right = Self::MAX_VOLUME;
@@ -2766,6 +3215,7 @@ impl SoundTransform {
         }
         self.left_to_right = 0;
         self.right_to_left = 0;
+        self
     }
 
     pub fn from_avm2_object(as3_st: Avm2Object<'_>) -> Self {
@@ -2817,6 +3267,12 @@ impl Default for SoundTransform {
         }
     }
 }
+
+/// A depth for a Flash display object in AVM1.
+/// This is different than defined in `swf`; during execution, clips
+/// created from SWF tags have their depth biased to negative numbers,
+/// and clips can be dynamically switched by AS to depths in the range of 32-bits.
+pub type Depth = i32;
 
 /// A version of `DisplayObject` that holds weak pointers.
 /// Currently, this is only used by orphan handling, so we only

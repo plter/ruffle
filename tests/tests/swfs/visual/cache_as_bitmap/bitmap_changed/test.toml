@@ -1,4 +1,4 @@
-num_frames = 3
+num_ticks = 3
 
 [image_comparisons.initial]
 tolerance = 0
@@ -13,4 +13,4 @@ tolerance = 0
 trigger = "fs_command"
 
 [player_options]
-with_renderer = { optional = false, sample_count = 1 }
+with_renderer = { optional = false, quality = "low" }

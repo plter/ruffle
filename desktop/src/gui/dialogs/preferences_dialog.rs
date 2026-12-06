@@ -1,11 +1,14 @@
+use crate::backends::DeviceFontRenderer;
 use crate::cli::{GameModePreference, OpenUrlMode};
-use crate::gui::{available_languages, optional_text, text, ThemePreference};
+use crate::gui::{ThemePreference, available_languages, optional_text, text};
 use crate::log::FilenamePattern;
-use crate::preferences::{storage::StorageBackend, GlobalPreferences};
+use crate::preferences::{GlobalPreferences, storage::StorageBackend};
 use cpal::traits::{DeviceTrait, HostTrait};
 use egui::{Align2, Button, Checkbox, ComboBox, DragValue, Grid, Ui, Widget, Window};
+use ruffle_render_wgpu::backend::create_wgpu_instance;
 use ruffle_render_wgpu::clap::{GraphicsBackend, PowerPreference};
 use std::borrow::Cow;
+use std::sync::Arc;
 use unic_langid::LanguageIdentifier;
 
 pub struct PreferencesDialog {
@@ -54,11 +57,14 @@ pub struct PreferencesDialog {
 
     ime_enabled: Option<bool>,
     ime_enabled_changed: bool,
+
+    device_font_renderer: Option<DeviceFontRenderer>,
+    device_font_renderer_changed: bool,
 }
 
 impl PreferencesDialog {
-    pub fn new(preferences: GlobalPreferences) -> Self {
-        let available_backends = find_available_graphics_backends();
+    pub fn new(preferences: GlobalPreferences, window: Option<Arc<winit::window::Window>>) -> Self {
+        let available_backends = find_available_graphics_backends(window);
 
         let audio_host = cpal::default_host();
         let mut available_output_devices = Vec::new();
@@ -115,6 +121,9 @@ impl PreferencesDialog {
             ime_enabled: preferences.ime_enabled(),
             ime_enabled_changed: false,
 
+            device_font_renderer: preferences.device_font_renderer(),
+            device_font_renderer_changed: false,
+
             preferences,
         }
     }
@@ -144,6 +153,10 @@ impl PreferencesDialog {
                             self.show_open_url_mode_preferences(locale, &locked_text, ui);
 
                             self.show_ime_preferences(locale, ui);
+
+                            if cfg!(target_os = "linux") {
+                                self.show_font_renderer_preferences(locale, ui);
+                            }
 
                             self.show_language_preferences(locale, ui);
 
@@ -424,6 +437,32 @@ impl PreferencesDialog {
         ui.end_row();
     }
 
+    fn show_font_renderer_preferences(&mut self, locale: &LanguageIdentifier, ui: &mut Ui) {
+        ui.label(text(locale, "device-font-renderer"))
+            .on_hover_text_at_pointer(text(locale, "device-font-renderer-tooltip"));
+        let previous = self.device_font_renderer;
+        ComboBox::from_id_salt("device-font-renderer")
+            .selected_text(device_font_renderer_name(locale, self.device_font_renderer))
+            .show_ui(ui, |ui| {
+                let values = [
+                    None,
+                    Some(DeviceFontRenderer::Embedded),
+                    Some(DeviceFontRenderer::Freetype),
+                ];
+                for value in values {
+                    ui.selectable_value(
+                        &mut self.device_font_renderer,
+                        value,
+                        device_font_renderer_name(locale, value),
+                    );
+                }
+            });
+        if self.device_font_renderer != previous {
+            self.device_font_renderer_changed = true;
+        }
+        ui.end_row();
+    }
+
     fn show_audio_preferences(&mut self, locale: &LanguageIdentifier, ui: &mut Ui) {
         ui.label(text(locale, "audio-output-device"));
 
@@ -464,7 +503,7 @@ impl PreferencesDialog {
             if ui.small_button(text(locale, "show-license")).clicked() {
                 self.openh264_license_visible = true;
             };
-            let available_size = egui_ctx.available_rect().size();
+            let available_size = egui_ctx.content_rect().size();
             egui::Window::new(text(locale, "openh264-license"))
                 .collapsible(false)
                 .resizable(false)
@@ -552,19 +591,19 @@ impl PreferencesDialog {
                 self.recent_limit_changed = true;
             }
 
-            if ui.button(text(locale, "recent-clear")).clicked() {
-                if let Err(e) = self.preferences.write_recents(|writer| {
+            if ui.button(text(locale, "recent-clear")).clicked()
+                && let Err(e) = self.preferences.write_recents(|writer| {
                     writer.clear();
-                }) {
-                    tracing::warn!("Couldn't update recents: {e}");
-                }
+                })
+            {
+                tracing::warn!("Couldn't update recents: {e}");
             }
         });
 
         ui.end_row()
     }
 
-    fn save(&mut self) {
+    fn save(&self) {
         if let Err(e) = self.preferences.write_preferences(|preferences| {
             if self.graphics_backend_changed {
                 preferences.set_graphics_backend(self.graphics_backend);
@@ -603,6 +642,9 @@ impl PreferencesDialog {
             if self.ime_enabled_changed {
                 preferences.set_ime_enabled(self.ime_enabled);
             }
+            if self.device_font_renderer_changed {
+                preferences.set_device_font_renderer(self.device_font_renderer);
+            }
         }) {
             // [NA] TODO: Better error handling... everywhere in desktop, really
             tracing::error!("Could not save preferences: {e}");
@@ -610,7 +652,7 @@ impl PreferencesDialog {
     }
 }
 
-fn graphics_backend_name(locale: &LanguageIdentifier, backend: GraphicsBackend) -> Cow<str> {
+fn graphics_backend_name(locale: &LanguageIdentifier, backend: GraphicsBackend) -> Cow<'_, str> {
     match backend {
         GraphicsBackend::Default => text(locale, "graphics-backend-default"),
         GraphicsBackend::Vulkan => Cow::Borrowed("Vulkan"),
@@ -620,7 +662,10 @@ fn graphics_backend_name(locale: &LanguageIdentifier, backend: GraphicsBackend) 
     }
 }
 
-fn graphics_power_name(locale: &LanguageIdentifier, power_preference: PowerPreference) -> Cow<str> {
+fn graphics_power_name(
+    locale: &LanguageIdentifier,
+    power_preference: PowerPreference,
+) -> Cow<'_, str> {
     match power_preference {
         PowerPreference::Low => text(locale, "graphics-power-low"),
         PowerPreference::High => text(locale, "graphics-power-high"),
@@ -628,15 +673,13 @@ fn graphics_power_name(locale: &LanguageIdentifier, power_preference: PowerPrefe
 }
 
 fn language_name(language: &LanguageIdentifier) -> String {
-    optional_text(language, "language-name")
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| language.to_string())
+    optional_text(language, "language-name").unwrap_or_else(|| language.to_string())
 }
 
 fn theme_preference_name(
     locale: &LanguageIdentifier,
     theme_preference: ThemePreference,
-) -> Cow<str> {
+) -> Cow<'_, str> {
     match theme_preference {
         ThemePreference::System => text(locale, "theme-system"),
         ThemePreference::Light => text(locale, "theme-light"),
@@ -647,7 +690,7 @@ fn theme_preference_name(
 fn gamemode_preference_name(
     locale: &LanguageIdentifier,
     gamemode_preference: GameModePreference,
-) -> Cow<str> {
+) -> Cow<'_, str> {
     match gamemode_preference {
         GameModePreference::Default => text(locale, "gamemode-default"),
         GameModePreference::On => text(locale, "enable"),
@@ -658,7 +701,7 @@ fn gamemode_preference_name(
 fn gamemode_preference_tooltip(
     locale: &LanguageIdentifier,
     gamemode_preference: GameModePreference,
-) -> Option<Cow<str>> {
+) -> Option<Cow<'_, str>> {
     Some(match gamemode_preference {
         GameModePreference::Default => text(locale, "gamemode-default-tooltip"),
         _ => return None,
@@ -668,7 +711,7 @@ fn gamemode_preference_tooltip(
 fn open_url_mode_preference_name(
     locale: &LanguageIdentifier,
     open_url_mode: OpenUrlMode,
-) -> Cow<str> {
+) -> Cow<'_, str> {
     match open_url_mode {
         OpenUrlMode::Allow => text(locale, "open-url-mode-allow"),
         OpenUrlMode::Confirm => text(locale, "open-url-mode-confirm"),
@@ -676,21 +719,21 @@ fn open_url_mode_preference_name(
     }
 }
 
-fn filename_pattern_name(locale: &LanguageIdentifier, pattern: FilenamePattern) -> Cow<str> {
+fn filename_pattern_name(locale: &LanguageIdentifier, pattern: FilenamePattern) -> Cow<'_, str> {
     match pattern {
         FilenamePattern::SingleFile => text(locale, "log-filename-pattern-single-file"),
         FilenamePattern::WithTimestamp => text(locale, "log-filename-pattern-with-timestamp"),
     }
 }
 
-fn storage_backend_name(locale: &LanguageIdentifier, backend: StorageBackend) -> Cow<str> {
+fn storage_backend_name(locale: &LanguageIdentifier, backend: StorageBackend) -> Cow<'_, str> {
     match backend {
         StorageBackend::Disk => text(locale, "storage-backend-disk"),
         StorageBackend::Memory => text(locale, "storage-backend-memory"),
     }
 }
 
-fn ime_enabled_name(locale: &LanguageIdentifier, ime_enabled: Option<bool>) -> Cow<str> {
+fn ime_enabled_name(locale: &LanguageIdentifier, ime_enabled: Option<bool>) -> Cow<'_, str> {
     match ime_enabled {
         None => text(locale, "ime-enabled-default"),
         Some(true) => text(locale, "enable"),
@@ -698,24 +741,37 @@ fn ime_enabled_name(locale: &LanguageIdentifier, ime_enabled: Option<bool>) -> C
     }
 }
 
+fn device_font_renderer_name(
+    locale: &LanguageIdentifier,
+    device_font_renderer: Option<DeviceFontRenderer>,
+) -> Cow<'_, str> {
+    match device_font_renderer {
+        None => text(locale, "device-font-renderer-default"),
+        Some(DeviceFontRenderer::Embedded) => text(locale, "device-font-renderer-embedded"),
+        Some(DeviceFontRenderer::Freetype) => text(locale, "device-font-renderer-freetype"),
+    }
+}
+
 fn backend_availability(instance: &wgpu::Instance, backend: wgpu::Backends) -> wgpu::Backends {
-    if instance.enumerate_adapters(backend).is_empty() {
+    if futures::executor::block_on(instance.enumerate_adapters(backend)).is_empty() {
         wgpu::Backends::empty()
     } else {
         backend
     }
 }
 
-fn find_available_graphics_backends() -> wgpu::Backends {
+fn find_available_graphics_backends(window: Option<Arc<winit::window::Window>>) -> wgpu::Backends {
     let mut available_backends = wgpu::Backends::empty();
 
     // We have to make a new instance here, as the one created for the entire application may not have
-    // all backends enabled
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::all(),
-        flags: wgpu::InstanceFlags::default().with_env(),
-        ..Default::default()
-    });
+    // all backends enabled. Probe with the same display handle the runtime
+    // backend selection uses, so the two paths can't disagree about which
+    // backends are usable (the EGL platform is chosen from it, for example).
+    let instance = create_wgpu_instance(
+        wgpu::Backends::all(),
+        wgpu::BackendOptions::default(),
+        window.map(|window| Box::new(window) as Box<dyn wgpu::wgt::WgpuHasDisplayHandle>),
+    );
 
     available_backends |= backend_availability(&instance, wgpu::Backends::VULKAN);
     available_backends |= backend_availability(&instance, wgpu::Backends::GL);

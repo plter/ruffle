@@ -1,24 +1,27 @@
 //! Contexts and helper types passed between functions.
 
-use crate::avm1::Activation;
-use crate::avm1::ActivationIdentifier;
+use crate::PlayerMode;
+use crate::avm_rng::AvmRng;
 use crate::avm1::Attribute;
 use crate::avm1::Avm1;
 use crate::avm1::{Object as Avm1Object, Value as Avm1Value};
-use crate::avm2::api_version::ApiVersion;
-use crate::avm2::object::LoaderInfoObject;
 use crate::avm2::Activation as Avm2Activation;
-use crate::avm2::TObject as _;
-use crate::avm2::{Avm2, Object as Avm2Object, SoundChannelObject};
+use crate::avm2::api_version::ApiVersion;
+use crate::avm2::{Avm2, LoaderInfoObject, SharedObjectObject, SoundChannelObject};
 use crate::backend::{
     audio::{AudioBackend, AudioManager, SoundHandle, SoundInstanceHandle},
+    locale::LocaleBackend,
     log::LogBackend,
     navigator::NavigatorBackend,
     storage::StorageBackend,
     ui::UiBackend,
 };
+use crate::config::NetworkingAccessMode;
 use crate::context_menu::ContextMenuState;
-use crate::display_object::{EditText, MovieClip, SoundTransform, Stage};
+use crate::display_object::{
+    DisplayObject, EditText, MovieClip, SoundTransform, Stage, TDisplayObject,
+    TDisplayObjectContainer,
+};
 use crate::events::PlayerNotification;
 use crate::external::ExternalInterface;
 use crate::focus_tracker::FocusTracker;
@@ -28,29 +31,32 @@ use crate::library::Library;
 use crate::loader::LoadManager;
 use crate::local_connection::LocalConnections;
 use crate::net_connection::NetConnections;
+use crate::orphan_manager::OrphanManager;
 use crate::player::PostFrameCallback;
-use crate::player::{MouseData, Player};
-use crate::prelude::*;
+use crate::player::{MouseData, Player, PlayerRuntime};
 use crate::socket::Sockets;
 use crate::streams::StreamManager;
 use crate::string::HasStringContext;
 use crate::string::{AvmString, StringContext};
 use crate::stub::StubCollection;
 use crate::system_properties::SystemProperties;
-use crate::tag_utils::{SwfMovie, SwfSlice};
+use crate::tag_utils::{SwfMovie, SwfMovieData, SwfSlice};
 use crate::timer::Timers;
 use crate::vminterface::Instantiator;
 use async_channel::Sender;
 use core::fmt;
+use enum_map::Enum;
+use enum_map::EnumMap;
 use gc_arena::{Collect, Mutation};
-use rand::rngs::SmallRng;
 use ruffle_render::backend::{BitmapCacheEntry, RenderBackend};
 use ruffle_render::commands::{CommandHandler, CommandList};
+use ruffle_render::matrix::Matrix;
 use ruffle_render::transform::TransformStack;
 use ruffle_video::backend::VideoBackend;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
+use swf::{Color, Point, Rectangle, Twips};
 use web_time::Instant;
 
 /// `UpdateContext` holds shared data that is used by the various subsystems of Ruffle.
@@ -84,11 +90,16 @@ pub struct UpdateContext<'gc> {
     /// variables.
     pub player_version: u8,
 
+    pub player_mode: PlayerMode,
+
+    /// The value of the `allowNetworking` parameter.
+    pub allow_networking: NetworkingAccessMode,
+
     /// Requests that the player re-renders after this execution (e.g. due to `updateAfterEvent`).
     pub needs_render: &'gc mut bool,
 
     /// The root SWF file.
-    pub swf: &'gc mut Arc<SwfMovie>,
+    pub root_swf: &'gc mut SwfMovie<'gc>,
 
     /// The audio backend, used by display objects and AVM to play audio.
     pub audio: &'gc mut dyn AudioBackend,
@@ -116,8 +127,11 @@ pub struct UpdateContext<'gc> {
     /// The video backend, used for video decoding
     pub video: &'gc mut dyn VideoBackend,
 
+    /// The locale backend.
+    pub locale: &'gc mut dyn LocaleBackend,
+
     /// The RNG, used by the AVM `RandomNumber` opcode, `Math.random(),` and `random()`.
-    pub rng: &'gc mut SmallRng,
+    pub rng: &'gc mut AvmRng,
 
     /// The current player's stage (including all loaded levels)
     pub stage: Stage<'gc>,
@@ -157,7 +171,7 @@ pub struct UpdateContext<'gc> {
     pub avm1_shared_objects: &'gc mut HashMap<String, Avm1Object<'gc>>,
 
     /// Shared objects cache
-    pub avm2_shared_objects: &'gc mut HashMap<String, Avm2Object<'gc>>,
+    pub avm2_shared_objects: &'gc mut HashMap<String, SharedObjectObject<'gc>>,
 
     /// Text fields with unbound variable bindings.
     pub unbound_text_fields: &'gc mut Vec<EditText<'gc>>,
@@ -219,15 +233,20 @@ pub struct UpdateContext<'gc> {
 
     pub local_connections: &'gc mut LocalConnections<'gc>,
 
+    pub orphan_manager: &'gc mut OrphanManager<'gc>,
+
     /// Dynamic root for allowing handles to GC objects to exist outside of the GC.
     pub dynamic_root: gc_arena::DynamicRootSet<'gc>,
 
     /// These functions are run at the end of each frame execution.
     /// Currently, this is just used for handling `Loader.loadBytes`
-    #[allow(clippy::type_complexity)]
     pub post_frame_callbacks: &'gc mut Vec<PostFrameCallback<'gc>>,
 
     pub notification_sender: Option<&'gc Sender<PlayerNotification>>,
+
+    // Movie clips whose frame scripts were registered during frame script phase
+    // requires a separate clean-up pass when running frame-scripts instead of executing them in place
+    pub frame_script_cleanup_queue: VecDeque<MovieClip<'gc>>,
 }
 
 impl<'gc> HasStringContext<'gc> for UpdateContext<'gc> {
@@ -263,15 +282,26 @@ impl<'gc> UpdateContext<'gc> {
             .set_local_sound_transform(instance, sound_transform);
     }
 
+    /// Set the local sound transform for each instance in a handle.
+    pub fn set_sound_transform_with_handle(
+        &mut self,
+        sound: SoundHandle,
+        sound_transform: SoundTransform,
+    ) {
+        self.audio_manager
+            .set_sound_transform_with_handle(sound, sound_transform);
+    }
+
     pub fn start_sound(
         &mut self,
         sound: SoundHandle,
         settings: &swf::SoundInfo,
+        transform: Option<SoundTransform>,
         owner: Option<DisplayObject<'gc>>,
         avm1_object: Option<Avm1Object<'gc>>,
     ) -> Option<SoundInstanceHandle> {
         self.audio_manager
-            .start_sound(self.audio, sound, settings, owner, avm1_object)
+            .start_sound(self.audio, sound, settings, transform, owner, avm1_object)
     }
 
     pub fn attach_avm2_sound_channel(
@@ -331,15 +361,15 @@ impl<'gc> UpdateContext<'gc> {
 
     /// Change the root movie.
     ///
-    /// This should only be called once, as it makes no attempt at removing
-    /// previous stage contents. If you need to load a new root movie, you
+    /// This should only be called once, as it makes no attempt at proper clean-up
+    /// of previous stage contents. If you need to load a new root movie, you
     /// should use `replace_root_movie`.
-    pub fn set_root_movie(&mut self, movie: SwfMovie) {
+    pub fn set_root_movie(&mut self, movie: SwfMovieData) {
         if !self.forced_frame_rate {
             *self.frame_rate = movie.frame_rate().into();
         }
 
-        info!(
+        tracing::info!(
             "Loaded SWF version {}, resolution {}x{} @ {} FPS",
             movie.version(),
             movie.width(),
@@ -347,20 +377,19 @@ impl<'gc> UpdateContext<'gc> {
             self.frame_rate,
         );
 
-        *self.swf = Arc::new(movie);
+        *self.root_swf = SwfMovie::new(self.gc(), movie);
         *self.instance_counter = 0;
 
-        if self.swf.is_action_script_3() {
+        if self.root_swf.is_action_script_3() {
             self.avm2.root_api_version =
-                ApiVersion::from_swf_version(self.swf.version(), self.avm2.player_runtime)
-                    .unwrap_or_else(|| panic!("Unknown SWF version {}", self.swf.version()));
+                ApiVersion::from_swf_version(self.root_swf.version(), self.avm2.player_runtime);
         }
 
         self.stage.set_movie_size(
-            self.swf.width().to_pixels() as u32,
-            self.swf.height().to_pixels() as u32,
+            self.root_swf.width().to_pixels() as u32,
+            self.root_swf.height().to_pixels() as u32,
         );
-        self.stage.set_movie(self.gc(), self.swf.clone());
+        self.stage.set_movie(self.gc(), *self.root_swf);
 
         let stage_domain = self.avm2.stage_domain();
         let mut activation = Avm2Activation::from_domain(self, stage_domain);
@@ -368,12 +397,12 @@ impl<'gc> UpdateContext<'gc> {
         activation
             .context
             .library
-            .library_for_movie_mut(activation.context.swf.clone())
+            .library_for_movie_mut(*activation.context.root_swf)
             .set_avm2_domain(stage_domain);
         activation.context.ui.set_mouse_visible(true);
 
-        let swf = activation.context.swf.clone();
-        let root: DisplayObject = MovieClip::player_root_movie(&mut activation, swf.clone()).into();
+        let swf = *activation.context.root_swf;
+        let root: DisplayObject = MovieClip::player_root_movie(&mut activation, swf).into();
 
         // The Stage `LoaderInfo` is permanently in the 'not yet loaded' state,
         // and has no associated `Loader` instance.
@@ -382,61 +411,45 @@ impl<'gc> UpdateContext<'gc> {
         let stage_loader_info =
             LoaderInfoObject::not_yet_loaded(&mut activation, swf, None, Some(root), true)
                 .expect("Failed to construct Stage LoaderInfo");
-        stage_loader_info
-            .as_loader_info_object()
-            .unwrap()
-            .set_expose_content();
+        stage_loader_info.set_expose_content();
+
         activation
             .context
             .stage
             .set_loader_info(activation.gc(), stage_loader_info);
 
-        drop(activation);
-
         root.set_depth(0);
-        let flashvars = if !self.swf.parameters().is_empty() {
-            let object = Avm1Object::new(&self.strings, None);
-            for (key, value) in self.swf.parameters().iter() {
-                object.define_value(
+        root.set_perspective_projection(None); // Set default PerspectiveProjection
+
+        root.post_instantiation(self, None, Instantiator::Movie, false);
+        root.set_default_root_name(self);
+
+        // Set flashvars and the version parameters (AVM1 only)
+        if let Some(flashvars) = root.object1() {
+            for (key, value) in self.root_swf.parameters().iter() {
+                flashvars.define_value(
                     self.gc(),
                     AvmString::new_utf8(self.gc(), key),
                     AvmString::new_utf8(self.gc(), value).into(),
                     Attribute::empty(),
                 );
             }
-            Some(object)
-        } else {
-            None
-        };
 
-        root.post_instantiation(self, flashvars, Instantiator::Movie, false);
-        root.set_default_root_name(self);
+            let version_string = self.system.get_version_string(self.player_version);
+            flashvars.define_value(
+                self.gc(),
+                AvmString::new_ascii_static(self.gc(), b"$version"),
+                AvmString::new_utf8(self.gc(), version_string).into(),
+                Attribute::empty(),
+            );
+        }
+
         self.stage.replace_at_depth(self, root, 0);
-
-        // Set the version parameter on the root.
-        let mut activation =
-            Activation::from_stub(self, ActivationIdentifier::root("[Version Setter]"));
-        let object = root.object().coerce_to_object(&mut activation);
-        let version_string = activation
-            .context
-            .system
-            .get_version_string(activation.context.player_version);
-        object.define_value(
-            activation.gc(),
-            AvmString::new_ascii_static(activation.gc(), b"$version"),
-            AvmString::new_utf8(activation.gc(), version_string).into(),
-            Attribute::empty(),
-        );
-
-        let stage = activation.context.stage;
-        stage.build_matrices(activation.context);
-
-        drop(activation);
-
+        self.stage.build_matrices(self);
         self.audio.set_frame_rate(*self.frame_rate);
     }
 
-    pub fn replace_root_movie(&mut self, movie: SwfMovie) {
+    pub fn replace_root_movie(&mut self, movie: SwfMovieData) {
         // FIXME Use RAII here, e.g. destroy and recreate
         //       the player instance instead of cleaning up.
 
@@ -448,10 +461,10 @@ impl<'gc> UpdateContext<'gc> {
     }
 
     pub fn send_notification(&self, notification: PlayerNotification) {
-        if let Some(notification_sender) = self.notification_sender {
-            if let Err(e) = notification_sender.try_send(notification) {
-                tracing::error!("Failed to send player notification: {e}");
-            }
+        if let Some(notification_sender) = self.notification_sender
+            && let Err(e) = notification_sender.try_send(notification)
+        {
+            tracing::error!("Failed to send player notification: {e}");
         }
     }
 }
@@ -466,6 +479,17 @@ impl<'gc> UpdateContext<'gc> {
 
     pub fn avm_trace(&self, message: &str) {
         self.log.avm_trace(&message.replace('\r', "\n"));
+    }
+
+    pub fn avm_warning(&self, message: &str) {
+        self.log.avm_warning(message);
+    }
+
+    /// Obtain a strong reference to the current `Player`.
+    pub fn player_handle(&self) -> Arc<Mutex<Player>> {
+        self.player
+            .upgrade()
+            .expect("Could not upgrade weak reference to player")
     }
 }
 
@@ -483,22 +507,36 @@ pub struct QueuedAction<'gc> {
     pub is_unload: bool,
 }
 
+/// Priority bucket for queued actions, grouped by which `ActionType`s land in
+/// them. Variants are declared in execution order; [`ActionQueue::pop_action`]
+/// drains the first-declared bucket first.
+#[derive(Copy, Clone, Collect, Enum)]
+#[collect(require_static)]
+pub enum ActionPriority {
+    /// AVM1 `initialize` clip events. Run first.
+    Initialize,
+    /// `MovieClip` construction actions.
+    Construct,
+    /// Normal frame/event actions, method calls and listener notifications. Run last.
+    Default,
+}
+
 /// Action and gotos need to be queued up to execute at the end of the frame.
 #[derive(Collect)]
 #[collect(no_drop)]
 pub struct ActionQueue<'gc> {
     /// Each priority is kept in a separate bucket.
-    action_queue: [VecDeque<QueuedAction<'gc>>; ActionQueue::NUM_PRIORITIES],
+    action_queue: EnumMap<ActionPriority, VecDeque<QueuedAction<'gc>>>,
 }
 
 impl<'gc> ActionQueue<'gc> {
     const DEFAULT_CAPACITY: usize = 32;
-    const NUM_PRIORITIES: usize = 3;
 
     /// Crates a new `ActionQueue` with an empty queue.
     pub fn new() -> Self {
-        let action_queue = std::array::from_fn(|_| VecDeque::with_capacity(Self::DEFAULT_CAPACITY));
-        Self { action_queue }
+        Self {
+            action_queue: EnumMap::from_fn(|_| VecDeque::with_capacity(Self::DEFAULT_CAPACITY)),
+        }
     }
 
     /// Queues an action to run for the given movie clip.
@@ -510,23 +548,21 @@ impl<'gc> ActionQueue<'gc> {
         is_unload: bool,
     ) {
         let priority = action_type.priority();
-        let action = QueuedAction {
+        let queue = &mut self.action_queue[priority];
+
+        queue.push_back(QueuedAction {
             clip,
             action_type,
             is_unload,
-        };
-        debug_assert!(priority < Self::NUM_PRIORITIES);
-        if let Some(queue) = self.action_queue.get_mut(priority) {
-            queue.push_back(action)
-        }
+        });
     }
 
     /// Sorts and drains the actions from the queue.
     pub fn pop_action(&mut self) -> Option<QueuedAction<'gc>> {
+        // The correct order of iteration of `EnumMap::iter_mut` is guaranteed by the comment on the `enum_map::Enum` macro.
         self.action_queue
             .iter_mut()
-            .rev()
-            .find_map(VecDeque::pop_front)
+            .find_map(|(_, v)| v.pop_front())
     }
 }
 
@@ -555,7 +591,10 @@ pub struct RenderContext<'a, 'gc> {
     pub gc_context: &'gc Mutation<'gc>,
 
     /// The library, which provides access to fonts and other definitions when rendering.
-    pub library: &'a Library<'gc>,
+    pub library: &'a mut Library<'gc>,
+
+    /// The UI backend, used to detect user interactions and load device fonts.
+    pub ui: &'a dyn UiBackend,
 
     /// The transform stack controls the matrix and color transform as we traverse the display hierarchy.
     pub transform_stack: &'a mut TransformStack,
@@ -568,6 +607,9 @@ pub struct RenderContext<'a, 'gc> {
 
     /// The current player's stage (including all loaded levels)
     pub stage: Stage<'gc>,
+
+    /// The runtime we're emulating (Flash Player or AIR).
+    pub player_runtime: PlayerRuntime,
 }
 
 impl<'gc> RenderContext<'_, 'gc> {
@@ -624,10 +666,16 @@ impl<'gc> RenderContext<'_, 'gc> {
 #[collect(no_drop)]
 pub enum ActionType<'gc> {
     /// Normal frame or event actions.
-    Normal { bytecode: SwfSlice },
+    Normal {
+        bytecode: SwfSlice,
+        name: &'static str,
+    },
 
     /// AVM1 initialize clip event.
-    Initialize { bytecode: SwfSlice },
+    Initialize {
+        bytecode: SwfSlice,
+        name: &'static str,
+    },
 
     /// Construct a movie with a custom class or on(construct) events.
     Construct {
@@ -651,11 +699,11 @@ pub enum ActionType<'gc> {
 }
 
 impl ActionType<'_> {
-    fn priority(&self) -> usize {
+    fn priority(&self) -> ActionPriority {
         match self {
-            ActionType::Initialize { .. } => 2,
-            ActionType::Construct { .. } => 1,
-            _ => 0,
+            ActionType::Initialize { .. } => ActionPriority::Initialize,
+            ActionType::Construct { .. } => ActionPriority::Construct,
+            _ => ActionPriority::Default,
         }
     }
 }
@@ -663,13 +711,15 @@ impl ActionType<'_> {
 impl fmt::Debug for ActionType<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            ActionType::Normal { bytecode } => f
+            ActionType::Normal { bytecode, name } => f
                 .debug_struct("ActionType::Normal")
                 .field("bytecode", bytecode)
+                .field("name", name)
                 .finish(),
-            ActionType::Initialize { bytecode } => f
+            ActionType::Initialize { bytecode, name } => f
                 .debug_struct("ActionType::Initialize")
                 .field("bytecode", bytecode)
+                .field("name", name)
                 .finish(),
             ActionType::Construct {
                 constructor,

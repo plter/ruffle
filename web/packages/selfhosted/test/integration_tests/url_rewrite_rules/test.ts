@@ -1,5 +1,6 @@
 import {
-    getTraceOutput,
+    assertNoMoreTraceOutput,
+    expectTraceOutput,
     hideHardwareAccelerationModal,
     injectRuffleAndWait,
     openTest,
@@ -14,16 +15,15 @@ describe("URL Rewrite Rules", () => {
     it("load the test", async () => {
         await openTest(browser, "integration_tests/url_rewrite_rules");
         await injectRuffleAndWait(browser);
-        const player = await browser.$("<ruffle-object>");
-        await playAndMonitor(browser, player, "Loaded test!\n");
+        const player = await browser.$("<ruffle-object>").getElement();
+        await playAndMonitor(browser, player, ["Loaded test!"]);
         await hideHardwareAccelerationModal(browser, player);
     });
 
     it("rewrites URL of other1 to a relative one", async () => {
-        const player = await browser.$("#objectElement");
+        const player = await browser.$("#objectElement").getElement();
 
-        await browser.execute((element) => {
-            const el = element as unknown as HTMLElement;
+        await browser.execute((el) => {
             el.focus();
             el.dispatchEvent(
                 new KeyboardEvent("keydown", {
@@ -35,16 +35,16 @@ describe("URL Rewrite Rules", () => {
             );
         }, player);
 
-        expect(await getTraceOutput(browser, player)).to.equal(
-            "Loaded other1!\nQP Value: example.com/other1\n",
-        );
+        await expectTraceOutput(browser, player, [
+            "Loaded other1!",
+            "QP Value: example.com/other1",
+        ]);
     });
 
     it("rewrites URL of other1 to an absolute one", async () => {
-        const player = await browser.$("#objectElement");
+        const player = await browser.$("#objectElement").getElement();
 
-        await browser.execute((element) => {
-            const el = element as unknown as HTMLElement;
+        await browser.execute((el) => {
             el.focus();
             el.dispatchEvent(
                 new KeyboardEvent("keydown", {
@@ -56,16 +56,16 @@ describe("URL Rewrite Rules", () => {
             );
         }, player);
 
-        expect(await getTraceOutput(browser, player)).to.equal(
-            "Loaded other1!\nQP Value: http://localhost:4567/test/integration_tests/url_rewrite_rules/other1\n",
-        );
+        await expectTraceOutput(browser, player, [
+            "Loaded other1!",
+            "QP Value: http://localhost:4567/test/integration_tests/url_rewrite_rules/other1",
+        ]);
     });
 
     it("does not rewrite URL of other2", async () => {
-        const player = await browser.$("#objectElement");
+        const player = await browser.$("#objectElement").getElement();
 
-        await browser.execute((element) => {
-            const el = element as unknown as HTMLElement;
+        await browser.execute((el) => {
             el.focus();
             el.dispatchEvent(
                 new KeyboardEvent("keydown", {
@@ -77,13 +77,11 @@ describe("URL Rewrite Rules", () => {
             );
         }, player);
 
-        expect(await getTraceOutput(browser, player)).to.equal(
-            "Loaded other2!\n",
-        );
+        await expectTraceOutput(browser, player, ["Loaded other2!"]);
     });
 
     it("rewrites URL of a clicked link", async () => {
-        const player = await browser.$("#objectElement");
+        const player = await browser.$("#objectElement").getElement();
 
         player.click();
 
@@ -101,5 +99,10 @@ describe("URL Rewrite Rules", () => {
         expect(await browser.getUrl()).to.equal(
             "https://www.example.com/$1/$&",
         );
+    });
+
+    it("no more traces", async function () {
+        const player = await browser.$("#objectElement").getElement();
+        assertNoMoreTraceOutput(browser, player);
     });
 });

@@ -26,17 +26,38 @@
     "settings_log_level_info": {
         "message": "정보"
     },
+    "settings_log_level_debug": {
+        "message": "디버그"
+    },
+    "settings_log_level_trace": {
+        "message": "추적"
+    },
     "settings_max_execution_duration": {
         "message": "허용되는 최대 액션스크립트 실행 시간 (초)"
     },
     "settings_player_version": {
         "message": "에뮬레이트 할 플래시 플레이어 버전 번호 (1부터 32까지)"
     },
+    "settings_background_execution_mode": {
+        "message": "백그라운드 실행"
+    },
+    "settings_background_execution_mode_none": {
+        "message": "일시 정지"
+    },
+    "settings_background_execution_mode_main_thread": {
+        "message": "메인 스레드에서 실행"
+    },
     "settings_preferred_renderer": {
         "message": "우선되는 렌더러"
     },
     "settings_preferred_renderer_auto": {
         "message": "자동"
+    },
+    "settings_device_font_renderer": {
+        "message": "장치 글꼴 렌더러"
+    },
+    "device_font_renderer_embedded": {
+        "message": "임베디드"
     },
     "settings_advanced_options": {
         "message": "고급 설정"

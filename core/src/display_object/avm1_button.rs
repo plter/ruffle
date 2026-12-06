@@ -1,16 +1,19 @@
 use crate::avm1::{Activation, ActivationIdentifier, NativeObject, Object, Value};
+use crate::avm2::StageObject as Avm2StageObject;
 use crate::backend::audio::AudioManager;
 use crate::backend::ui::MouseCursor;
 use crate::context::{ActionType, RenderContext, UpdateContext};
 use crate::display_object::container::{
-    dispatch_added_event, dispatch_removed_event, ChildContainer,
+    ChildContainer, TDisplayObjectContainer, dispatch_added_event, dispatch_removed_event,
 };
 use crate::display_object::interactive::{
     Avm2MousePick, InteractiveObject, InteractiveObjectBase, TInteractiveObject,
 };
-use crate::display_object::{Avm1TextFieldBinding, DisplayObjectBase, DisplayObjectPtr};
+use crate::display_object::{
+    Avm1TextFieldBinding, BoundsMode, Depth, DisplayObject, DisplayObjectBase, HitTestOptions,
+    TDisplayObject,
+};
 use crate::events::{ClipEvent, ClipEventResult};
-use crate::prelude::*;
 use crate::string::AvmString;
 use crate::tag_utils::{SwfMovie, SwfSlice};
 use crate::vminterface::Instantiator;
@@ -18,12 +21,12 @@ use core::fmt;
 use gc_arena::barrier::unlock;
 use gc_arena::lock::{Lock, RefLock};
 use gc_arena::{Collect, Gc, Mutation};
+use ruffle_common::utils::HasPrefixField;
 use ruffle_macros::istr;
 use ruffle_render::filters::Filter;
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::BTreeMap;
-use std::sync::Arc;
-use swf::ButtonActionCondition;
+use swf::{ButtonActionCondition, CharacterId, Point, Rectangle, Twips};
 
 #[derive(Clone, Collect, Copy)]
 #[collect(no_drop)]
@@ -37,21 +40,22 @@ impl fmt::Debug for Avm1Button<'_> {
     }
 }
 
-#[derive(Clone, Collect)]
+#[derive(Clone, Collect, HasPrefixField)]
 #[collect(no_drop)]
+#[repr(C, align(8))]
 pub struct Avm1ButtonData<'gc> {
+    base: InteractiveObjectBase<'gc>,
     cell: RefLock<Avm1ButtonDataMut<'gc>>,
-    shared: Gc<'gc, ButtonShared>,
+    shared: Gc<'gc, ButtonShared<'gc>>,
+    object: Lock<Option<Object<'gc>>>,
     state: Cell<ButtonState>,
     tracking: Cell<ButtonTracking>,
-    object: Lock<Option<Object<'gc>>>,
     initialized: Cell<bool>,
 }
 
 #[derive(Clone, Collect)]
 #[collect(no_drop)]
 struct Avm1ButtonDataMut<'gc> {
-    base: InteractiveObjectBase<'gc>,
     hit_area: BTreeMap<Depth, DisplayObject<'gc>>,
     #[collect(require_static)]
     hit_bounds: Rectangle<Twips>,
@@ -60,12 +64,17 @@ struct Avm1ButtonDataMut<'gc> {
 }
 
 impl<'gc> Avm1Button<'gc> {
-    pub fn from_swf_tag(button: &swf::Button, source_movie: &SwfSlice, mc: &Mutation<'gc>) -> Self {
+    pub fn from_swf_tag(
+        button: &swf::Button,
+        movie: SwfMovie<'gc>,
+        swf_data: &SwfSlice,
+        mc: &Mutation<'gc>,
+    ) -> Self {
         let actions = button
             .actions
             .iter()
             .map(|action| ButtonAction {
-                action_data: source_movie.to_unbounded_subslice(action.action_data),
+                action_data: swf_data.to_subslice(action.action_data),
                 conditions: action.conditions,
             })
             .collect();
@@ -73,9 +82,9 @@ impl<'gc> Avm1Button<'gc> {
         Avm1Button(Gc::new(
             mc,
             Avm1ButtonData {
+                base: Default::default(),
                 cell: RefLock::new(Avm1ButtonDataMut {
-                    base: Default::default(),
-                    container: ChildContainer::new(source_movie.movie.clone()),
+                    container: ChildContainer::new(&movie),
                     hit_area: BTreeMap::new(),
                     hit_bounds: Default::default(),
                     text_field_bindings: Vec::new(),
@@ -83,7 +92,7 @@ impl<'gc> Avm1Button<'gc> {
                 shared: Gc::new(
                     mc,
                     ButtonShared {
-                        swf: source_movie.movie.clone(),
+                        swf: movie,
                         id: button.id,
                         actions,
                         cell: RefCell::new(ButtonSharedMut {
@@ -105,6 +114,10 @@ impl<'gc> Avm1Button<'gc> {
                 }),
             },
         ))
+    }
+
+    pub fn instantiate(self, mc: &Mutation<'gc>) -> Self {
+        Self(Gc::new(mc, (*self.0).clone()))
     }
 
     pub fn set_sounds(self, sounds: swf::ButtonSounds) {
@@ -157,7 +170,7 @@ impl<'gc> Avm1Button<'gc> {
                     _ => {
                         if let Some(child) = context
                             .library
-                            .library_for_movie_mut(movie.clone())
+                            .library_for_movie_mut(movie)
                             .instantiate_by_id(record.id, context.gc_context)
                         {
                             // New child that did not previously exist, create it.
@@ -173,13 +186,10 @@ impl<'gc> Avm1Button<'gc> {
                 };
 
                 // Set transform of child (and modify previous child if it already existed)
-                child.set_matrix(context.gc(), record.matrix.into());
-                child.set_color_transform(context.gc(), record.color_transform);
-                child.set_blend_mode(context.gc(), record.blend_mode.into());
-                child.set_filters(
-                    context.gc(),
-                    record.filters.iter().map(Filter::from).collect(),
-                );
+                child.set_matrix(record.matrix.into());
+                child.set_color_transform(record.color_transform);
+                child.set_blend_mode(record.blend_mode.into());
+                child.set_filters(record.filters.iter().map(Filter::from).collect());
             }
         }
 
@@ -193,7 +203,9 @@ impl<'gc> Avm1Button<'gc> {
         for (child, depth) in children {
             // Initialize new child.
             child.post_instantiation(context, None, Instantiator::Movie, false);
-            child.run_frame_avm1(context);
+            if let Some(clip) = child.as_movie_clip() {
+                clip.run_frame_avm1(context);
+            }
             let removed_child = self.replace_at_depth(context, child, depth.into());
             dispatch_added_event(self.into(), child, false, context);
             if let Some(removed_child) = removed_child {
@@ -201,10 +213,10 @@ impl<'gc> Avm1Button<'gc> {
             }
         }
 
-        self.invalidate_cached_bitmap(context.gc());
+        self.invalidate_cached_bitmap();
     }
 
-    pub fn state(&self) -> Option<ButtonState> {
+    pub fn state(self) -> Option<ButtonState> {
         Some(self.0.state.get())
     }
 
@@ -214,7 +226,7 @@ impl<'gc> Avm1Button<'gc> {
         default: bool,
         context: &mut UpdateContext<'gc>,
     ) -> bool {
-        if let Value::Object(object) = self.object() {
+        if let Some(object) = self.object1() {
             let mut activation = Activation::from_nothing(
                 context,
                 ActivationIdentifier::root("[AVM1 Boolean Property]"),
@@ -243,66 +255,45 @@ impl<'gc> Avm1Button<'gc> {
 }
 
 impl<'gc> TDisplayObject<'gc> for Avm1Button<'gc> {
-    fn base(&self) -> Ref<DisplayObjectBase<'gc>> {
-        Ref::map(self.0.cell.borrow(), |r| &r.base.base)
+    fn base(self) -> Gc<'gc, DisplayObjectBase<'gc>> {
+        HasPrefixField::as_prefix_gc(self.raw_interactive())
     }
 
-    fn base_mut<'a>(&'a self, mc: &Mutation<'gc>) -> RefMut<'a, DisplayObjectBase<'gc>> {
-        let data = unlock!(Gc::write(mc, self.0), Avm1ButtonData, cell);
-        RefMut::map(data.borrow_mut(), |w| &mut w.base.base)
-    }
-
-    fn instantiate(&self, mc: &Mutation<'gc>) -> DisplayObject<'gc> {
-        let data: &Avm1ButtonData = &self.0;
-        Self(Gc::new(mc, data.clone())).into()
-    }
-
-    fn as_ptr(&self) -> *const DisplayObjectPtr {
-        Gc::as_ptr(self.0) as *const DisplayObjectPtr
-    }
-
-    fn id(&self) -> CharacterId {
+    fn id(self) -> CharacterId {
         self.0.shared.id
     }
 
-    fn movie(&self) -> Arc<SwfMovie> {
+    fn movie(self) -> SwfMovie<'gc> {
         self.0.movie()
     }
 
     fn post_instantiation(
-        &self,
+        self,
         context: &mut UpdateContext<'gc>,
         _init_object: Option<Object<'gc>>,
         _instantiated_by: Instantiator,
-        run_frame: bool,
+        _run_frame: bool,
     ) {
         self.set_default_instance_name(context);
 
-        if !self.movie().is_action_script_3() {
-            context.avm1.add_to_exec_list(context.gc(), (*self).into());
-        }
-
         if self.0.object.get().is_none() {
-            let object = Object::new_with_native(
-                &context.strings,
-                Some(context.avm1.prototypes().button),
-                NativeObject::Button(*self),
-            );
-            let obj = unlock!(Gc::write(context.gc(), self.0), Avm1ButtonData, object);
+            let id = ActivationIdentifier::root("[Construct]");
+            let mut activation = Activation::from_nothing(context, id, self.into());
+            let constr = activation.resolve_class([istr!("Button")]);
+            let proto = constr.and_then(|c| c.prototype(&activation));
+            let native = NativeObject::Button(self);
+            let object = Object::new_with_native(activation.strings(), proto, native);
+
+            let obj = unlock!(Gc::write(activation.gc(), self.0), Avm1ButtonData, object);
             obj.set(Some(object));
 
-            if run_frame {
-                self.run_frame_avm1(context);
+            // The constructor is called, even though it does nothing by default.
+            if let Some(constr) = constr {
+                let _ = constr.construct_on_existing(&mut activation, object, &[]);
             }
         }
-    }
 
-    fn run_frame_avm1(&self, context: &mut UpdateContext<'gc>) {
-        let self_display_object = (*self).into();
-        let initialized = self.0.initialized.get();
-
-        // TODO: Move this to post_instantiation.
-        if !initialized {
+        if !self.0.initialized.get() {
             let mut new_children = Vec::new();
 
             self.set_state(context, ButtonState::Up);
@@ -316,8 +307,8 @@ impl<'gc> TDisplayObject<'gc> for Avm1Button<'gc> {
                         .instantiate_by_id(record.id, context.gc_context)
                     {
                         Some(child) => {
-                            child.set_matrix(context.gc(), record.matrix.into());
-                            child.set_parent(context, Some(self_display_object));
+                            child.set_matrix(record.matrix.into());
+                            child.set_parent(context, Some(self.into()));
                             child.set_depth(record.depth.into());
                             new_children.push((child, record.depth.into()));
                         }
@@ -337,23 +328,23 @@ impl<'gc> TDisplayObject<'gc> for Avm1Button<'gc> {
             for (child, depth) in new_children {
                 child.post_instantiation(context, None, Instantiator::Movie, false);
                 write.borrow_mut().hit_area.insert(depth, child);
-                hit_bounds = hit_bounds.union(&child.local_bounds());
+                hit_bounds = hit_bounds.union(&child.local_bounds(BoundsMode::Engine));
             }
             write.borrow_mut().hit_bounds = hit_bounds;
         }
     }
 
-    fn render_self(&self, context: &mut RenderContext<'_, 'gc>) {
+    fn render_self(self, context: &mut RenderContext<'_, 'gc>) {
         self.render_children(context);
     }
 
-    fn self_bounds(&self) -> Rectangle<Twips> {
+    fn self_bounds(self, _mode: BoundsMode) -> Rectangle<Twips> {
         // No inherent bounds; contains child DisplayObjects.
         Default::default()
     }
 
     fn hit_test_shape(
-        &self,
+        self,
         context: &mut UpdateContext<'gc>,
         point: Point<Twips>,
         options: HitTestOptions,
@@ -367,31 +358,20 @@ impl<'gc> TDisplayObject<'gc> for Avm1Button<'gc> {
         false
     }
 
-    fn object(&self) -> Value<'gc> {
-        self.0
-            .object
-            .get()
-            .map(Value::from)
-            .unwrap_or(Value::Undefined)
+    fn object1(self) -> Option<Object<'gc>> {
+        self.0.object.get()
     }
 
-    fn as_avm1_button(&self) -> Option<Self> {
-        Some(*self)
+    fn object2(self) -> Option<Avm2StageObject<'gc>> {
+        // AVM1 buttons don't have an associated AVM2 object
+        None
     }
 
-    fn as_interactive(self) -> Option<InteractiveObject<'gc>> {
-        Some(self.into())
-    }
-
-    fn as_container(self) -> Option<DisplayObjectContainer<'gc>> {
-        Some(self.into())
-    }
-
-    fn allow_as_mask(&self) -> bool {
+    fn allow_as_mask(self) -> bool {
         !self.is_empty()
     }
 
-    fn avm1_unload(&self, context: &mut UpdateContext<'gc>) {
+    fn avm1_unload(self, context: &mut UpdateContext<'gc>) {
         for child in self.iter_render_list() {
             child.avm1_unload(context);
         }
@@ -435,13 +415,8 @@ impl<'gc> TDisplayObjectContainer<'gc> for Avm1Button<'gc> {
 }
 
 impl<'gc> TInteractiveObject<'gc> for Avm1Button<'gc> {
-    fn raw_interactive(&self) -> Ref<InteractiveObjectBase<'gc>> {
-        Ref::map(self.0.cell.borrow(), |r| &r.base)
-    }
-
-    fn raw_interactive_mut(&self, mc: &Mutation<'gc>) -> RefMut<InteractiveObjectBase<'gc>> {
-        let data = unlock!(Gc::write(mc, self.0), Avm1ButtonData, cell);
-        RefMut::map(data.borrow_mut(), |w| &mut w.base)
+    fn raw_interactive(self) -> Gc<'gc, InteractiveObjectBase<'gc>> {
+        HasPrefixField::as_prefix_gc(self.0)
     }
 
     fn as_displayobject(self) -> DisplayObject<'gc> {
@@ -462,11 +437,7 @@ impl<'gc> TInteractiveObject<'gc> for Avm1Button<'gc> {
 
         // The `keyPress` event doesn't fire if the button is inside another button.
         if matches!(event, ClipEvent::KeyPress { .. })
-            && self
-                .base()
-                .parent
-                .and_then(|p| p.as_avm1_button())
-                .is_some()
+            && self.parent().and_then(|p| p.as_avm1_button()).is_some()
         {
             return ClipEventResult::NotHandled;
         }
@@ -539,28 +510,28 @@ impl<'gc> TInteractiveObject<'gc> for Avm1Button<'gc> {
 
             // Queue ActionScript-defined event handlers after the SWF defined ones.
             // (e.g., clip.onRelease = foo).
-            if self.should_fire_event_handlers(context, event) {
-                if let Some(name) = event.method_name(&context.strings) {
-                    context.action_queue.queue_action(
-                        self_display_object,
-                        ActionType::Method {
-                            object: self.0.object.get().unwrap(),
-                            name,
-                            args: vec![],
-                        },
-                        false,
-                    );
-                }
+            if self.should_fire_event_handlers(context, event)
+                && let Some(name) = event.method_name(&context.strings)
+            {
+                context.action_queue.queue_action(
+                    self_display_object,
+                    ActionType::Method {
+                        object: self.0.object.get().unwrap(),
+                        name,
+                        args: vec![],
+                    },
+                    false,
+                );
             }
 
             (self.0.state.get() != new_state, new_state)
         } else {
             // Remove the current mouse hovered and mouse down objects.
             // This is required to make sure the button will fire its events if it gets enabled.
-            if InteractiveObject::option_ptr_eq(self.as_interactive(), context.mouse_data.hovered) {
+            if InteractiveObject::option_ptr_eq(Some(self.into()), context.mouse_data.hovered) {
                 context.mouse_data.hovered = None;
             }
-            if InteractiveObject::option_ptr_eq(self.as_interactive(), context.mouse_data.pressed) {
+            if InteractiveObject::option_ptr_eq(Some(self.into()), context.mouse_data.pressed) {
                 context.mouse_data.pressed = None;
             }
 
@@ -575,7 +546,7 @@ impl<'gc> TInteractiveObject<'gc> for Avm1Button<'gc> {
     }
 
     fn mouse_pick_avm1(
-        &self,
+        self,
         context: &mut UpdateContext<'gc>,
         point: Point<Twips>,
         require_button_mode: bool,
@@ -593,7 +564,7 @@ impl<'gc> TInteractiveObject<'gc> for Avm1Button<'gc> {
 
             for child in self.0.cell.borrow().hit_area.values() {
                 if child.hit_test_shape(context, point, HitTestOptions::MOUSE_PICK) {
-                    return Some((*self).into());
+                    return Some(self.into());
                 }
             }
         }
@@ -601,7 +572,7 @@ impl<'gc> TInteractiveObject<'gc> for Avm1Button<'gc> {
     }
 
     fn mouse_pick_avm2(
-        &self,
+        self,
         _context: &mut UpdateContext<'gc>,
         _point: Point<Twips>,
         _require_button_mode: bool,
@@ -617,7 +588,7 @@ impl<'gc> TInteractiveObject<'gc> for Avm1Button<'gc> {
         }
     }
 
-    fn tab_enabled_default(&self, _context: &mut UpdateContext<'gc>) -> bool {
+    fn tab_enabled_default(self, _context: &mut UpdateContext<'gc>) -> bool {
         true
     }
 
@@ -638,7 +609,7 @@ impl<'gc> Avm1ButtonData<'gc> {
         condition: ButtonActionCondition,
     ) -> ClipEventResult {
         let mut handled = ClipEventResult::NotHandled;
-        if let Some(parent) = self.cell.borrow().base.base.parent {
+        if let Some(parent) = self.base.base.parent() {
             for action in &self.shared.actions {
                 if action.conditions.matches(condition) {
                     // Note that AVM1 buttons run actions relative to their parent, not themselves.
@@ -647,6 +618,7 @@ impl<'gc> Avm1ButtonData<'gc> {
                         parent,
                         ActionType::Normal {
                             bytecode: action.action_data.clone(),
+                            name: "[Button event]",
                         },
                         false,
                     );
@@ -656,14 +628,13 @@ impl<'gc> Avm1ButtonData<'gc> {
         handled
     }
 
-    fn movie(&self) -> Arc<SwfMovie> {
-        self.shared.swf.clone()
+    fn movie(&self) -> SwfMovie<'gc> {
+        self.shared.swf
     }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Collect)]
 #[collect(require_static)]
-#[allow(dead_code)]
 pub enum ButtonState {
     Up,
     Over,
@@ -694,11 +665,15 @@ pub enum ButtonTracking {
 
 /// Data shared between all instances of a button.
 #[derive(Collect, Debug)]
-#[collect(require_static)]
-struct ButtonShared {
-    swf: Arc<SwfMovie>,
+#[collect(no_drop)]
+struct ButtonShared<'gc> {
+    swf: SwfMovie<'gc>,
     id: CharacterId,
+
+    #[collect(require_static)]
     actions: Vec<ButtonAction>,
+
+    #[collect(require_static)]
     cell: RefCell<ButtonSharedMut>,
 }
 

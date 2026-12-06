@@ -1,22 +1,43 @@
 use std::collections::BTreeMap;
-use std::rc::Rc;
 
-use super::property::Property;
+use crate::avm2::ArrayStorage;
 use crate::avm2::bytearray::ByteArrayStorage;
 use crate::avm2::class::Class;
-use crate::avm2::object::{ByteArrayObject, ClassObject, ScriptObject, TObject, VectorObject};
+use crate::avm2::index::ArrayIndex;
+use crate::avm2::object::{
+    ArrayObject, ByteArrayObject, ClassObject, ScriptObject, TObject, VectorObject,
+};
+use crate::avm2::property::Property;
 use crate::avm2::vector::VectorStorage;
-use crate::avm2::ArrayObject;
-use crate::avm2::ArrayStorage;
 use crate::avm2::{Activation, Error, Object, Value};
-use crate::avm2_stub_method;
 use crate::string::AvmString;
 use enumset::EnumSet;
-use flash_lso::types::{AMFVersion, Element, Lso, ObjectId};
+use flash_lso::types::{
+    AMFVersion, DateValue, DictionaryEntry, DictionaryObjectValue, ECMAArrayObjectValue, Element,
+    Lso, ObjectId, ObjectValue, VectorObjectValue, VectorPrimitiveValue,
+};
 use flash_lso::types::{Attribute, ClassDefinition, Value as AmfValue};
 use fnv::FnvHashMap;
 
-pub type ObjectTable<'gc> = FnvHashMap<Object<'gc>, Rc<AmfValue>>;
+pub type ObjectTable<'gc> = FnvHashMap<Object<'gc>, ObjectId>;
+
+fn get_or_create_object_id<'gc>(
+    object: Object<'gc>,
+    object_table: &mut ObjectTable<'gc>,
+    amf_version: AMFVersion,
+) -> Result<ObjectId, AmfValue> {
+    if amf_version != AMFVersion::AMF3 {
+        return Ok(ObjectId::INVALID);
+    }
+
+    if let Some(id) = object_table.get(&object) {
+        return Err(AmfValue::Amf3ObjectReference(*id));
+    }
+
+    let id = ObjectId(object_table.len() as i64);
+    object_table.insert(object, id);
+    Ok(id)
+}
 
 /// Serialize a Value to an AmfValue
 pub fn serialize_value<'gc>(
@@ -24,33 +45,32 @@ pub fn serialize_value<'gc>(
     elem: Value<'gc>,
     amf_version: AMFVersion,
     object_table: &mut ObjectTable<'gc>,
-) -> Option<AmfValue> {
-    match elem {
-        Value::Undefined => Some(AmfValue::Undefined),
-        Value::Null => Some(AmfValue::Null),
-        Value::Bool(b) => Some(AmfValue::Bool(b)),
-        Value::Number(f) => Some(AmfValue::Number(f)),
-        Value::Integer(num) => {
-            // NOTE - we should really be converting `Value::Integer` to `Value::Number`
-            // whenever it's outside this range, instead of performing this during AMF serialization.
-            // Integers are unsupported in AMF0, and must be converted to Number regardless of whether
-            // it can be represented as an integer.
-            // FIXME - handle coercion floats like '1.0' to integers
-            if amf_version == AMFVersion::AMF0 || num >= (1 << 28) || num < -(1 << 28) {
-                Some(AmfValue::Number(num as f64))
-            } else {
-                Some(AmfValue::Integer(num))
-            }
-        }
-        Value::String(s) => Some(AmfValue::String(s.to_string())),
+) -> AmfValue {
+    match elem.normalize() {
+        Value::Undefined => AmfValue::Undefined,
+        Value::Null => AmfValue::Null,
+        Value::Bool(b) => AmfValue::Bool(b),
+        Value::Number(f) => AmfValue::Number(f),
+        // Integers are unsupported in AMF0, and must be converted to Number regardless of whether
+        // it can be represented as an integer.
+        Value::Integer(i) if amf_version == AMFVersion::AMF0 => AmfValue::Number(i as f64),
+        Value::Integer(i) => AmfValue::Integer(i),
+        Value::String(s) => AmfValue::String(s.to_string()),
         Value::Object(o) => {
-            // TODO: Find a more general rule for which object types should be skipped,
-            // and which turn into undefined.
             if o.as_function_object().is_some() {
-                None
+                // NOTE: `FunctionObject`-valued keys are skipped during
+                // serialization of objects in `recursive_serialize`. However,
+                // if AS3 attempts to directly serialize a `Function` with e.g.
+                // `byteArray.writeObject(new Function())`, this path will be
+                // hit and an `undefined` will be written.
+                AmfValue::Undefined
             } else if o.as_display_object().is_some() {
-                Some(AmfValue::Undefined)
+                AmfValue::Undefined
             } else if let Some(array_storage) = o.as_array_storage() {
+                let id = match get_or_create_object_id(o, object_table, amf_version) {
+                    Ok(id) => id,
+                    Err(reference) => return reference,
+                };
                 let len = array_storage.length() as u32;
                 drop(array_storage);
 
@@ -67,64 +87,147 @@ pub fn serialize_value<'gc>(
                     // iterated over by the length of the internal array data.
                     for (i, elem) in values.into_iter().enumerate() {
                         if elem.name == i.to_string() {
-                            dense.push(elem.value.clone());
+                            dense.push(elem.value);
                         } else {
                             sparse.push(elem);
                         }
                     }
 
-                    Some(AmfValue::ECMAArray(ObjectId::INVALID, dense, sparse, len))
+                    AmfValue::ECMAArray {
+                        id,
+                        data: ECMAArrayObjectValue {
+                            dense,
+                            elements: sparse,
+                            length: len,
+                        },
+                    }
                 } else {
                     // TODO: is this right?
-                    Some(AmfValue::ECMAArray(ObjectId::INVALID, vec![], values, len))
+                    AmfValue::ECMAArray {
+                        id,
+                        data: ECMAArrayObjectValue {
+                            dense: vec![],
+                            elements: values,
+                            length: len,
+                        },
+                    }
                 }
             } else if let Some(vec) = o.as_vector_storage() {
                 let val_type = vec.value_type();
                 if val_type == Some(activation.avm2().class_defs().int) {
                     let int_vec: Vec<_> = vec.iter().map(|v| v.as_i32()).collect();
-                    Some(AmfValue::VectorInt(int_vec, vec.is_fixed()))
+                    AmfValue::VectorInt(VectorPrimitiveValue {
+                        values: int_vec,
+                        fixed_length: vec.is_fixed(),
+                    })
                 } else if val_type == Some(activation.avm2().class_defs().uint) {
                     let uint_vec: Vec<_> = vec.iter().map(|v| v.as_u32()).collect();
-                    Some(AmfValue::VectorUInt(uint_vec, vec.is_fixed()))
+                    AmfValue::VectorUInt(VectorPrimitiveValue {
+                        values: uint_vec,
+                        fixed_length: vec.is_fixed(),
+                    })
                 } else if val_type == Some(activation.avm2().class_defs().number) {
                     let num_vec: Vec<_> = vec.iter().map(|v| v.as_f64()).collect();
-                    Some(AmfValue::VectorDouble(num_vec, vec.is_fixed()))
+                    AmfValue::VectorDouble(VectorPrimitiveValue {
+                        values: num_vec,
+                        fixed_length: vec.is_fixed(),
+                    })
                 } else {
+                    let id = match get_or_create_object_id(o, object_table, amf_version) {
+                        Ok(id) => id,
+                        Err(reference) => return reference,
+                    };
                     let obj_vec: Vec<_> = vec
                         .iter()
-                        .map(|v| {
-                            serialize_value(activation, v, amf_version, object_table)
-                                .unwrap_or(AmfValue::Undefined)
-                        })
+                        .map(|v| serialize_value(activation, v, amf_version, object_table))
                         .collect();
 
                     let val_type = val_type.unwrap_or(activation.avm2().class_defs().object);
 
                     let name = class_to_alias(activation, val_type);
-                    Some(AmfValue::VectorObject(
-                        ObjectId::INVALID,
-                        obj_vec,
-                        name,
-                        vec.is_fixed(),
-                    ))
+                    AmfValue::VectorObject {
+                        id,
+                        data: VectorObjectValue {
+                            values: obj_vec,
+                            object_type_name: name,
+                            fixed_length: vec.is_fixed(),
+                        },
+                    }
                 }
             } else if let Some(date) = o.as_date_object() {
-                date.date_time()
-                    .map(|date_time| AmfValue::Date(date_time.timestamp_millis() as f64, None))
+                let time = date
+                    .date_time()
+                    .map(|date_time| date_time.timestamp_millis() as f64);
+
+                // "Invalid Date" is serialized as a NaN
+                let time = time.unwrap_or(f64::NAN);
+
+                let id = match get_or_create_object_id(o, object_table, amf_version) {
+                    Ok(id) => id,
+                    Err(reference) => return reference,
+                };
+                AmfValue::Date {
+                    id,
+                    data: DateValue {
+                        time,
+                        timezone_or_utc: None,
+                    },
+                }
             } else if let Some(xml) = o.as_xml_object() {
                 // `is_string` is `true` for the AS3 XML class
-                Some(AmfValue::XML(
-                    xml.node().xml_to_xml_string(activation).to_string(),
-                    true,
-                ))
+                AmfValue::XML {
+                    value: xml.node().xml_to_xml_string(activation).to_string(),
+                    is_string: true,
+                }
             } else if let Some(bytearray) = o.as_bytearray() {
-                Some(AmfValue::ByteArray(bytearray.bytes().to_vec()))
+                AmfValue::ByteArray(bytearray.bytes().to_vec())
+            } else if let Some(dictionary) = o.as_dictionary_object() {
+                // FIXME change this once weak keys are implemented
+                let has_weak_keys = false;
+
+                let id = match get_or_create_object_id(o, object_table, amf_version) {
+                    Ok(id) => id,
+                    Err(reference) => return reference,
+                };
+                let mut dictionary_body = Vec::new();
+
+                let mut last_index = dictionary.get_next_enumerant(0, activation).unwrap();
+                while last_index != 0 {
+                    let name = dictionary
+                        .get_enumerant_name(last_index, activation)
+                        .unwrap();
+                    let value = dictionary
+                        .get_enumerant_value(last_index, activation)
+                        .unwrap();
+
+                    // Serialize both name and value
+                    let name = get_or_create_value(activation, name, object_table, amf_version);
+                    let value = get_or_create_value(activation, value, object_table, amf_version);
+
+                    dictionary_body.push(DictionaryEntry { key: name, value });
+
+                    last_index = dictionary
+                        .get_next_enumerant(last_index, activation)
+                        .unwrap();
+                }
+
+                AmfValue::Dictionary {
+                    id,
+                    data: DictionaryObjectValue {
+                        elements: dictionary_body,
+                        weak_keys: has_weak_keys,
+                    },
+                }
             } else {
+                let id = match get_or_create_object_id(o, object_table, amf_version) {
+                    Ok(id) => id,
+                    Err(reference) => return reference,
+                };
                 let class = o.instance_class();
                 let name = class_to_alias(activation, class);
 
                 let mut attributes = EnumSet::empty();
-                if !class.is_sealed() {
+                if serializes_dynamic_properties(activation, class) {
                     attributes.insert(Attribute::Dynamic);
                 }
 
@@ -139,20 +242,21 @@ pub fn serialize_value<'gc>(
                     object_table,
                 )
                 .unwrap();
-                Some(AmfValue::Object(
-                    ObjectId::INVALID,
-                    object_body,
-                    if amf_version == AMFVersion::AMF3 {
-                        Some(ClassDefinition {
-                            name,
-                            attributes,
-                            // FIXME - implement this
-                            static_properties,
-                        })
-                    } else {
-                        None
+                AmfValue::Object {
+                    id,
+                    data: ObjectValue {
+                        elements: object_body,
+                        class_definition: if amf_version == AMFVersion::AMF3 {
+                            Some(ClassDefinition {
+                                name,
+                                attributes,
+                                static_properties,
+                            })
+                        } else {
+                            None
+                        },
                     },
-                ))
+                }
             }
         }
     }
@@ -177,6 +281,16 @@ fn class_to_alias<'gc>(activation: &mut Activation<'_, 'gc>, class: Class<'gc>) 
     }
 }
 
+/// Whether Flash serializes the dynamic properties of instances of `class`.
+/// `XMLList` is dynamic, but its children aren't stored as dynamic properties.
+/// See https://github.com/adobe/avmplus/blob/858d034a3bd3a54d9b70909386435cf4aec81d21/core/AvmSerializer.cpp#L294-L297
+fn serializes_dynamic_properties<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    class: Class<'gc>,
+) -> bool {
+    !class.is_sealed() && class != activation.avm2().class_defs().xml_list
+}
+
 /// Serialize an Object and any children to a AMF object
 pub fn recursive_serialize<'gc>(
     activation: &mut Activation<'_, 'gc>,
@@ -189,31 +303,37 @@ pub fn recursive_serialize<'gc>(
     if let Some(static_properties) = static_properties {
         let vtable = obj.vtable();
         // TODO: respect versioning
-        let mut props = vtable.public_properties();
         // Flash appears to use vtable iteration order, but we sort ours
         // to make our test output consistent.
-        props.sort_by_key(|(name, _)| name.to_utf8_lossy().to_string());
+        let mut props = vtable.public_properties().collect::<Vec<_>>();
+        props.sort_by_key(|(name, _)| *name);
+
         for (name, prop) in props {
             if let Property::Method { .. } = prop {
                 continue;
             }
-            if let Property::Virtual { get, set } = prop {
-                if !(get.is_some() && set.is_some()) {
-                    continue;
-                }
+            if let Property::Virtual { get, set } = prop
+                && !(get.is_some() && set.is_some())
+            {
+                continue;
             }
+
             let value = Value::from(obj).get_public_property(name, activation)?;
             let name = name.to_utf8_lossy().to_string();
-            if let Some(elem) =
-                get_or_create_element(activation, name.clone(), value, object_table, amf_version)
-            {
-                elements.push(elem);
-                static_properties.push(name);
-            }
+            let elem =
+                get_or_create_element(activation, name.clone(), value, object_table, amf_version);
+
+            elements.push(elem);
+            static_properties.push(name);
         }
     }
 
-    // FIXME: Flash only seems to use this enumeration for dynamic classes.
+    // Flash avoids enumerating properties of non-dynamic classes.
+    // This can be observed by attempting to serialize a sealed Proxy subclass.
+    if !serializes_dynamic_properties(activation, obj.instance_class()) {
+        return Ok(());
+    }
+
     let mut last_index = obj.get_next_enumerant(0, activation)?;
     while last_index != 0 {
         let name = obj
@@ -221,12 +341,17 @@ pub fn recursive_serialize<'gc>(
             .coerce_to_string(activation)?;
         let value = obj.get_enumerant_value(last_index, activation)?;
 
-        let name = name.to_utf8_lossy().to_string();
-        if let Some(elem) =
-            get_or_create_element(activation, name.clone(), value, object_table, amf_version)
+        // If the value is a `Function`, skip the entry.
+        if value
+            .as_object()
+            .and_then(|o| o.as_function_object())
+            .is_none()
         {
+            let name = name.to_utf8_lossy().to_string();
+            let elem = get_or_create_element(activation, name, value, object_table, amf_version);
             elements.push(elem);
         }
+
         last_index = obj.get_next_enumerant(last_index, activation)?;
     }
     Ok(())
@@ -238,36 +363,19 @@ fn get_or_create_element<'gc>(
     val: Value<'gc>,
     object_table: &mut ObjectTable<'gc>,
     amf_version: AMFVersion,
-) -> Option<Element> {
-    if let Some(obj) = val.as_object() {
-        let rc_val = match object_table.get(&obj) {
-            Some(rc_val) => {
-                // Even though we'll clone the same 'Rc<AmfValue>' for each occurrence
-                // of 'Object', flash_lso doesn't serialize this correctly yet.
-                avm2_stub_method!(
-                    activation,
-                    "flash.utils.ByteArray",
-                    "writeObject",
-                    "with same Object used multiple times"
-                );
-                Some(rc_val.clone())
-            }
-            None => {
-                if let Some(value) = serialize_value(activation, val, amf_version, object_table) {
-                    let rc_val = Rc::new(value);
-                    // We cannot use Entry, since we need to pass in 'object_table' to 'serialize_value'
-                    object_table.insert(obj, rc_val.clone());
-                    Some(rc_val)
-                } else {
-                    None
-                }
-            }
-        };
-        return rc_val.map(|val| Element::new(name, val));
-    } else if let Some(value) = serialize_value(activation, val, amf_version, object_table) {
-        return Some(Element::new(name, Rc::new(value)));
-    }
-    None
+) -> Element {
+    let value = get_or_create_value(activation, val, object_table, amf_version);
+
+    Element::new(name, value)
+}
+
+fn get_or_create_value<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    val: Value<'gc>,
+    object_table: &mut ObjectTable<'gc>,
+    amf_version: AMFVersion,
+) -> AmfValue {
+    serialize_value(activation, val, amf_version, object_table)
 }
 
 /// Deserialize a AmfValue to a Value
@@ -292,37 +400,46 @@ pub fn deserialize_value_impl<'gc>(
         AmfValue::String(s) => Value::String(AvmString::new_utf8(activation.gc(), s)),
         AmfValue::Bool(b) => (*b).into(),
         AmfValue::ByteArray(bytes) => {
-            let storage = ByteArrayStorage::from_vec(bytes.clone());
-            let bytearray = ByteArrayObject::from_storage(activation, storage)?;
+            let storage = ByteArrayStorage::from_vec(activation.context, bytes.clone());
+            let bytearray = ByteArrayObject::from_storage(activation.context, storage);
             bytearray.into()
         }
-        AmfValue::ECMAArray(id, values, elements, _) => {
+        AmfValue::ECMAArray { id, data } => {
             let empty_storage = ArrayStorage::new(0);
-            let array = ArrayObject::from_storage(activation, empty_storage);
+            let array = ArrayObject::from_storage(activation.context, empty_storage);
             object_map.insert(*id, array.into());
 
             // First let's create an array out of `values` (dense portion), then we add the elements onto it.
-            let mut arr: Vec<Option<Value<'gc>>> = Vec::with_capacity(values.len());
-            for value in values {
+            let mut arr: Vec<Option<Value<'gc>>> = Vec::with_capacity(data.dense.len());
+            for value in &data.dense {
                 arr.push(Some(deserialize_value_impl(activation, value, object_map)?));
             }
             array
-                .array_storage_mut(activation.gc())
+                .storage_mut(activation.gc())
                 .replace_dense_storage(arr);
 
             // Now let's add each element as a property
-            for element in elements {
-                array.set_string_property_local(
-                    AvmString::new_utf8(activation.gc(), element.name()),
-                    deserialize_value_impl(activation, element.value(), object_map)?,
-                    activation,
-                )?;
+            for element in &data.elements {
+                let name = ruffle_wstr::from_utf8(element.name());
+                let value = deserialize_value_impl(activation, element.value(), object_map)?;
+
+                // If the name of the element was a valid array index, we set an
+                // element on the array instead of setting a dynamic property.
+                if let Some(index) = ArrayIndex::from_wstr(&name) {
+                    array.set_element(activation.gc(), index, value);
+                } else {
+                    array.set_dynamic_property(
+                        AvmString::new(activation.gc(), name),
+                        value,
+                        activation.gc(),
+                    );
+                }
             }
             array.into()
         }
-        AmfValue::StrictArray(id, values) => {
+        AmfValue::StrictArray { id, values } => {
             let empty_storage = ArrayStorage::new(0);
-            let array = ArrayObject::from_storage(activation, empty_storage);
+            let array = ArrayObject::from_storage(activation.context, empty_storage);
             object_map.insert(*id, array.into());
 
             let mut arr: Vec<Option<Value<'gc>>> = Vec::with_capacity(values.len());
@@ -331,13 +448,13 @@ pub fn deserialize_value_impl<'gc>(
             }
 
             array
-                .array_storage_mut(activation.gc())
+                .storage_mut(activation.gc())
                 .replace_dense_storage(arr);
 
             array.into()
         }
-        AmfValue::Object(id, elements, class) => {
-            let target_class = if let Some(class) = class {
+        AmfValue::Object { id, data } => {
+            let target_class = if let Some(class) = &data.class_definition {
                 let name = AvmString::new_utf8(activation.gc(), &class.name);
                 alias_to_class(activation, name)?
             } else {
@@ -346,7 +463,7 @@ pub fn deserialize_value_impl<'gc>(
             let obj = target_class.construct(activation, &[])?;
             object_map.insert(*id, obj.as_object().unwrap());
 
-            for entry in elements {
+            for entry in &data.elements {
                 let name = entry.name();
                 let value = deserialize_value_impl(activation, entry.value(), object_map)?;
                 // Flash player logs the error and continues deserializing the rest of the object,
@@ -359,65 +476,63 @@ pub fn deserialize_value_impl<'gc>(
                     tracing::warn!(
                         "Ignoring error deserializing AMF property for field {name:?}: {e:?}"
                     );
-                    if let Error::AvmError(e) = e {
-                        if let Some(e) = e.as_object().and_then(|o| o.as_error_object()) {
-                            // Flash player *traces* the error (without a stacktrace)
-                            activation.context.avm_trace(&e.display().to_string());
-                        }
+
+                    if let Some(e) = e.as_avm_error() {
+                        let stringified = e.coerce_to_string(activation)?;
+
+                        // Flash player *traces* the error (without a stacktrace)
+                        activation.context.avm_trace(&stringified.to_string());
                     }
                 }
             }
 
             obj
         }
-        AmfValue::Date(time, _) => activation
+        AmfValue::Date { data, .. } => activation
             .avm2()
             .classes()
             .date
-            .construct(activation, &[(*time).into()])?,
-        AmfValue::XML(content, _) => activation.avm2().classes().xml.construct(
+            .construct(activation, &[data.time.into()])?,
+        AmfValue::XML { value: content, .. } => activation.avm2().classes().xml.construct(
             activation,
             &[Value::String(AvmString::new_utf8(activation.gc(), content))],
         )?,
-        AmfValue::VectorDouble(vec, is_fixed) => {
+        AmfValue::VectorDouble(data) => {
             let storage = VectorStorage::from_values(
-                vec.iter().map(|v| (*v).into()).collect(),
-                *is_fixed,
+                data.values.iter().map(|v| (*v).into()).collect(),
+                data.fixed_length,
                 Some(activation.avm2().class_defs().number),
             );
-            VectorObject::from_vector(storage, activation)?.into()
+            VectorObject::from_vector(storage, activation).into()
         }
-        AmfValue::VectorUInt(vec, is_fixed) => {
+        AmfValue::VectorUInt(data) => {
             let storage = VectorStorage::from_values(
-                vec.iter().map(|v| (*v).into()).collect(),
-                *is_fixed,
+                data.values.iter().map(|v| (*v).into()).collect(),
+                data.fixed_length,
                 Some(activation.avm2().class_defs().uint),
             );
-            VectorObject::from_vector(storage, activation)?.into()
+            VectorObject::from_vector(storage, activation).into()
         }
-        AmfValue::VectorInt(vec, is_fixed) => {
+        AmfValue::VectorInt(data) => {
             let storage = VectorStorage::from_values(
-                vec.iter().map(|v| (*v).into()).collect(),
-                *is_fixed,
+                data.values.iter().map(|v| (*v).into()).collect(),
+                data.fixed_length,
                 Some(activation.avm2().class_defs().int),
             );
-            VectorObject::from_vector(storage, activation)?.into()
+            VectorObject::from_vector(storage, activation).into()
         }
-        AmfValue::VectorObject(id, vec, ty_name, is_fixed) => {
-            let name = AvmString::new_utf8(activation.gc(), ty_name);
+        AmfValue::VectorObject { id, data } => {
+            let name = AvmString::new_utf8(activation.gc(), &data.object_type_name);
             let class = alias_to_class(activation, name)?;
 
             // Create an empty vector, as it has to exist in the map before reading children, in case they reference it
-            let empty_storage = VectorStorage::new(
-                0,
-                *is_fixed,
-                Some(class.inner_class_definition()),
-                activation,
-            );
-            let obj = VectorObject::from_vector(empty_storage, activation)?;
-            object_map.insert(*id, obj);
+            let empty_storage =
+                VectorStorage::new(0, data.fixed_length, Some(class.inner_class_definition()));
+            let obj = VectorObject::from_vector(empty_storage, activation);
+            object_map.insert(*id, obj.into());
 
-            let new_values = vec
+            let new_values = data
+                .values
                 .iter()
                 .map(|v| {
                     deserialize_value_impl(activation, v, object_map).map(|value| {
@@ -433,18 +548,16 @@ pub fn deserialize_value_impl<'gc>(
                 .collect::<Result<Vec<_>, _>>()?;
 
             // Swap in the actual values
-            obj.as_vector_storage_mut(activation.gc())
-                .expect("Failed to get vector storage from VectorObject")
-                .replace_storage(new_values);
+            obj.storage_mut(activation.gc()).replace_storage(new_values);
 
             obj.into()
         }
-        AmfValue::Dictionary(id, values, has_weak_keys) => {
+        AmfValue::Dictionary { id, data } => {
             let obj = activation
                 .avm2()
                 .classes()
                 .dictionary
-                .construct(activation, &[(*has_weak_keys).into()])?
+                .construct(activation, &[data.weak_keys.into()])?
                 .as_object()
                 .unwrap();
 
@@ -453,15 +566,15 @@ pub fn deserialize_value_impl<'gc>(
                 .as_dictionary_object()
                 .expect("Failed to get dictionary from constructed object");
 
-            for (key, value) in values {
-                let key = deserialize_value_impl(activation, key, object_map)?;
-                let value = deserialize_value_impl(activation, value, object_map)?;
+            for entry in &data.elements {
+                let key = deserialize_value_impl(activation, &entry.key, object_map)?;
+                let value = deserialize_value_impl(activation, &entry.value, object_map)?;
 
                 if let Value::Object(key) = key {
                     dict_obj.set_property_by_object(key, value, activation.gc());
                 } else {
                     let key_string = key.coerce_to_string(activation)?;
-                    dict_obj.set_string_property_local(key_string, value, activation)?;
+                    dict_obj.set_dynamic_property(key_string, value, activation.gc());
                 }
             }
             dict_obj.into()
@@ -483,7 +596,9 @@ pub fn deserialize_value_impl<'gc>(
             if let Some(o) = object_map.get(r) {
                 (*o).into()
             } else {
-                tracing::error!("AMF3 deserializer got an object reference {r:?} to an object we've not seen yet");
+                tracing::error!(
+                    "AMF3 deserializer got an object reference {r:?} to an object we've not seen yet"
+                );
                 Value::Undefined
             }
         }
@@ -495,14 +610,14 @@ pub fn deserialize_lso<'gc>(
     activation: &mut Activation<'_, 'gc>,
     lso: &Lso,
 ) -> Result<Object<'gc>, Error<'gc>> {
-    let obj = ScriptObject::new_object(activation);
+    let obj = ScriptObject::new_object(activation.context);
 
     for child in &lso.body {
-        obj.set_string_property_local(
+        obj.set_dynamic_property(
             AvmString::new_utf8(activation.gc(), &child.name),
             deserialize_value(activation, child.value())?,
-            activation,
-        )?;
+            activation.gc(),
+        );
     }
 
     Ok(obj)

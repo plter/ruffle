@@ -19,6 +19,7 @@ use ruffle_render::transform::Transform;
 use ruffle_web_common::{JsError, JsResult};
 use std::any::Any;
 use std::borrow::Cow;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use swf::{BlendMode, Color, ColorTransform, Point, Twips};
 use wasm_bindgen::{Clamped, JsCast, JsValue};
@@ -144,9 +145,9 @@ struct CanvasBitmap {
     smoothed: bool,
 }
 
-#[allow(dead_code)]
 #[derive(Debug)]
 struct BitmapData {
+    #[expect(dead_code)]
     image_data: ImageData,
     canvas: HtmlCanvasElement,
     context: CanvasRenderingContext2d,
@@ -188,9 +189,7 @@ impl BitmapData {
             .expect("get_context method must return a value")
             .dyn_into()
             .expect("get_context method returned something other than a CanvasRenderingContext2d");
-        context
-            .put_image_data(&image_data, 0.0, 0.0)
-            .into_js_result()?;
+        context.put_image_data(&image_data, 0, 0).into_js_result()?;
         Ok(BitmapData {
             image_data,
             canvas,
@@ -198,7 +197,7 @@ impl BitmapData {
         })
     }
 
-    fn update_pixels(&self, bitmap: Bitmap) -> Result<(), JsValue> {
+    fn update_pixels(&self, bitmap: Bitmap<'_>) -> Result<(), JsValue> {
         let bitmap = bitmap.to_rgba();
         let image_data =
             ImageData::new_with_u8_clamped_array(Clamped(bitmap.data()), bitmap.width())
@@ -206,7 +205,7 @@ impl BitmapData {
         self.canvas.set_width(bitmap.width());
         self.canvas.set_height(bitmap.height());
         self.context
-            .put_image_data(&image_data, 0.0, 0.0)
+            .put_image_data(&image_data, 0, 0)
             .into_js_result()?;
         Ok(())
     }
@@ -322,9 +321,8 @@ impl WebCanvasRenderBackend {
         Ok(renderer)
     }
 
-    #[allow(clippy::float_cmp)]
     #[inline]
-    fn set_transform(&mut self, matrix: &Matrix) {
+    fn set_transform(&self, matrix: &Matrix) {
         self.context
             .set_transform(
                 matrix.a.into(),
@@ -337,7 +335,6 @@ impl WebCanvasRenderBackend {
             .warn_on_error();
     }
 
-    #[allow(clippy::float_cmp)]
     #[inline]
     fn set_color_filter(&self, transform: &Transform) {
         let color_transform = &transform.color_transform;
@@ -389,7 +386,7 @@ impl WebCanvasRenderBackend {
         ));
     }
 
-    fn apply_blend_mode(&mut self, blend: RenderBlendMode) {
+    fn apply_blend_mode(&self, blend: RenderBlendMode) {
         // TODO: Objects with a blend mode need to be rendered to an intermediate buffer first,
         // but for now we render each child directly to the canvas. This should look reasonable for most
         // common cases.
@@ -457,7 +454,7 @@ impl WebCanvasRenderBackend {
         }
     }
 
-    fn draw_lines(&mut self, color: Color, mut matrix: Matrix, rect: bool) {
+    fn draw_lines(&self, color: Color, mut matrix: Matrix, rect: bool) {
         matrix.tx += Twips::HALF_PX;
         matrix.ty += Twips::HALF_PX;
         let dom_matrix = matrix.to_dom_matrix();
@@ -530,7 +527,7 @@ impl RenderBackend for WebCanvasRenderBackend {
         commands.execute(self);
     }
 
-    fn register_bitmap(&mut self, bitmap: Bitmap) -> Result<BitmapHandle, Error> {
+    fn register_bitmap(&mut self, bitmap: Bitmap<'_>) -> Result<BitmapHandle, Error> {
         let bitmap_data = BitmapData::with_bitmap(bitmap).map_err(Error::JavascriptError)?;
         Ok(BitmapHandle(Arc::new(bitmap_data)))
     }
@@ -538,7 +535,7 @@ impl RenderBackend for WebCanvasRenderBackend {
     fn update_texture(
         &mut self,
         handle: &BitmapHandle,
-        bitmap: Bitmap,
+        bitmap: Bitmap<'_>,
         _region: PixelRegion,
     ) -> Result<(), Error> {
         let data = as_bitmap_data(handle);
@@ -551,9 +548,6 @@ impl RenderBackend for WebCanvasRenderBackend {
         _profile: Context3DProfile,
     ) -> Result<Box<dyn Context3D>, Error> {
         Err(Error::Unimplemented("createContext3D".into()))
-    }
-    fn context3d_present(&mut self, _context: &mut dyn Context3D) -> Result<(), Error> {
-        Err(Error::Unimplemented("Context3D.present".into()))
     }
 
     fn debug_info(&self) -> Cow<'static, str> {
@@ -576,7 +570,7 @@ impl RenderBackend for WebCanvasRenderBackend {
     fn run_pixelbender_shader(
         &mut self,
         _handle: ruffle_render::pixel_bender::PixelBenderShaderHandle,
-        _arguments: &[ruffle_render::pixel_bender::PixelBenderShaderArgument],
+        _arguments: &[ruffle_render::pixel_bender_support::PixelBenderShaderArgument],
         _target: &PixelBenderTarget,
     ) -> Result<PixelBenderOutput, Error> {
         Err(Error::Unimplemented("run_pixelbender_shader".into()))
@@ -590,8 +584,13 @@ impl RenderBackend for WebCanvasRenderBackend {
         Err(Error::Unimplemented("Sync handle resolution".into()))
     }
 
-    fn create_empty_texture(&mut self, width: u32, height: u32) -> Result<BitmapHandle, Error> {
-        let bitmap_data = BitmapData::empty(width, height).map_err(Error::JavascriptError)?;
+    fn create_empty_texture(
+        &mut self,
+        width: NonZeroU32,
+        height: NonZeroU32,
+    ) -> Result<BitmapHandle, Error> {
+        let bitmap_data =
+            BitmapData::empty(width.get(), height.get()).map_err(Error::JavascriptError)?;
         Ok(BitmapHandle(Arc::new(bitmap_data)))
     }
 }
@@ -603,6 +602,7 @@ impl CommandHandler for WebCanvasRenderBackend {
         transform: Transform,
         smoothing: bool,
         _pixel_snapping: PixelSnapping,
+        region: PixelRegion,
     ) {
         if self.mask_state == MaskState::ClearMask {
             return;
@@ -613,9 +613,24 @@ impl CommandHandler for WebCanvasRenderBackend {
         self.set_transform(&transform.matrix);
         self.set_color_filter(&transform);
         let bitmap = as_bitmap_data(&bitmap);
-        let _ = self
-            .context
-            .draw_image_with_html_canvas_element(&bitmap.canvas, 0.0, 0.0);
+        let bitmap_canvas = &bitmap.canvas;
+
+        if bitmap_canvas.width() > 0 && bitmap_canvas.height() > 0 {
+            let _ = self
+                .context
+                .draw_image_with_html_canvas_element_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
+                    bitmap_canvas,
+                    region.x_min as f64,
+                    region.y_min as f64,
+                    region.width() as f64,
+                    region.height() as f64,
+                    0.0,
+                    0.0,
+                    region.width() as f64,
+                    region.height() as f64,
+                );
+        }
+
         self.clear_color_filter();
     }
 
@@ -880,6 +895,11 @@ impl CommandHandler for WebCanvasRenderBackend {
         commands.execute(self);
         self.pop_blend_mode();
     }
+
+    fn render_alpha_mask(&mut self, maskee_commands: CommandList, _mask_commands: CommandList) {
+        // TODO Add support for alpha masks
+        maskee_commands.execute(self);
+    }
 }
 
 /// Convert a series of `DrawCommands` to a `Path2d` shape.
@@ -983,16 +1003,14 @@ fn swf_shape_to_canvas_commands(
                         is_smoothed,
                         is_repeating,
                     } => {
-                        let bitmap = if let Some(bitmap) = create_bitmap_pattern(
+                        let Some(bitmap) = create_bitmap_pattern(
                             *id,
                             *matrix,
                             *is_smoothed,
                             *is_repeating,
                             bitmap_source,
                             backend,
-                        ) {
-                            bitmap
-                        } else {
+                        ) else {
                             continue;
                         };
                         CanvasFillStyle::Bitmap(bitmap)
@@ -1033,16 +1051,14 @@ fn swf_shape_to_canvas_commands(
                         is_smoothed,
                         is_repeating,
                     } => {
-                        let bitmap = if let Some(bitmap) = create_bitmap_pattern(
+                        let Some(bitmap) = create_bitmap_pattern(
                             *id,
                             *matrix,
                             *is_smoothed,
                             *is_repeating,
                             bitmap_source,
                             backend,
-                        ) {
-                            bitmap
-                        } else {
+                        ) else {
                             continue;
                         };
                         CanvasStrokeStyle::Bitmap(bitmap)
@@ -1303,7 +1319,7 @@ fn create_bitmap_pattern(
         {
             Ok(Some(pattern)) => pattern,
             _ => {
-                log::warn!("Unable to create bitmap pattern for bitmap ID {}", id);
+                log::warn!("Unable to create bitmap pattern for bitmap ID {id}");
                 return None;
             }
         };
@@ -1314,7 +1330,7 @@ fn create_bitmap_pattern(
             smoothed: is_smoothed,
         })
     } else {
-        log::warn!("Couldn't fill shape with unknown bitmap {}", id);
+        log::warn!("Couldn't fill shape with unknown bitmap {id}");
         None
     }
 }

@@ -1,12 +1,14 @@
 //! RegExp Structure
 
 use std::borrow::Cow;
+use std::num::NonZero;
 
-use crate::avm2::activation::Activation;
-use crate::avm2::object::FunctionObject;
-use crate::avm2::object::TObject;
 use crate::avm2::Error;
+use crate::avm2::activation::Activation;
+use crate::avm2::function::FunctionArgs;
+use crate::avm2::object::FunctionObject;
 use crate::avm2::{ArrayObject, ArrayStorage, Value};
+use crate::context::UpdateContext;
 use crate::string::WString;
 use crate::string::{AvmString, Units, WStrToUtf8};
 use bitflags::bitflags;
@@ -100,6 +102,7 @@ impl<'gc> RegExp<'gc> {
                     icase: self.flags.contains(RegExpFlags::IGNORE_CASE),
                     multiline: self.flags.contains(RegExpFlags::MULTILINE),
                     dot_all: self.flags.contains(RegExpFlags::DOTALL),
+                    extended: self.flags.contains(RegExpFlags::EXTENDED),
                     no_opt: false,
                     unicode: false,
                     unicode_sets: false,
@@ -154,7 +157,7 @@ impl<'gc> RegExp<'gc> {
     /// in `replacement`.
     fn effective_replacement<'a>(
         replacement: &'a AvmString<'gc>,
-        text: &AvmString<'gc>,
+        text: AvmString<'gc>,
         m: &regress::Match,
     ) -> Cow<'a, WStr> {
         if !replacement.contains(b'$') {
@@ -184,15 +187,15 @@ impl<'gc> RegExp<'gc> {
                         }
                         let mut grp_index = d_u;
                         let mut second_char = None;
-                        if let Some(&Ok(next_char)) = chars.peek() {
-                            if let Some(d1) = next_char.to_digit(10) {
-                                let d1_u = usize::try_from(d1).unwrap_or(0);
-                                let two_digit_index = d_u * 10 + d1_u;
-                                if two_digit_index <= m.captures.len() && two_digit_index != 0 {
-                                    chars.next();
-                                    grp_index = two_digit_index;
-                                    second_char = Some(next_char);
-                                }
+                        if let Some(&Ok(next_char)) = chars.peek()
+                            && let Some(d1) = next_char.to_digit(10)
+                        {
+                            let d1_u = usize::try_from(d1).unwrap_or(0);
+                            let two_digit_index = d_u * 10 + d1_u;
+                            if two_digit_index <= m.captures.len() && two_digit_index != 0 {
+                                chars.next();
+                                grp_index = two_digit_index;
+                                second_char = Some(next_char);
                             }
                         }
                         if grp_index == 0 {
@@ -226,19 +229,21 @@ impl<'gc> RegExp<'gc> {
         regexp: RegExpObject<'gc>,
         activation: &mut Activation<'_, 'gc>,
         text: AvmString<'gc>,
-        f: &FunctionObject<'gc>,
+        f: FunctionObject<'gc>,
     ) -> Result<AvmString<'gc>, Error<'gc>> {
-        Self::replace_with_fn(regexp, activation, &text, |activation, txt, m| {
+        Self::replace_with_fn(regexp, activation, text, |activation, txt, m| {
             let args = std::iter::once(Some(&m.range))
                 .chain((m.captures.iter()).map(|x| x.as_ref()))
                 .map(|o| match o {
-                    Some(r) => AvmString::new(activation.gc(), &txt[r.start..r.end]).into(),
+                    Some(r) => activation.strings().substring(txt, r.clone()).into(),
                     None => istr!("").into(),
                 })
-                .chain(std::iter::once(m.range.start.into()))
-                .chain(std::iter::once((*txt).into()))
+                .chain(std::iter::once(m.range.start).map(Value::from_usize_lossy))
+                .chain(std::iter::once(txt.into()))
                 .collect::<Vec<_>>();
-            let r = f.call(activation, Value::Null, &args)?;
+
+            let args = FunctionArgs::from_slice(&args);
+            let r = f.call(activation, Value::Null, args)?;
             return Ok(Cow::Owned(WString::from(
                 r.coerce_to_string(activation)?.as_wstr(),
             )));
@@ -253,7 +258,7 @@ impl<'gc> RegExp<'gc> {
         text: AvmString<'gc>,
         replacement: AvmString<'gc>,
     ) -> Result<AvmString<'gc>, Error<'gc>> {
-        RegExp::replace_with_fn(regexp, activation, &text, |_activation, txt, m| {
+        RegExp::replace_with_fn(regexp, activation, text, |_activation, txt, m| {
             Ok(Self::effective_replacement(&replacement, txt, m))
         })
     }
@@ -265,13 +270,13 @@ impl<'gc> RegExp<'gc> {
     fn replace_with_fn<'a, F>(
         regexp: RegExpObject<'gc>,
         activation: &mut Activation<'_, 'gc>,
-        text: &AvmString<'gc>,
+        text: AvmString<'gc>,
         mut f: F,
     ) -> Result<AvmString<'gc>, Error<'gc>>
     where
         F: FnMut(
             &mut Activation<'_, 'gc>,
-            &AvmString<'gc>,
+            AvmString<'gc>,
             &regress::Match,
         ) -> Result<Cow<'a, WStr>, Error<'gc>>,
     {
@@ -281,14 +286,14 @@ impl<'gc> RegExp<'gc> {
             // we only hold onto a mutable lock on the regular expression
             // for a small window, because f might refer to the RegExp
             // (See https://github.com/ruffle-rs/ruffle/issues/17899)
-            let mut re = regexp.as_regexp_mut(activation.gc()).unwrap();
+            let mut re = regexp.regexp_mut(activation.gc());
             let global_flag = re.flags().contains(RegExpFlags::GLOBAL);
 
-            (global_flag, re.find_utf16_match(*text, start))
+            (global_flag, re.find_utf16_match(text, start))
         };
         if m.is_none() {
             // Nothing to do; short circuit and just return the original string, to avoid any allocs or functions
-            return Ok(*text);
+            return Ok(text);
         }
 
         let mut ret = WString::new();
@@ -313,9 +318,8 @@ impl<'gc> RegExp<'gc> {
             // the RegExp long enough to do our matching, so that
             // when we call f we don't have a lock
             m = regexp
-                .as_regexp_mut(activation.gc())
-                .unwrap()
-                .find_utf16_match(*text, start);
+                .regexp_mut(activation.gc())
+                .find_utf16_match(text, start);
         }
 
         ret.push_str(&text[start..]);
@@ -324,34 +328,41 @@ impl<'gc> RegExp<'gc> {
 
     pub fn split(
         &mut self,
-        activation: &mut Activation<'_, 'gc>,
+        context: &mut UpdateContext<'gc>,
         text: AvmString<'gc>,
-        limit: usize,
+        limit: NonZero<usize>,
     ) -> ArrayObject<'gc> {
-        let mut storage = ArrayStorage::new(0);
+        let limit = limit.get();
+
         // The empty regex is a special case which splits into characters.
         if self.source.is_empty() {
-            let mut it = text.chars().take(limit);
-            while let Some(Ok(c)) = it.next() {
-                storage.push(AvmString::new(activation.gc(), WString::from_char(c)).into());
-            }
-            return ArrayObject::from_storage(activation, storage);
+            let storage = text
+                .chars()
+                .take(limit)
+                .map_while(|c| c.ok())
+                .map(|c| AvmString::new(context.gc(), WString::from_char(c)))
+                .collect();
+
+            return ArrayObject::from_storage(context, storage);
         }
+
+        let mut storage = ArrayStorage::new(0);
 
         let mut start = 0;
         while let Some(m) = self.find_utf16_match(text, start) {
             if m.range.end == start {
                 break;
             }
-            storage.push(AvmString::new(activation.gc(), &text[start..m.range.start]).into());
+            storage.push(context.strings.substring(text, start..m.range.start).into());
             if storage.length() >= limit {
                 break;
             }
             for c in m.captures.iter().filter_map(Option::as_ref) {
-                storage.push(AvmString::new(activation.gc(), &text[c.start..c.end]).into());
+                storage.push(context.strings.substring(text, c.clone()).into());
                 if storage.length() >= limit {
-                    break; // Intentional bug to match Flash.
-                           // Causes adding parts past limit.
+                    // Intentional bug to match Flash.
+                    // Causes adding parts past limit.
+                    break;
                 }
             }
 
@@ -359,10 +370,10 @@ impl<'gc> RegExp<'gc> {
         }
 
         if storage.length() < limit {
-            storage.push(AvmString::new(activation.gc(), &text[start..]).into());
+            storage.push(AvmString::new(context.gc(), &text[start..]).into());
         }
 
-        ArrayObject::from_storage(activation, storage)
+        ArrayObject::from_storage(context, storage)
     }
 
     pub fn find_utf16_match(

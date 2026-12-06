@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Error};
+use anyhow::{Error, anyhow};
 use gilrs::Button;
 use ruffle_core::events::{
     GamepadButton, KeyDescriptor, KeyLocation, LogicalKey, NamedKey as RuffleNamedKey, PhysicalKey,
@@ -18,7 +18,7 @@ use winit::window::Window;
 /// Returns `None` if there is no match.
 pub fn winit_to_ruffle_text_control(
     event: &KeyEvent,
-    modifiers: &Modifiers,
+    modifiers: Modifiers,
 ) -> Option<TextControlCode> {
     let shift = modifiers.state().shift_key();
     let ctrl_cmd = modifiers.state().control_key()
@@ -391,30 +391,6 @@ pub fn parse_url(path: &Path) -> Result<Url, Error> {
             .filter(|url| url.host().is_some() || url.scheme() == "file")
             .ok_or_else(|| anyhow!("Input path is not a file and could not be parsed as a URL."))
     }
-}
-
-#[cfg(not(feature = "tracy"))]
-pub fn plot_stats_in_tracy(_instance: &wgpu::Instance) {}
-
-#[cfg(feature = "tracy")]
-pub fn plot_stats_in_tracy(instance: &wgpu::Instance) {
-    use tracing_tracy::client::*;
-    const BIND_GROUPS: PlotName = plot_name!("Bind Groups");
-    const BUFFERS: PlotName = plot_name!("Buffers");
-    const TEXTURES: PlotName = plot_name!("Textures");
-    const TEXTURE_VIEWS: PlotName = plot_name!("Texture Views");
-
-    let tracy = Client::running().expect("tracy client must be running");
-    let report = instance
-        .generate_report()
-        .expect("reports should be available on desktop");
-
-    tracy.plot(BIND_GROUPS, report.hub.bind_groups.num_allocated as f64);
-    tracy.plot(BUFFERS, report.hub.buffers.num_allocated as f64);
-    tracy.plot(TEXTURES, report.hub.textures.num_allocated as f64);
-    tracy.plot(TEXTURE_VIEWS, report.hub.texture_views.num_allocated as f64);
-
-    tracy.frame_mark();
 }
 
 pub fn open_url(url: &Url) {

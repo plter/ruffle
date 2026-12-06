@@ -1,10 +1,10 @@
 //! `flash.media.SoundChannel` builtin/prototype
 
+use crate::avm2::Error;
 use crate::avm2::activation::Activation;
-use crate::avm2::object::TObject;
+use crate::avm2::function::FunctionArgs;
 use crate::avm2::parameters::ParametersExt;
 use crate::avm2::value::Value;
-use crate::avm2::Error;
 use crate::display_object::SoundTransform;
 
 pub use crate::avm2::object::sound_channel_allocator;
@@ -13,17 +13,16 @@ pub use crate::avm2::object::sound_channel_allocator;
 pub fn get_left_peak<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(instance) = this
         .as_sound_channel()
         .and_then(|channel| channel.instance())
+        && let Some(peak) = activation.context.audio.get_sound_peak(instance)
     {
-        if let Some(peak) = activation.context.audio.get_sound_peak(instance) {
-            return Ok(Value::Number(peak[0].into()));
-        }
+        return Ok(Value::Number(peak[0].into()));
     }
 
     Ok(Value::Undefined)
@@ -33,17 +32,16 @@ pub fn get_left_peak<'gc>(
 pub fn get_right_peak<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(instance) = this
         .as_sound_channel()
         .and_then(|channel| channel.instance())
+        && let Some(peak) = activation.context.audio.get_sound_peak(instance)
     {
-        if let Some(peak) = activation.context.audio.get_sound_peak(instance) {
-            return Ok(Value::Number(peak[1].into()));
-        }
+        return Ok(Value::Number(peak[1].into()));
     }
 
     Ok(Value::Undefined)
@@ -53,7 +51,7 @@ pub fn get_right_peak<'gc>(
 pub fn get_position<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -67,7 +65,7 @@ pub fn get_position<'gc>(
 pub fn get_sound_transform<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -84,7 +82,7 @@ pub fn get_sound_transform<'gc>(
 pub fn set_sound_transform<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -102,7 +100,7 @@ pub fn set_sound_transform<'gc>(
 pub fn stop<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 

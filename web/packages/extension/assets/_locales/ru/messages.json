@@ -26,17 +26,38 @@
     "settings_log_level_info": {
         "message": "Информация"
     },
+    "settings_log_level_debug": {
+        "message": "Отлаживать"
+    },
+    "settings_log_level_trace": {
+        "message": "Отслеживать"
+    },
     "settings_max_execution_duration": {
         "message": "Максимальная допустимая длительность выполнения ActionScript (в секундах)"
     },
     "settings_player_version": {
         "message": "Номер версии Flash Player'а для эмуляции (от 1 до 32)"
     },
+    "settings_background_execution_mode": {
+        "message": "Выполнение в фоновом режиме"
+    },
+    "settings_background_execution_mode_none": {
+        "message": "Пауза"
+    },
+    "settings_background_execution_mode_main_thread": {
+        "message": "Запустить в основном потоке"
+    },
     "settings_preferred_renderer": {
         "message": "Предпочтительный рендерер"
     },
     "settings_preferred_renderer_auto": {
         "message": "Автоматически"
+    },
+    "settings_device_font_renderer": {
+        "message": "Рендеринг шрифтов устройства"
+    },
+    "device_font_renderer_embedded": {
+        "message": "Встроенный"
     },
     "settings_advanced_options": {
         "message": "Расширенные настройки"

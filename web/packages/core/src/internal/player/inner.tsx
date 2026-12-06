@@ -1,6 +1,7 @@
-import type { RuffleHandle, ZipWriter } from "../../../dist/ruffle_web";
+import type { RuffleHandle, ZipWriter } from "../../../dist/ruffle_web.js";
 import {
     AutoPlay,
+    BackgroundExecutionMode,
     ContextMenu,
     DataLoadOptions,
     DEFAULT_CONFIG,
@@ -9,24 +10,26 @@ import {
     UnmuteOverlay,
     URLLoadOptions,
     WindowMode,
-} from "../../public/config";
-import { MovieMetadata, ReadyState } from "../../public/player";
-import { ruffleShadowTemplate } from "../ui/shadow-template";
-import { text, textAsParagraphs } from "../i18n";
-import { swfFileName } from "../../swf-utils";
-import { isExtension } from "../../current-script";
-import { buildInfo } from "../../build-info";
-import { RUFFLE_ORIGIN } from "../constants";
+    BfcacheBehavior,
+} from "../../public/config/index.js";
+import { MovieMetadata, ReadyState } from "../../public/player/index.js";
+import { ruffleShadowTemplate } from "../ui/shadow-template.js";
+import { localizeElements, text, textAsParagraphs } from "../i18n.js";
+import { swfFileName } from "../../swf-utils.js";
+import { isExtension } from "../../current-script.js";
+import { buildInfo } from "../../build-info.js";
+import { RUFFLE_ORIGIN } from "../constants.js";
 import {
     InvalidOptionsError,
     InvalidSwfError,
+    LoadBeginError,
     LoadRuffleWasmError,
     LoadSwfError,
-} from "../errors";
-import { showPanicScreen } from "../ui/panic";
-import { createRuffleBuilder } from "../../load-ruffle";
-import { lookupElement } from "../register-element";
-import { configureBuilder } from "../builder";
+} from "../errors.js";
+import { showPanicScreen } from "../ui/panic.js";
+import { createRuffleBuilder } from "../../load-ruffle.js";
+import { lookupElement } from "../register-element.js";
+import { configureBuilder } from "../builder.js";
 
 const DIMENSION_REGEX = /^\s*(\d+(\.\d+)?(%)?)/;
 
@@ -55,11 +58,6 @@ declare global {
     interface AudioSession {
         type?: string;
     }
-    // See https://github.com/microsoft/TypeScript-DOM-lib-generator/issues/1615
-    type OrientationLockType = "any" | "landscape" | "landscape-primary" | "landscape-secondary" | "natural" | "portrait" | "portrait-primary" | "portrait-secondary";
-    interface ScreenOrientation extends EventTarget {
-        lock(orientation: OrientationLockType): Promise<void>;
-    }
 }
 
 /**
@@ -84,6 +82,12 @@ interface ContextMenuItem {
      * @default true
      */
     enabled?: boolean;
+
+    /**
+     * Whether this item has a checkmark next to it.
+     * When defined, a checkmark column is shown for all items in the context menu.
+     */
+    checked?: boolean;
 }
 
 /**
@@ -94,9 +98,7 @@ interface ContextMenuItem {
  */
 function sanitizeParameters(
     parameters:
-        | (URLSearchParams | string | Record<string, string>)
-        | undefined
-        | null,
+        (URLSearchParams | string | Record<string, string>) | undefined | null,
 ): Record<string, string> {
     if (parameters === null || parameters === undefined) {
         return {};
@@ -187,6 +189,11 @@ export class InnerPlayer {
     private newZipWriter: (() => ZipWriter) | null;
     private lastActivePlayingState: boolean;
 
+    // Non-null while ticking in the background (BackgroundExecutionMode.MainThread).
+    // Uses a ping-pong ack to avoid message queue build-up if the main thread falls behind.
+    // Set when the tab is hidden, cleared when it becomes visible again or the player is destroyed.
+    private backgroundWorker: Worker | null;
+
     metadata: MovieMetadata | null;
     _readyState: ReadyState;
 
@@ -229,7 +236,7 @@ export class InnerPlayer {
         this.splashScreen = this.shadow.getElementById("splash-screen")!;
         this.virtualKeyboard = this.shadow.getElementById(
             "virtual-keyboard",
-        )! as HTMLInputElement;
+        )! as unknown as HTMLInputElement;
         this.virtualKeyboard.addEventListener(
             "input",
             this.virtualKeyboardInput.bind(this),
@@ -263,17 +270,6 @@ export class InnerPlayer {
         ) as HTMLElement;
         if (backupSaves) {
             backupSaves.addEventListener("click", this.backupSaves.bind(this));
-            backupSaves.innerText = text("save-backup-all");
-        }
-
-        const unmuteSvg = this.unmuteOverlay.querySelector(
-            "#unmute-overlay-svg",
-        ) as SVGElement;
-        if (unmuteSvg) {
-            const unmuteText = unmuteSvg.querySelector(
-                "#unmute-text",
-            ) as SVGTextElement;
-            unmuteText.textContent = text("click-to-unmute");
         }
 
         this.contextMenuOverlay = this.shadow.getElementById(
@@ -287,7 +283,8 @@ export class InnerPlayer {
         this.contextMenuElement.addEventListener("contextmenu", preserveMenu);
         this.contextMenuElement.addEventListener("click", preserveMenu);
 
-        this.contextMenuElement.dir = detectBrowserDirection();
+        this.localize();
+        window.addEventListener("languagechange", () => this.localize());
 
         document.documentElement.addEventListener(
             "pointerdown",
@@ -330,7 +327,8 @@ export class InnerPlayer {
         this.metadata = null;
 
         this.lastActivePlayingState = false;
-        this.setupPauseOnTabHidden();
+        this.backgroundWorker = null;
+        this.setupTabVisibilityHandling();
     }
 
     addFSCommandHandler(handler: (command: string, args: string) => void) {
@@ -338,7 +336,7 @@ export class InnerPlayer {
     }
 
     public callFSCommand(command: string, args: string): boolean {
-        if (this.onFSCommand.length == 0) {
+        if (this.onFSCommand.length === 0) {
             return false;
         }
         for (const handler of this.onFSCommand) {
@@ -451,34 +449,99 @@ export class InnerPlayer {
     }
 
     /**
-     * Setup event listener to detect when tab is not active to pause instance playback.
-     * this.instance.play() is called when the tab becomes visible only if the
-     * the instance was not paused before tab became hidden.
+     * Updates the parts of the UI which depend on the user's preferred
+     * languages.
+     *
+     * This is called again whenever the preferred languages change.
+     */
+    private localize(): void {
+        localizeElements(this.shadow);
+        this.contextMenuElement.dir = detectBrowserDirection();
+    }
+
+    /**
+     * Sets up an event listener for tab visibility changes, responding
+     * according to the configured {@link BackgroundExecutionMode}.
      *
      * See: https://developer.mozilla.org/en-US/docs/Web/API/Page_Visibility_API
      * @ignore
      * @internal
      */
-    private setupPauseOnTabHidden(): void {
-        document.addEventListener(
-            "visibilitychange",
-            () => {
-                if (!this.instance) {
-                    return;
-                }
-
-                // Tab just changed to be inactive. Record whether instance was playing.
-                if (document.hidden) {
-                    this.lastActivePlayingState = this.instance.is_playing();
+    private setupTabVisibilityHandling(): void {
+        document.addEventListener("visibilitychange", () => {
+            if (!this.instance) {
+                return;
+            }
+            const mode =
+                this.loadedConfig?.backgroundExecutionMode ??
+                BackgroundExecutionMode.None;
+            if (document.hidden) {
+                this.lastActivePlayingState = this.instance.is_playing();
+                if (mode === BackgroundExecutionMode.MainThread) {
+                    this.instance.enable_background_tick_mode();
+                    if (this.lastActivePlayingState) {
+                        this.startBackgroundTick();
+                    }
+                } else {
                     this.instance.pause();
                 }
-                // Play only if instance was playing originally.
-                if (!document.hidden && this.lastActivePlayingState === true) {
+            } else {
+                if (mode === BackgroundExecutionMode.MainThread) {
+                    this.stopBackgroundTick();
+                    this.instance.restart_animation_loop();
+                }
+                if (this.lastActivePlayingState) {
                     this.instance.play();
                 }
-            },
-            false,
-        );
+                // Browsers may auto-suspend AudioContext in background tabs.
+                this.instance.audio_context()?.resume();
+            }
+        });
+    }
+
+    /**
+     * Starts a background tick loop while the tab is hidden.
+     */
+    private startBackgroundTick(): void {
+        const intervalMs = 1000 / (this.metadata?.frameRate || 24);
+
+        // intervalMs is always a number (dividing 1000 by anything yields a number
+        // or NaN), so no code injection via the template literal is possible.
+        const workerCode = `
+            const intervalMs = ${intervalMs};
+            self.onmessage = () => {
+                setTimeout(() => self.postMessage("tick"), intervalMs);
+            };
+            setTimeout(() => self.postMessage("tick"), intervalMs);
+        `;
+
+        try {
+            const blob = new Blob([workerCode], {
+                type: "application/javascript",
+            });
+            const workerUrl = URL.createObjectURL(blob);
+            const worker = new Worker(workerUrl);
+            URL.revokeObjectURL(workerUrl);
+
+            this.backgroundWorker = worker;
+            worker.onmessage = () => {
+                if (this.backgroundWorker === worker) {
+                    this.instance?.tick_for_background(performance.now());
+                    worker.postMessage("ack");
+                }
+            };
+        } catch (e) {
+            console.warn("Unable to create background Worker:", e);
+            this.instance?.pause();
+        }
+    }
+
+    /**
+     * Stops the background tick loop and releases any held resources.
+     */
+    private stopBackgroundTick(): void {
+        this.backgroundWorker?.terminate();
+        this.backgroundWorker = null;
     }
 
     /**
@@ -533,7 +596,7 @@ export class InnerPlayer {
 
                 if (alignCSS) {
                     this.dynamicStyles.sheet.insertRule(
-                        `:host { ${alignCSS} }`
+                        `:host { ${alignCSS} }`,
                     );
                 }
             }
@@ -789,6 +852,7 @@ export class InnerPlayer {
      */
     destroy(): void {
         if (this.instance) {
+            this.stopBackgroundTick();
             this.instance.destroy();
             this.instance = null;
             this.metadata = null;
@@ -849,8 +913,14 @@ export class InnerPlayer {
      * If this player was already trying to use the canvas render, this method will panic.
      */
     protected async reloadWithCanvasRenderer(): Promise<void> {
-        if (this.loadedConfig && this.loadedConfig.preferredRenderer !== RenderBackend.Canvas) {
-            const combinedOptions = { ...this.loadedConfig, preferredRenderer: RenderBackend.Canvas};
+        if (
+            this.loadedConfig &&
+            this.loadedConfig.preferredRenderer !== RenderBackend.Canvas
+        ) {
+            const combinedOptions = {
+                ...this.loadedConfig,
+                preferredRenderer: RenderBackend.Canvas,
+            };
             await this.load(combinedOptions);
         } else if (this.loadedConfig) {
             this.panic(new Error(text("error-canvas-reload")));
@@ -858,7 +928,6 @@ export class InnerPlayer {
             throw new Error("Cannot reload if load wasn't first called");
         }
     }
-
 
     /**
      * Loads a specified movie into this player.
@@ -943,7 +1012,7 @@ export class InnerPlayer {
             }
         } catch (e) {
             console.error(`Serious error occurred loading SWF file: ${e}`);
-            const err = new Error(e as string);
+            const err = new LoadBeginError(e as string);
             this.panic(err);
             throw err;
         }
@@ -1073,19 +1142,30 @@ export class InnerPlayer {
      */
     private fullScreenChange(): void {
         // If fullScreenAspectRatio is specified, lock orientation in fullscreen mode if supported
-        if (this.isFullscreen && screen.orientation && typeof screen.orientation.lock === "function") {
+        if (
+            this.isFullscreen &&
+            screen.orientation &&
+            typeof screen.orientation.lock === "function"
+        ) {
             // TODO (danielhjacobs): If playerRuntime is "air", instead of just checking the loadedConfig fullScreenAspectRatio,
             // when Ruffle loads the fullScreenAspectRatio should be applied by `Stage.setAspectRatio`,
             // This code should check the current Stage aspect ratio, including if it was later changed.
             // Note: "any" is not documented as a supported embed attribute, but it is documented for `Stage.setAspectRatio`.
-            const fullScreenAspectRatio = this.loadedConfig?.fullScreenAspectRatio?.toLowerCase() ?? "";
-            if (["portrait", "landscape", "any"].includes(fullScreenAspectRatio)) {
-                screen.orientation.lock(fullScreenAspectRatio as OrientationLockType).catch(() => {});
+            const fullScreenAspectRatio =
+                this.loadedConfig?.fullScreenAspectRatio?.toLowerCase() ?? "";
+            if (
+                ["portrait", "landscape", "any"].includes(fullScreenAspectRatio)
+            ) {
+                screen.orientation
+                    .lock(fullScreenAspectRatio as OrientationLockType)
+                    .catch(() => {});
             }
         } else {
             try {
                 screen.orientation.unlock();
-            } catch { }
+            } catch {
+                // Ignored: not all browsers support orientation unlocking
+            }
         }
         this.instance?.set_fullscreen(this.isFullscreen);
     }
@@ -1128,24 +1208,27 @@ export class InnerPlayer {
                     );
                     if (confirmReload && this.loadedConfig) {
                         this.destroy();
-                        replace
-                            ? localStorage.setItem(solKey, b64SolData)
-                            : localStorage.removeItem(solKey);
+                        if (replace) {
+                            localStorage.setItem(solKey, b64SolData);
+                        } else {
+                            localStorage.removeItem(solKey);
+                        }
                         this.reload();
                         this.populateSaves();
                         this.saveManager.classList.add("hidden");
                     }
                     return;
                 }
-                replace
-                    ? localStorage.setItem(solKey, b64SolData)
-                    : localStorage.removeItem(solKey);
+                if (replace) {
+                    localStorage.setItem(solKey, b64SolData);
+                } else {
+                    localStorage.removeItem(solKey);
+                }
                 this.populateSaves();
                 this.saveManager.classList.add("hidden");
             }
         }
     }
-
 
     /**
      * Replace save from SOL file.
@@ -1186,7 +1269,7 @@ export class InnerPlayer {
             if (localStorage === null) {
                 return false;
             }
-        } catch (e: unknown) {
+        } catch (_e: unknown) {
             return false;
         }
         return Object.keys(localStorage).some((key) => {
@@ -1208,23 +1291,60 @@ export class InnerPlayer {
         }
     }
 
-    private SaveRow = ({rowKey, solName, solData}: {rowKey: string, solName: string, solData: string}) => {
+    private SaveRow = ({
+        rowKey,
+        solName,
+        solData,
+    }: {
+        rowKey: string;
+        solName: string;
+        solData: string;
+    }) => {
         return (
             <tr>
-                <td title={ rowKey }>{ solName }</td>
+                <td title={rowKey}>{solName}</td>
                 <td>
-                    <span class="save-option" id="download-save" title={ text("save-download") } onClick={() => saveFile(base64ToBlob(solData, "application/octet-stream"), solName + ".sol")}></span>
+                    <span
+                        class="save-option"
+                        id="download-save"
+                        title={text("save-download")}
+                        onClick={() =>
+                            saveFile(
+                                base64ToBlob(
+                                    solData,
+                                    "application/octet-stream",
+                                ),
+                                solName + ".sol",
+                            )
+                        }
+                    ></span>
                 </td>
                 <td>
-                    <input type="file" accept=".sol" class="replace-save" id={ "replace-save-" + rowKey } onChange={(ev) => this.replaceSOL(ev, rowKey)} />
-                    <label for={ "replace-save-" + rowKey } class="save-option" id="replace-save" title={ text("save-replace") }></label>
+                    <input
+                        type="file"
+                        accept=".sol"
+                        class="replace-save"
+                        id={"replace-save-" + rowKey}
+                        onChange={(ev) => this.replaceSOL(ev, rowKey)}
+                    />
+                    <label
+                        for={"replace-save-" + rowKey}
+                        class="save-option"
+                        id="replace-save"
+                        title={text("save-replace")}
+                    ></label>
                 </td>
                 <td>
-                    <span class="save-option" id="delete-save" title={ text("save-delete") } onClick={() => this.deleteSave(rowKey)}></span>
+                    <span
+                        class="save-option"
+                        id="delete-save"
+                        title={text("save-delete")}
+                        onClick={() => this.deleteSave(rowKey)}
+                    ></span>
                 </td>
             </tr>
         );
-    }
+    };
 
     /**
      * Puts the local save SOL file keys in a table.
@@ -1239,7 +1359,13 @@ export class InnerPlayer {
             const solName = key.split("/").pop();
             const solData = localStorage.getItem(key);
             if (solName && solData && isB64SOL(solData)) {
-                saveTable.appendChild(<this.SaveRow rowKey={key} solName={solName} solData={solData} />);
+                saveTable.appendChild(
+                    <this.SaveRow
+                        rowKey={key}
+                        solName={solName}
+                        solData={solData}
+                    />,
+                );
             }
         });
     }
@@ -1265,7 +1391,9 @@ export class InnerPlayer {
                 zip.addFile(solName + ".sol", array);
             }
         });
-        const blob = new Blob([zip.save()], { type: "application/zip" });
+        const blob = new Blob([zip.save() as Uint8Array<ArrayBuffer>], {
+            type: "application/zip",
+        });
         saveFile(blob, "saves.zip");
     }
 
@@ -1308,7 +1436,7 @@ export class InnerPlayer {
             } else {
                 console.error("SWF download failed");
             }
-        } catch (err) {
+        } catch (_err) {
             console.error("SWF download failed");
         }
     }
@@ -1369,7 +1497,6 @@ export class InnerPlayer {
     }
 
     private contextMenuItems(): Array<ContextMenuItem | null> {
-        const CHECKMARK = String.fromCharCode(0x2713);
         const items: Array<ContextMenuItem | null> = [];
         const addSeparator = () => {
             // Don't start with or duplicate separators.
@@ -1390,12 +1517,11 @@ export class InnerPlayer {
                     addSeparator();
                 }
                 items.push({
-                    // TODO: better checkboxes
-                    text:
-                        item.caption + (item.checked ? ` (${CHECKMARK})` : ``),
+                    text: item.caption,
                     onClick: async () =>
                         this.instance?.run_context_menu_callback(index),
                     enabled: item.enabled,
+                    checked: item.checked,
                 });
             });
 
@@ -1535,6 +1661,14 @@ export class InnerPlayer {
             return;
         }
 
+        // If Shift is held while right-clicking, hide our custom menu and show
+        // the browser's native context menu instead.
+        // Shift+right-click works consistently on Windows, macOS, and Linux.
+        if (event.type === "contextmenu" && event.shiftKey) {
+            this.hideContextMenu();
+            return;
+        }
+
         event.preventDefault();
 
         if (this._suppressContextMenu) {
@@ -1586,8 +1720,17 @@ export class InnerPlayer {
             );
         }
 
+        const items = this.contextMenuItems();
+        const hasCheckmarks = items.some(
+            (item) => item !== null && item.checked !== undefined,
+        );
+        this.contextMenuElement.classList.toggle(
+            "has-checkmarks",
+            hasCheckmarks,
+        );
+
         // Populate context menu items.
-        for (const item of this.contextMenuItems()) {
+        for (const item of items) {
             if (item === null) {
                 this.contextMenuElement.appendChild(
                     <li class="menu-separator">
@@ -1595,13 +1738,14 @@ export class InnerPlayer {
                     </li>,
                 );
             } else {
-                const { text, onClick, enabled } = item;
+                const { text, onClick, enabled, checked } = item;
 
                 const menuItem = (
                     <li
                         class={{
                             "menu-item": true,
                             disabled: enabled === false,
+                            checked: checked === true,
                         }}
                         data-text={text}
                     >
@@ -1640,31 +1784,53 @@ export class InnerPlayer {
         const playerRect = this.element.getBoundingClientRect();
         const contextMenuRect = this.contextMenuElement.getBoundingClientRect();
 
-        // Keep the entire context menu inside the viewport.
-        // TODO: Allow the context menu to escape the document body while being mindful of scrollbars.
-        const overflowX = Math.max(
-            0,
-            event.clientX +
-                contextMenuRect.width -
-                document.documentElement.clientWidth,
-        );
-        const overflowY = Math.max(
-            0,
-            event.clientY +
-                contextMenuRect.height -
-                document.documentElement.clientHeight,
-        );
-        const x = event.clientX - playerRect.x - overflowX;
-        const y = event.clientY - playerRect.y - overflowY;
+        // We need to get the viewport element in order to properly detect the
+        // viewport size. We cannot use window.innerWidth, because it doesn't
+        // take into account the scrollbar. Unfortunately, the viewport element
+        // is different in standards mode (documentElement) compared to quirks
+        // mode (body).
+        //
+        // In standards mode, scrollingElement always returns the
+        // documentElement, in quirks mode it sometimes returns body, sometimes
+        // null. As we don't care about scrollability, we can just assume quirks
+        // mode and get the body when it's null.
+        const viewportElement = document.scrollingElement || document.body;
 
-        const isRtl = getComputedStyle(this.contextMenuElement).direction === 'rtl';
+        const menuWidth = contextMenuRect.width;
+        const menuHeight = contextMenuRect.height;
+        const vw = viewportElement.clientWidth;
+        const vh = viewportElement.clientHeight;
+
+        // Flip the menu above/left of the cursor (like native context menus)
+        // when it would overflow, falling back to clamping if there's no room.
+        let cx = event.clientX;
+        if (cx + menuWidth > vw) {
+            cx =
+                event.clientX - menuWidth >= 0
+                    ? event.clientX - menuWidth
+                    : vw - menuWidth;
+        }
+
+        let cy = event.clientY;
+        if (cy + menuHeight > vh) {
+            cy =
+                event.clientY - menuHeight >= 0
+                    ? event.clientY - menuHeight
+                    : vh - menuHeight;
+        }
+
+        const x = cx - playerRect.x;
+        const y = cy - playerRect.y;
+
+        const isRtl =
+            getComputedStyle(this.contextMenuElement).direction === "rtl";
 
         this.contextMenuElement.style.top = `${y}px`;
         if (isRtl) {
             this.contextMenuElement.style.right = `${playerRect.width - x}px`;
-            this.contextMenuElement.style.left = '';
+            this.contextMenuElement.style.left = "";
         } else {
-            this.contextMenuElement.style.right = '';
+            this.contextMenuElement.style.right = "";
             this.contextMenuElement.style.left = `${x}px`;
         }
     }
@@ -1753,7 +1919,9 @@ export class InnerPlayer {
                         dataView.setUint16(8, 1, true);
                         const missingCharacters = window
                             .btoa(
-                                String.fromCharCode(...new Uint8Array(arrayBuffer)),
+                                String.fromCharCode(
+                                    ...new Uint8Array(arrayBuffer),
+                                ),
                             )
                             .slice(0, 13);
                         return `data:audio/wav;base64,UklGRisAAABXQVZFZm10IBAAAAABAAEA${missingCharacters}AgAZGF0YQcAAACAgICAgICAAAA=`;
@@ -1801,7 +1969,7 @@ export class InnerPlayer {
         return null;
     }
 
-    public callExternalInterface(name: string, args: any[]) {
+    public callExternalInterface(name: string, args: unknown[]) {
         return this.instance?.call_exposed_callback(name, args);
     }
 
@@ -1924,13 +2092,12 @@ export class InnerPlayer {
                         `Error stack:\n\`\`\`\n${error.stack}\n\`\`\`\n`,
                     ) - 1;
                 if (error.avmStack) {
-                    const avmStackIndex =
+                    errorArray.avmStackIndex =
                         errorArray.push(
                             `AVM2 stack:\n\`\`\`\n    ${error.avmStack
                                 .trim()
                                 .replace(/\t/g, "    ")}\n\`\`\`\n`,
                         ) - 1;
-                    errorArray.avmStackIndex = avmStackIndex;
                 }
                 errorArray.stackIndex = stackIndex;
             }
@@ -1962,24 +2129,23 @@ export class InnerPlayer {
         }
         this.hideSplashScreen();
 
-        const div = document.createElement("div");
-        div.id = "message-overlay";
-        const innerDiv = document.createElement("div");
-        innerDiv.className = "message";
-        innerDiv.appendChild(textAsParagraphs("message-cant-embed"));
-
-        const buttonDiv = document.createElement("div");
-        const link = document.createElement("a");
-        link.innerText = text("open-in-new-tab");
-        link.onclick = () => openInNewTab(url);
-        buttonDiv.appendChild(link);
-
-        innerDiv.appendChild(buttonDiv);
-        div.appendChild(innerDiv);
-        this.container.prepend(div);
+        const newTabMessage = (
+            <div>
+                {textAsParagraphs("message-cant-embed")}
+                <div>
+                    <a href="#" onClick={() => openInNewTab(url)}>
+                        {text("open-in-new-tab")}
+                    </a>
+                </div>
+            </div>
+        ) as HTMLDivElement;
+        this.displayMessageOrElement(newTabMessage, true);
     }
 
-    protected displayRootMovieDownloadFailedMessage(invalidSwf: boolean): void {
+    protected displayRootMovieDownloadFailedMessage(
+        invalidSwf: boolean,
+        fetchError: string,
+    ): void {
         const openInNewTab = this.loadedConfig?.openInNewTab;
         if (
             openInNewTab &&
@@ -1988,10 +2154,53 @@ export class InnerPlayer {
         ) {
             this.addOpenInNewTabMessage(openInNewTab, this.swfUrl);
         } else {
+            const fetchStatusNotOk = fetchError.includes(
+                "HTTP Status is not OK:",
+            );
             const error = invalidSwf
                 ? new InvalidSwfError(this.swfUrl)
-                : new LoadSwfError(this.swfUrl);
+                : new LoadSwfError(this.swfUrl, fetchStatusNotOk);
             this.panic(error);
+        }
+    }
+
+    /**
+     * Show a dismissible message in front of the player.
+     *
+     * @param message The message shown to the user, which can be a string or element.
+     * @param omitContinueButton If true, the continue button will not be shown.
+     */
+    private displayMessageOrElement(
+        message: string | HTMLDivElement,
+        omitContinueButton?: boolean,
+    ): void {
+        const messageContent =
+            message instanceof HTMLDivElement ? message : <p>{message}</p>;
+
+        const continueButton = !omitContinueButton ? (
+            <div>
+                <button id="continue-btn">{text("continue")}</button>
+            </div>
+        ) : null;
+
+        const messageOverlay = (
+            <div id="message-overlay">
+                <div class="message">
+                    {messageContent}
+                    {continueButton}
+                </div>
+            </div>
+        );
+
+        this.container.prepend(messageOverlay);
+
+        if (!omitContinueButton) {
+            const continueBtn = this.container.querySelector(
+                "#continue-btn",
+            ) as HTMLButtonElement;
+            continueBtn.onclick = () => {
+                messageOverlay.parentNode!.removeChild(messageOverlay);
+            };
         }
     }
 
@@ -2001,26 +2210,37 @@ export class InnerPlayer {
      * @param message The message shown to the user.
      */
     public displayMessage(message: string): void {
-        const div = document.createElement("div");
-        div.id = "message-overlay";
-        const messageDiv = document.createElement("div");
-        messageDiv.className = "message";
-        const messageP = document.createElement("p");
-        messageP.textContent = message;
-        messageDiv.appendChild(messageP);
-        const buttonDiv = document.createElement("div");
-        const continueButton = document.createElement("button");
-        continueButton.id = "continue-btn";
-        continueButton.textContent = text("continue");
-        buttonDiv.appendChild(continueButton);
-        messageDiv.appendChild(buttonDiv);
-        div.appendChild(messageDiv);
-        this.container.prepend(div);
-        (
-            this.container.querySelector("#continue-btn") as HTMLButtonElement
-        ).onclick = () => {
-            div.parentNode!.removeChild(div);
-        };
+        this.displayMessageOrElement(message);
+    }
+
+    /**
+     * Inform the user that the browser restored the file from the back/forward cache.
+     */
+    protected displayRestoredFromBfcacheMessage(): void {
+        // Do not display the message if another one is already shown or website opted out.
+        if (
+            this.container.querySelector("#message-overlay") !== null ||
+            this.loadedConfig?.bfcacheBehavior === BfcacheBehavior.Restore
+        ) {
+            return;
+        }
+        if (this.loadedConfig?.bfcacheBehavior === BfcacheBehavior.Reload) {
+            this.reload();
+            return;
+        }
+        const message = textAsParagraphs("message-restored-from-bfcache");
+        this.displayMessageOrElement(message);
+
+        // Remove the message element if it doesn't fit in the container, to avoid potential blocking situations.
+        const messageOverlay = this.container.querySelector(
+            "#message-overlay",
+        )! as HTMLElement;
+        if (
+            messageOverlay.scrollWidth > messageOverlay.offsetWidth ||
+            messageOverlay.scrollHeight > messageOverlay.offsetHeight
+        ) {
+            messageOverlay.parentNode!.removeChild(messageOverlay);
+        }
     }
 
     /**
@@ -2031,13 +2251,14 @@ export class InnerPlayer {
     protected displayUnsupportedVideo(url: string): void {
         const videoHolder = this.videoModal.querySelector("#video-holder");
         if (videoHolder) {
-            const video = document.createElement("video");
-            video.addEventListener("contextmenu", (event) =>
-                event.stopPropagation(),
+            const video = (
+                <video
+                    src={url}
+                    autoplay={true}
+                    controls={true}
+                    onContextMenu={(event) => event.stopPropagation()}
+                />
             );
-            video.src = url;
-            video.autoplay = true;
-            video.controls = true;
             videoHolder.textContent = "";
             videoHolder.appendChild(video);
             this.videoModal.classList.remove("hidden");
@@ -2202,13 +2423,13 @@ export function isYoutubeFlashSource(filename: string | null): boolean {
             const url = new URL(filename, RUFFLE_ORIGIN);
             pathname = url.pathname;
             hostname = url.hostname;
-        } catch (err) {
+        } catch (_err) {
             // Some invalid filenames, like `///`, could raise a TypeError. Let's fail silently in this situation.
         }
         // See https://wiki.mozilla.org/QA/Youtube_Embedded_Rewrite
         if (
             pathname.startsWith("/v/") &&
-            /^(?:(?:www\.|m\.)?youtube(?:-nocookie)?\.com)|(?:youtu\.be)$/i.test(
+            /^(?:www\.|m\.)?youtube(?:-nocookie)?\.com|youtu\.be$/i.test(
                 hostname,
             )
         ) {
@@ -2242,7 +2463,7 @@ export function workaroundYoutubeMixedContent(
                 url.protocol = "https:";
                 elem.setAttribute(attr, url.toString());
             }
-        } catch (err) {
+        } catch (_err) {
             // Some invalid filenames, like `///`, could raise a TypeError. Let's fail silently in this situation.
         }
     }
@@ -2290,21 +2511,21 @@ function saveFile(blob: Blob, name: string): void {
  * @param bytesBase64 The base64-encoded string.
  * @returns The new Uint8Array.
  */
-function base64ToArray(bytesBase64: string): Uint8Array {
+function base64ToArray(bytesBase64: string): Uint8Array<ArrayBuffer> {
     const byteString = atob(bytesBase64);
-    return Uint8Array.from(byteString, char => char.charCodeAt(0));
+    return Uint8Array.from(byteString, (char) => char.charCodeAt(0));
 }
 
 /**
  * Create a new Blob of the given type from a base64-encoded string.
  *
- * @param bytesBase64 The base64-encoded string..
+ * @param bytesBase64 The base64-encoded string.
+ * @param mimeString The MIME type for the encoded string.
  * @returns The new Blob.
  */
 function base64ToBlob(bytesBase64: string, mimeString: string): Blob {
     const ab = base64ToArray(bytesBase64);
-    const blob = new Blob([ab], { type: mimeString });
-    return blob;
+    return new Blob([ab], { type: mimeString });
 }
 
 /**
@@ -2317,7 +2538,7 @@ function isB64SOL(solData: string): boolean {
     try {
         const decodedData = atob(solData);
         return isSolData(decodedData);
-    } catch (e) {
+    } catch (_e) {
         return false;
     }
 }
@@ -2331,12 +2552,15 @@ function isB64SOL(solData: string): boolean {
  */
 function isSolData(data: string): boolean {
     return (
-       // First two bytes are a magic value (0x00 0xbf)
-       data.charCodeAt(0) === 0x00 && data.charCodeAt(1) === 0xbf &&
-       // Seventh through tenth bytes are another magic value (ASCII value of TCSO)
-       data.slice(6, 10) === "TCSO" &&
-       // Next six bytes are padding (0x00 0x04 0x00 0x00 0x00 0x00)
-       [0x00, 0x04, 0x00, 0x00, 0x00, 0x00].every((v, i) => data.charCodeAt(10 + i) === v)
+        // First two bytes are a magic value (0x00 0xbf)
+        data.charCodeAt(0) === 0x00 &&
+        data.charCodeAt(1) === 0xbf &&
+        // Seventh through tenth bytes are another magic value (ASCII value of TCSO)
+        data.slice(6, 10) === "TCSO" &&
+        // Next six bytes are padding (0x00 0x04 0x00 0x00 0x00 0x00)
+        [0x00, 0x04, 0x00, 0x00, 0x00, 0x00].every(
+            (v, i) => data.charCodeAt(10 + i) === v,
+        )
     );
 }
 
@@ -2398,22 +2622,28 @@ function parseAllowScriptAccess(
 function detectBrowserDirection(): string {
     const browserLocale = new Intl.Locale(navigator.language);
 
-    let textInfo = null;
-    if ('getTextInfo' in browserLocale &&
-        typeof browserLocale.getTextInfo === 'function') {
+    let textInfo;
+    if (
+        "getTextInfo" in browserLocale &&
+        typeof browserLocale.getTextInfo === "function"
+    ) {
         textInfo = browserLocale.getTextInfo();
-    } else if ('textInfo' in browserLocale &&
-        typeof browserLocale.textInfo === 'object') {
+    } else if (
+        "textInfo" in browserLocale &&
+        typeof browserLocale.textInfo === "object"
+    ) {
         textInfo = browserLocale.textInfo;
     } else {
-        return 'ltr';
+        return "ltr";
     }
 
-    if (typeof textInfo === 'object' &&
-        'direction' in textInfo &&
-        typeof textInfo.direction === 'string') {
-        return textInfo.direction || 'ltr';
+    if (
+        typeof textInfo === "object" &&
+        "direction" in textInfo &&
+        typeof textInfo.direction === "string"
+    ) {
+        return textInfo.direction || "ltr";
     }
 
-    return 'ltr';
+    return "ltr";
 }

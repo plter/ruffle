@@ -1,4 +1,4 @@
-use crate::avm2::error::{make_error_2008, type_error};
+use crate::avm2::error::make_error_2008;
 use crate::avm2::globals::flash::display::shader_job::get_shader_args;
 use crate::avm2::globals::slots::flash_filters_bevel_filter as bevel_filter_slots;
 use crate::avm2::globals::slots::flash_filters_blur_filter as blur_filter_slots;
@@ -11,7 +11,7 @@ use crate::avm2::globals::slots::flash_filters_gradient_bevel_filter as gradient
 use crate::avm2::globals::slots::flash_filters_gradient_glow_filter as gradient_glow_filter_slots;
 use crate::avm2::globals::slots::flash_filters_shader_filter as shader_filter_slots;
 use crate::avm2::globals::slots::flash_geom_point as point_slots;
-use crate::avm2::object::{ArrayObject, ClassObject, Object, TObject};
+use crate::avm2::object::{ArrayObject, ClassObject, Object, TObject as _};
 use crate::avm2::{Activation, Error, Value};
 
 use gc_arena::{Collect, DynamicRoot, Gc, Rootable};
@@ -23,8 +23,8 @@ use std::any::Any;
 use std::fmt::Debug;
 use swf::{
     BevelFilter, BevelFilterFlags, BlurFilter, BlurFilterFlags, Color, ColorMatrixFilter,
-    ConvolutionFilter, ConvolutionFilterFlags, DropShadowFilter, DropShadowFilterFlags, Fixed16,
-    Fixed8, GlowFilter, GlowFilterFlags, GradientFilter, GradientFilterFlags, GradientRecord,
+    ConvolutionFilter, ConvolutionFilterFlags, DropShadowFilter, DropShadowFilterFlags, Fixed8,
+    Fixed16, GlowFilter, GlowFilterFlags, GradientFilter, GradientFilterFlags, GradientRecord,
 };
 
 pub trait FilterAvm2Ext {
@@ -168,13 +168,7 @@ impl FilterAvm2Ext for Filter {
             )?));
         }
 
-        Err(Error::AvmError(type_error(
-            activation,
-            &format!(
-                "Error #1034: Type Coercion failed: cannot convert {object:?} to flash.filters.BitmapFilter."
-            ),
-            1034,
-        )?))
+        panic!("Unexpected BitmapFilter type {object:?}")
     }
 
     fn as_avm2_object<'gc>(
@@ -231,7 +225,7 @@ fn avm2_to_bevel_filter<'gc>(
         .coerce_to_boolean();
     let quality = object
         .get_slot(bevel_filter_slots::QUALITY)
-        .coerce_to_u32(activation)?;
+        .coerce_to_i32(activation)?;
     let shadow_alpha = object
         .get_slot(bevel_filter_slots::SHADOW_ALPHA)
         .coerce_to_number(activation)?;
@@ -306,7 +300,7 @@ fn avm2_to_blur_filter<'gc>(
         .coerce_to_number(activation)?;
     let quality = object
         .get_slot(blur_filter_slots::QUALITY)
-        .coerce_to_u32(activation)?;
+        .coerce_to_i32(activation)?;
     Ok(Filter::BlurFilter(BlurFilter {
         blur_x: Fixed16::from_f64(blur_x.max(0.0)),
         blur_y: Fixed16::from_f64(blur_y.max(0.0)),
@@ -336,14 +330,14 @@ fn avm2_to_color_matrix_filter<'gc>(
     if let Some(matrix_object) = object
         .get_slot(color_matrix_filter_slots::_MATRIX)
         .as_object()
+        && let Some(array) = matrix_object.as_array_storage()
     {
-        if let Some(array) = matrix_object.as_array_storage() {
-            for i in 0..matrix.len().min(array.length()) {
-                matrix[i] = array
-                    .get(i)
-                    .expect("Length was already checked at this point")
-                    .coerce_to_number(activation)? as f32;
-            }
+        for i in 0..matrix.len().min(array.length()) {
+            matrix[i] = array
+                .get(i)
+                .map(|v| v.coerce_to_number(activation))
+                .transpose()?
+                .unwrap_or_default() as f32;
         }
     }
     Ok(Filter::ColorMatrixFilter(ColorMatrixFilter { matrix }))
@@ -354,7 +348,7 @@ fn color_matrix_filter_to_avm2<'gc>(
     filter: &ColorMatrixFilter,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let matrix = ArrayObject::from_storage(
-        activation,
+        activation.context,
         filter.matrix.iter().map(|v| Value::from(*v)).collect(),
     );
     activation
@@ -372,15 +366,14 @@ fn avm2_to_convolution_filter<'gc>(
     if let Some(matrix_object) = object
         .get_slot(convolution_filter_slots::MATRIX)
         .as_object()
+        && let Some(array) = matrix_object.as_array_storage()
     {
-        if let Some(array) = matrix_object.as_array_storage() {
-            for value in array.iter() {
-                matrix.push(
-                    value
-                        .unwrap_or(Value::Undefined)
-                        .coerce_to_number(activation)? as f32,
-                );
-            }
+        for value in array.iter() {
+            matrix.push(
+                value
+                    .unwrap_or(Value::Undefined)
+                    .coerce_to_number(activation)? as f32,
+            );
         }
     }
     let alpha = object
@@ -429,7 +422,7 @@ fn convolution_filter_to_avm2<'gc>(
     filter: &ConvolutionFilter,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let matrix = ArrayObject::from_storage(
-        activation,
+        activation.context,
         filter
             .matrix
             .iter()
@@ -498,27 +491,21 @@ fn avm2_to_displacement_map_filter<'gc>(
     let scale_y = object
         .get_slot(displacement_map_filter_slots::SCALE_Y)
         .coerce_to_number(activation)?;
-    let map_bitmap = if let Value::Object(bitmap) =
-        object.get_slot(displacement_map_filter_slots::MAP_BITMAP)
-    {
-        if let Some(bitmap) = bitmap.as_bitmap_data() {
-            Some(bitmap.bitmap_handle(activation.gc(), activation.context.renderer))
+    let map_bitmap =
+        if let Value::Object(bitmap) = object.get_slot(displacement_map_filter_slots::MAP_BITMAP) {
+            Some(
+                bitmap
+                    .as_bitmap_data()
+                    .unwrap()
+                    .bitmap_handle(activation.gc(), activation.context.renderer),
+            )
         } else {
-            return Err(Error::AvmError(type_error(
-                activation,
-                &format!(
-                    "Error #1034: Type Coercion failed: cannot convert {bitmap:?} to flash.display.BitmapData."
-                ),
-                1034,
-            )?));
-        }
-    } else {
-        None
-    };
+            None
+        };
     Ok(Filter::DisplacementMapFilter(DisplacementMapFilter {
         color: Color::from_rgb(color, (alpha * 255.0) as u8),
-        component_x: component_x as u8,
-        component_y: component_y as u8,
+        component_x,
+        component_y,
         map_bitmap,
         map_point,
         mode,
@@ -593,7 +580,7 @@ fn avm2_to_drop_shadow_filter<'gc>(
         .coerce_to_boolean();
     let quality = object
         .get_slot(drop_shadow_filter_slots::QUALITY)
-        .coerce_to_u32(activation)?;
+        .coerce_to_i32(activation)?;
     let strength = object
         .get_slot(drop_shadow_filter_slots::STRENGTH)
         .coerce_to_number(activation)?;
@@ -661,7 +648,7 @@ fn avm2_to_glow_filter<'gc>(
         .coerce_to_boolean();
     let quality = object
         .get_slot(glow_filter_slots::QUALITY)
-        .coerce_to_u32(activation)?;
+        .coerce_to_i32(activation)?;
     let strength = object
         .get_slot(glow_filter_slots::STRENGTH)
         .coerce_to_number(activation)?;
@@ -701,45 +688,75 @@ fn avm2_to_gradient_filter<'gc>(
     activation: &mut Activation<'_, 'gc>,
     object: Object<'gc>,
 ) -> Result<GradientFilter, Error<'gc>> {
-    #[allow(clippy::assertions_on_constants)]
-    {
-        assert!(gradient_bevel_filter_slots::ANGLE == gradient_glow_filter_slots::ANGLE);
-        assert!(gradient_bevel_filter_slots::BLUR_X == gradient_glow_filter_slots::BLUR_X);
-        assert!(gradient_bevel_filter_slots::BLUR_Y == gradient_glow_filter_slots::BLUR_Y);
-        assert!(gradient_bevel_filter_slots::DISTANCE == gradient_glow_filter_slots::DISTANCE);
-        assert!(gradient_bevel_filter_slots::KNOCKOUT == gradient_glow_filter_slots::KNOCKOUT);
-        assert!(gradient_bevel_filter_slots::QUALITY == gradient_glow_filter_slots::QUALITY);
-        assert!(gradient_bevel_filter_slots::STRENGTH == gradient_glow_filter_slots::STRENGTH);
-        assert!(gradient_bevel_filter_slots::TYPE == gradient_glow_filter_slots::TYPE);
+    assert_eq!(
+        gradient_bevel_filter_slots::_ANGLE,
+        gradient_glow_filter_slots::_ANGLE
+    );
+    assert_eq!(
+        gradient_bevel_filter_slots::_BLUR_X,
+        gradient_glow_filter_slots::_BLUR_X
+    );
+    assert_eq!(
+        gradient_bevel_filter_slots::_BLUR_Y,
+        gradient_glow_filter_slots::_BLUR_Y
+    );
+    assert_eq!(
+        gradient_bevel_filter_slots::_DISTANCE,
+        gradient_glow_filter_slots::_DISTANCE
+    );
+    assert_eq!(
+        gradient_bevel_filter_slots::_KNOCKOUT,
+        gradient_glow_filter_slots::_KNOCKOUT
+    );
+    assert_eq!(
+        gradient_bevel_filter_slots::_QUALITY,
+        gradient_glow_filter_slots::_QUALITY
+    );
+    assert_eq!(
+        gradient_bevel_filter_slots::_STRENGTH,
+        gradient_glow_filter_slots::_STRENGTH
+    );
+    assert_eq!(
+        gradient_bevel_filter_slots::_TYPE,
+        gradient_glow_filter_slots::_TYPE
+    );
 
-        assert!(gradient_bevel_filter_slots::COLORS == gradient_glow_filter_slots::COLORS);
-        assert!(gradient_bevel_filter_slots::ALPHAS == gradient_glow_filter_slots::ALPHAS);
-        assert!(gradient_bevel_filter_slots::RATIOS == gradient_glow_filter_slots::RATIOS);
-    }
+    assert_eq!(
+        gradient_bevel_filter_slots::_COLORS,
+        gradient_glow_filter_slots::_COLORS
+    );
+    assert_eq!(
+        gradient_bevel_filter_slots::_ALPHAS,
+        gradient_glow_filter_slots::_ALPHAS
+    );
+    assert_eq!(
+        gradient_bevel_filter_slots::_RATIOS,
+        gradient_glow_filter_slots::_RATIOS
+    );
 
     let angle = object
-        .get_slot(gradient_bevel_filter_slots::ANGLE)
+        .get_slot(gradient_bevel_filter_slots::_ANGLE)
         .coerce_to_number(activation)?;
     let blur_x = object
-        .get_slot(gradient_bevel_filter_slots::BLUR_X)
+        .get_slot(gradient_bevel_filter_slots::_BLUR_X)
         .coerce_to_number(activation)?;
     let blur_y = object
-        .get_slot(gradient_bevel_filter_slots::BLUR_Y)
+        .get_slot(gradient_bevel_filter_slots::_BLUR_Y)
         .coerce_to_number(activation)?;
     let distance = object
-        .get_slot(gradient_bevel_filter_slots::DISTANCE)
+        .get_slot(gradient_bevel_filter_slots::_DISTANCE)
         .coerce_to_number(activation)?;
     let knockout = object
-        .get_slot(gradient_bevel_filter_slots::KNOCKOUT)
+        .get_slot(gradient_bevel_filter_slots::_KNOCKOUT)
         .coerce_to_boolean();
     let quality = object
-        .get_slot(gradient_bevel_filter_slots::QUALITY)
-        .coerce_to_u32(activation)?;
+        .get_slot(gradient_bevel_filter_slots::_QUALITY)
+        .coerce_to_i32(activation)?;
     let strength = object
-        .get_slot(gradient_bevel_filter_slots::STRENGTH)
+        .get_slot(gradient_bevel_filter_slots::_STRENGTH)
         .coerce_to_number(activation)?;
     let bevel_type = object
-        .get_slot(gradient_bevel_filter_slots::TYPE)
+        .get_slot(gradient_bevel_filter_slots::_TYPE)
         .coerce_to_string(activation)?;
     let colors = get_gradient_colors(activation, object)?;
     let mut flags = GradientFilterFlags::COMPOSITE_SOURCE;
@@ -767,7 +784,7 @@ fn gradient_filter_to_avm2<'gc>(
     class: ClassObject<'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let colors = ArrayObject::from_storage(
-        activation,
+        activation.context,
         filter
             .colors
             .iter()
@@ -775,7 +792,7 @@ fn gradient_filter_to_avm2<'gc>(
             .collect(),
     );
     let alphas = ArrayObject::from_storage(
-        activation,
+        activation.context,
         filter
             .colors
             .iter()
@@ -783,7 +800,7 @@ fn gradient_filter_to_avm2<'gc>(
             .collect(),
     );
     let ratios = ArrayObject::from_storage(
-        activation,
+        activation.context,
         filter.colors.iter().map(|v| Value::from(v.ratio)).collect(),
     );
     class.construct(
@@ -875,48 +892,40 @@ fn get_gradient_colors<'gc>(
 ) -> Result<Vec<GradientRecord>, Error<'gc>> {
     let mut colors = vec![];
     if let Some(colors_object) = object
-        .get_slot(gradient_bevel_filter_slots::COLORS)
+        .get_slot(gradient_bevel_filter_slots::_COLORS)
         .as_object()
+        && let Some(colors_array) = colors_object.as_array_storage()
+        && let Some(alphas_object) = object
+            .get_slot(gradient_bevel_filter_slots::_ALPHAS)
+            .as_object()
+        && let Some(alphas_array) = alphas_object.as_array_storage()
+        && let Some(ratios_object) = object
+            .get_slot(gradient_bevel_filter_slots::_RATIOS)
+            .as_object()
+        && let Some(ratios_array) = ratios_object.as_array_storage()
     {
-        if let Some(colors_array) = colors_object.as_array_storage() {
-            if let Some(alphas_object) = object
-                .get_slot(gradient_bevel_filter_slots::ALPHAS)
-                .as_object()
-            {
-                if let Some(alphas_array) = alphas_object.as_array_storage() {
-                    if let Some(ratios_object) = object
-                        .get_slot(gradient_bevel_filter_slots::RATIOS)
-                        .as_object()
-                    {
-                        if let Some(ratios_array) = ratios_object.as_array_storage() {
-                            // Flash only keeps the elements from any array until the lowest index in each array
-                            for i in 0..ratios_array
-                                .length()
-                                .min(alphas_array.length())
-                                .min(colors_array.length())
-                            {
-                                let color = colors_array
-                                    .get(i)
-                                    .expect("Length was already checked at this point")
-                                    .coerce_to_u32(activation)?;
-                                let alpha = colors_array
-                                    .get(i)
-                                    .expect("Length was already checked at this point")
-                                    .coerce_to_number(activation)?
-                                    as f32;
-                                let ratio = colors_array
-                                    .get(i)
-                                    .expect("Length was already checked at this point")
-                                    .coerce_to_u32(activation)?;
-                                colors.push(GradientRecord {
-                                    ratio: ratio.clamp(0, 255) as u8,
-                                    color: Color::from_rgb(color, (alpha * 255.0) as u8),
-                                })
-                            }
-                        }
-                    }
-                }
-            }
+        // Flash keeps min(colors, ratios) entries; missing alphas default to 1.0.
+        for i in 0..ratios_array.length().min(colors_array.length()) {
+            let color = colors_array
+                .get(i)
+                .map(|v| v.coerce_to_u32(activation))
+                .transpose()?
+                .unwrap_or_default();
+            let alpha = match alphas_array.get(i) {
+                Some(value) => value.coerce_to_number(activation)? as f32,
+                None if i < alphas_array.length() => 0.0,
+                // Flash pads a short alphas array with 1.0.
+                None => 1.0,
+            };
+            let ratio = ratios_array
+                .get(i)
+                .map(|v| v.coerce_to_i32(activation))
+                .transpose()?
+                .unwrap_or_default();
+            colors.push(GradientRecord {
+                ratio: ratio.clamp(0, 255) as u8,
+                color: Color::from_rgb(color, (alpha * 255.0) as u8),
+            })
         }
     }
     Ok(colors)

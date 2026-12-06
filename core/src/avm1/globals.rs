@@ -1,35 +1,43 @@
 use crate::avm1::activation::Activation;
 use crate::avm1::error::Error;
-use crate::avm1::function::FunctionObject;
-use crate::avm1::property::Attribute;
-use crate::avm1::property_decl::{define_properties_on, Declaration};
-use crate::avm1::{Object, Value};
+use crate::avm1::globals::asnative::as_set_native_method;
+use crate::avm1::property_decl::DeclContext;
+use crate::avm1::{Avm1, Object, Value};
+use crate::context::UpdateContext;
 use crate::display_object::{DisplayObject, TDisplayObject, TDisplayObjectContainer};
 use crate::string::{AvmString, StringContext, WStr, WString};
+use crate::tag_utils;
+use crate::tag_utils::ControlFlow;
 use gc_arena::Collect;
+use ruffle_common::tag_utils::{SwfMovie, SwfMovieData, SwfSlice, SwfStream};
 use std::str;
+use swf::TagCode;
 
 mod accessibility;
 pub(super) mod array;
-pub(crate) mod as_broadcaster;
+mod asnative;
+mod asset_cache;
+mod automation_action_generator;
+mod automation_configuration;
+mod automation_stage_capture;
 pub(crate) mod bevel_filter;
 mod bitmap_data;
 mod bitmap_filter;
 pub(crate) mod blur_filter;
 pub(crate) mod boolean;
 pub(crate) mod button;
+mod camera;
 mod color;
 pub(crate) mod color_matrix_filter;
 pub(crate) mod color_transform;
 pub(crate) mod context_menu;
-pub(crate) mod context_menu_item;
 pub(crate) mod convolution_filter;
 pub(crate) mod date;
 pub(crate) mod displacement_map_filter;
 pub(crate) mod drop_shadow_filter;
-pub(crate) mod error;
 mod external_interface;
 pub(crate) mod file_reference;
+pub(crate) mod file_reference_list;
 mod function;
 pub(crate) mod glow_filter;
 pub(crate) mod gradient_filter;
@@ -38,59 +46,75 @@ mod load_vars;
 pub(crate) mod local_connection;
 mod math;
 mod matrix;
+mod microphone;
 pub(crate) mod mouse;
 pub(crate) mod movie_clip;
 mod movie_clip_loader;
 pub(crate) mod netconnection;
 pub(crate) mod netstream;
 pub(crate) mod number;
-mod object;
-mod point;
-mod rectangle;
+pub(crate) mod object;
+mod print_job;
+mod remote_lso_usage;
 mod selection;
 pub(crate) mod shared_object;
 pub(crate) mod sound;
+mod sound_codec;
 mod stage;
 pub(crate) mod string;
 pub(crate) mod style_sheet;
 pub(crate) mod system;
 pub(crate) mod system_capabilities;
 pub(crate) mod system_ime;
+mod system_product;
 pub(crate) mod system_security;
 pub(crate) mod text_field;
 mod text_format;
+mod text_renderer;
+pub(crate) mod text_snapshot;
 pub(crate) mod transform;
-mod video;
+pub(crate) mod video;
 pub(crate) mod xml;
 mod xml_node;
 pub(crate) mod xml_socket;
 
-const GLOBAL_DECLS: &[Declaration] = declare_properties! {
-    "trace" => method(trace; DONT_ENUM);
-    "isFinite" => method(is_finite; DONT_ENUM);
-    "isNaN" => method(is_nan; DONT_ENUM);
-    "parseInt" => method(parse_int; DONT_ENUM);
-    "parseFloat" => method(parse_float; DONT_ENUM);
-    "ASSetPropFlags" => method(object::as_set_prop_flags; DONT_ENUM);
-    "clearInterval" => method(clear_interval; DONT_ENUM);
-    "setInterval" => method(set_interval; DONT_ENUM);
-    "clearTimeout" => method(clear_timeout; DONT_ENUM);
-    "setTimeout" => method(set_timeout; DONT_ENUM);
-    "updateAfterEvent" => method(update_after_event; DONT_ENUM);
-    "escape" => method(escape; DONT_ENUM);
-    "unescape" => method(unescape; DONT_ENUM);
-    "NaN" => property(get_nan; DONT_ENUM);
-    "Infinity" => property(get_infinity; DONT_ENUM);
-};
+/// This file is built by 'core/build_playerglobal/'
+const PLAYERGLOBAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/playerglobal_avm1.swf"));
+
+mod method {
+    pub const ESCAPE: u16 = 0;
+    pub const UNESCAPE: u16 = 1;
+    pub const PARSE_INT: u16 = 2;
+    pub const PARSE_FLOAT: u16 = 3;
+    pub const TRACE: u16 = 4;
+}
+
+fn method<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    _this: Object<'gc>,
+    args: &[Value<'gc>],
+    index: u16,
+) -> Result<Value<'gc>, Error<'gc>> {
+    use method::*;
+
+    match index {
+        ESCAPE => escape(activation, args),
+        UNESCAPE => unescape(activation, args),
+        PARSE_INT => parse_int(activation, args),
+        PARSE_FLOAT => parse_float(activation, args),
+        TRACE => trace(activation, args),
+        _ => Ok(Value::Undefined),
+    }
+}
 
 pub fn trace<'gc>(
     activation: &mut Activation<'_, 'gc>,
-    _this: Object<'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
     // Unlike `Action::Trace`, `_global.trace` always coerces
     // undefined to "" in SWF6 and below. It also doesn't log
     // anything outside of the Flash editor's trace window.
+    // Ruffle does not respect the latter behavior, and will treat it the same as an `Action::Trace`.
     let out = args
         .get(0)
         .unwrap_or(&Value::Undefined)
@@ -125,7 +149,6 @@ pub fn is_nan<'gc>(
 
 pub fn parse_int<'gc>(
     activation: &mut Activation<'_, 'gc>,
-    _this: Object<'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
     // ECMA-262 violation: parseInt() == undefined // not NaN
@@ -261,7 +284,6 @@ pub fn get_nan<'gc>(
 
 pub fn parse_float<'gc>(
     activation: &mut Activation<'_, 'gc>,
-    _this: Object<'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
     if let Some(value) = args.get(0) {
@@ -297,17 +319,19 @@ pub fn create_timer<'gc>(
     // `setInterval` was added in Flash Player 6 but is not version-gated.
     use crate::timer::TimerCallback;
 
-    let (callback, interval) = match args.get(0) {
-        Some(Value::Object(o)) if o.as_executable().is_some() => (
+    let callback_object = args.get(0).and_then(|v| v.as_object_ignoring_clip());
+
+    let (callback, interval) = match callback_object {
+        Some(o) if o.as_function().is_some() => (
             TimerCallback::Avm1Function {
-                func: *o,
+                func: o,
                 params: args.get(2..).unwrap_or_default().to_vec(),
             },
             args.get(1),
         ),
-        Some(Value::Object(o)) => (
+        Some(o) => (
             TimerCallback::Avm1Method {
-                this: *o,
+                this: o,
                 method_name: args
                     .get(1)
                     .unwrap_or(&Value::Undefined)
@@ -328,10 +352,11 @@ pub fn create_timer<'gc>(
     // Otherwise, set a repeat count of 0 (repeat indefinitely)
     //
     // We start the timer immediately
+    let mc = activation.gc();
     let id = activation
         .context
         .timers
-        .add_timer(callback, interval, is_timeout);
+        .add_timer_with_id(mc, callback, interval, is_timeout);
 
     Ok(id.into())
 }
@@ -345,24 +370,8 @@ pub fn clear_interval<'gc>(
         .get(0)
         .unwrap_or(&Value::Undefined)
         .coerce_to_i32(activation)?;
-    if !activation.context.timers.remove(id) {
+    if !activation.context.timers.remove_timer_by_id(id) {
         tracing::info!("clearInterval: Timer {} does not exist", id);
-    }
-
-    Ok(Value::Undefined)
-}
-
-pub fn clear_timeout<'gc>(
-    activation: &mut Activation<'_, 'gc>,
-    _this: Object<'gc>,
-    args: &[Value<'gc>],
-) -> Result<Value<'gc>, Error<'gc>> {
-    let id = args
-        .get(0)
-        .unwrap_or(&Value::Undefined)
-        .coerce_to_i32(activation)?;
-    if !activation.context.timers.remove(id) {
-        tracing::info!("clearTimeout: Timer {} does not exist", id);
     }
 
     Ok(Value::Undefined)
@@ -380,7 +389,6 @@ pub fn update_after_event<'gc>(
 
 pub fn escape<'gc>(
     activation: &mut Activation<'_, 'gc>,
-    _this: Object<'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
     let s = if let Some(val) = args.get(0) {
@@ -389,7 +397,12 @@ pub fn escape<'gc>(
         return Ok(Value::Undefined);
     };
 
+    Ok(AvmString::new(activation.gc(), escape_internal(s.as_wstr())).into())
+}
+
+pub fn escape_internal(s: &WStr) -> WString {
     let mut buffer = Vec::<u8>::new();
+
     // TODO: unpaired surrogates will be lost; this is incorrect:
     // - `\u{DC00}` should become "%ED%B0%80";
     // - `\u{DFFF}` should become "%ED%BF%BF".
@@ -406,12 +419,12 @@ pub fn escape<'gc>(
             }
         };
     }
-    Ok(AvmString::new(activation.gc(), WString::from_buf(buffer)).into())
+
+    WString::from_buf(buffer)
 }
 
 pub fn unescape<'gc>(
     activation: &mut Activation<'_, 'gc>,
-    _this: Object<'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
     let s = if let Some(val) = args.get(0) {
@@ -464,466 +477,304 @@ pub fn unescape<'gc>(
 }
 
 /// This structure represents all system builtins that are used regardless of
-/// whatever the hell happens to `_global`. These are, of course,
-/// user-modifiable.
+/// whatever the hell happens to `_global`. These are, of course, user-modifiable.
+///
+/// Testing (see `avm1/globals_monkeypatch` test) shows that this is actually incorrect:
+/// Flash Player resolves most (probably all?) classes on the global object on each access,
+/// and so this type should probably not exist at all.
 #[derive(Collect, Clone)]
 #[collect(no_drop)]
 pub struct SystemPrototypes<'gc> {
-    pub button: Object<'gc>,
     pub object: Object<'gc>,
     pub object_constructor: Object<'gc>,
-    pub function: Object<'gc>,
-    pub movie_clip: Object<'gc>,
-    pub sound: Object<'gc>,
-    pub text_field: Object<'gc>,
-    pub text_format: Object<'gc>,
-    pub array: Object<'gc>,
-    pub array_constructor: Object<'gc>,
-    pub xml_node_constructor: Object<'gc>,
-    pub xml_constructor: Object<'gc>,
-    pub string: Object<'gc>,
-    pub number: Object<'gc>,
-    pub boolean: Object<'gc>,
-    pub matrix: Object<'gc>,
-    pub matrix_constructor: Object<'gc>,
-    pub point: Object<'gc>,
-    pub point_constructor: Object<'gc>,
-    pub rectangle: Object<'gc>,
-    pub rectangle_constructor: Object<'gc>,
-    pub transform_constructor: Object<'gc>,
-    pub shared_object_constructor: Object<'gc>,
-    pub color_transform: Object<'gc>,
-    pub color_transform_constructor: Object<'gc>,
-    pub context_menu: Object<'gc>,
-    pub context_menu_constructor: Object<'gc>,
-    pub context_menu_item: Object<'gc>,
-    pub context_menu_item_constructor: Object<'gc>,
-    pub date_constructor: Object<'gc>,
-    pub bitmap_data: Object<'gc>,
-    pub video: Object<'gc>,
-    pub video_constructor: Object<'gc>,
-    pub blur_filter: Object<'gc>,
-    pub bevel_filter: Object<'gc>,
-    pub glow_filter: Object<'gc>,
-    pub drop_shadow_filter: Object<'gc>,
-    pub color_matrix_filter: Object<'gc>,
-    pub displacement_map_filter: Object<'gc>,
-    pub convolution_filter: Object<'gc>,
-    pub gradient_bevel_filter: Object<'gc>,
-    pub gradient_glow_filter: Object<'gc>,
+}
+
+pub fn load_playerglobal(context: &mut UpdateContext) {
+    let movie_data = SwfMovieData::from_data(PLAYERGLOBAL, "file:///".into(), None, None)
+        .expect("playerglobal_avm1.swf should be valid");
+    let movie = SwfMovie::new(context.gc(), movie_data);
+
+    let slice = SwfSlice::from(movie);
+
+    let mut reader = slice.read_from(0);
+
+    let tag_callback = |reader: &mut SwfStream<'_>, tag_code| {
+        if tag_code == TagCode::DoAction {
+            Avm1::run_stack_frame_for_globals(slice.resize_to_reader(reader), context);
+        }
+        Ok(ControlFlow::Continue)
+    };
+
+    let _ = tag_utils::decode_tags(&mut reader, tag_callback);
 }
 
 /// Initialize default global scope and builtins for an AVM1 instance.
 pub fn create_globals<'gc>(
     context: &mut StringContext<'gc>,
-) -> (
-    SystemPrototypes<'gc>,
-    Object<'gc>,
-    as_broadcaster::BroadcasterFunctions<'gc>,
-) {
-    let object_proto = Object::new(context, None);
-    let function_proto = function::create_proto(context, object_proto);
+) -> (SystemPrototypes<'gc>, Object<'gc>) {
+    let (ref mut context, object, function) =
+        DeclContext::new(context, object::create_class, function::create_class);
 
-    object::fill_proto(context, object_proto, function_proto);
+    let flash = Object::new(context.strings, Some(object.proto));
+    let external = Object::new(context.strings, Some(object.proto));
+    let geom = Object::new(context.strings, Some(object.proto));
+    let filters = Object::new(context.strings, Some(object.proto));
+    let display = Object::new(context.strings, Some(object.proto));
+    let net = Object::new(context.strings, Some(object.proto));
+    let text = Object::new(context.strings, Some(object.proto));
+    let automation = Object::new(context.strings, Some(object.proto));
 
-    let button_proto = button::create_proto(context, object_proto, function_proto);
+    let button = button::create_class(context, object.proto);
+    let movie_clip = movie_clip::create_class(context, object.proto);
+    let sound = sound::create_class(context, object.proto);
+    let style_sheet = style_sheet::create_class(context, object.proto);
+    let text_field = text_field::create_class(context, object.proto);
+    let text_format = text_format::create_class(context, object.proto);
+    let array = array::create_class(context, object.proto);
+    let color = color::create_class(context, object.proto);
+    let xmlnode = xml_node::create_class(context, object.proto);
+    let string = string::create_class(context, object.proto);
+    let number = number::create_class(context, object.proto);
+    let boolean = boolean::create_class(context, object.proto);
+    let load_vars = load_vars::create_class(context, object.proto);
+    let local_connection = local_connection::create_class(context, object.proto);
+    let color_transform = color_transform::create_class(context, object.proto);
+    let external_interface = external_interface::create_class(context, object.proto);
+    let movie_clip_loader = movie_clip_loader::create_class(context, object.proto);
+    let video = video::create_class(context, object.proto);
+    let netstream = netstream::create_class(context, object.proto);
+    let netconnection = netconnection::create_class(context, object.proto);
+    let xml_socket = xml_socket::create_class(context, object.proto);
+    let xml = xml::create_class(context, xmlnode.proto);
+    let date = date::create_class(context, object.proto);
+    let transform = transform::create_class(context, object.proto);
+    let bitmap_filter = bitmap_filter::create_class(context, object.proto);
+    let blur_filter = blur_filter::create_class(context, bitmap_filter.proto);
+    let bevel_filter = bevel_filter::create_class(context, bitmap_filter.proto);
+    let glow_filter = glow_filter::create_class(context, bitmap_filter.proto);
+    let drop_shadow_filter = drop_shadow_filter::create_class(context, bitmap_filter.proto);
+    let color_matrix_filter = color_matrix_filter::create_class(context, bitmap_filter.proto);
+    let displacement_map_filter =
+        displacement_map_filter::create_class(context, bitmap_filter.proto);
+    let convolution_filter = convolution_filter::create_class(context, bitmap_filter.proto);
+    let gradient_bevel_filter = gradient_filter::create_bevel_class(context, bitmap_filter.proto);
+    let gradient_glow_filter = gradient_filter::create_glow_class(context, bitmap_filter.proto);
+    let bitmap_data = bitmap_data::create_class(context, object.proto);
+    let file_reference = file_reference::create_class(context, object.proto);
+    let file_reference_list = file_reference_list::create_class(context, object.proto);
+    let shared_object = shared_object::create_class(context, object.proto);
+    let selection = selection::create(context);
+    let camera = camera::create_class(context, object.proto);
+    let microphone = microphone::create_class(context, object.proto);
+    let print_job = print_job::create_class(context, object.proto);
+    let text_snapshot = text_snapshot::create_class(context, object.proto);
 
-    let movie_clip_proto = movie_clip::create_proto(context, object_proto, function_proto);
+    let system = system::create(context);
+    let system_security = system_security::create(context);
+    let system_capabilities = system_capabilities::create(context);
+    let system_ime = system_ime::create(context);
+    let system_product = system_product::create_class(context, object.proto);
 
-    let sound_proto = sound::create_proto(context, object_proto, function_proto);
+    let math = math::create(context);
+    let sound_codec = sound_codec::create(context);
+    let mouse = mouse::create(context);
+    let key = key::create(context);
+    let stage = stage::create(context);
+    let accessibility = accessibility::create(context);
 
-    let style_sheet_proto = style_sheet::create_proto(context, object_proto, function_proto);
-    let text_field_proto = text_field::create_proto(context, object_proto, function_proto);
-    let text_format_proto = text_format::create_proto(context, object_proto, function_proto);
+    let text_renderer = text_renderer::create_class(context, object.proto);
 
-    let array_proto = array::create_proto(context, object_proto, function_proto);
+    let stage_capture = automation_stage_capture::create_class(context, object.proto);
+    let action_generator = automation_action_generator::create_class(context, object.proto);
+    let automation_configuration = automation_configuration::create_class(context, object.proto);
 
-    let color_proto = color::create_proto(context, object_proto, function_proto);
+    let asset_cache = asset_cache::create_class(context, object.proto);
+    let remote_lso_usage = remote_lso_usage::create_class(context, object.proto);
 
-    let error_proto = error::create_proto(context, object_proto, function_proto);
+    // Top-level
+    let globals = Object::new_without_proto(context.gc());
+    let decls = declare_properties! {
+        // ASnative doesn't seem to have an ASnative index (searched in `ASnative(0..10000, 0..10000)`).
+        // It also has no `__proto__`!
+        "ASnative" => method(@Bare asnative::asnative; DONT_ENUM);
+        // TODO: ASconstructor
+        "Object" => value(object.constr; DONT_ENUM);
+        "Function" => value(function.constr; DONT_ENUM | VERSION_6);
+        // skipped: enableDebugConsole - this is only present in the debugger version of FP
+        "NaN" => property(get_nan; DONT_ENUM);
+        "Infinity" => property(get_infinity; DONT_ENUM);
 
-    let xmlnode_proto = xml_node::create_proto(context, object_proto, function_proto);
+        // Starting from here, FP defines these through its embedded `playerglobals.swf`
+        "MovieClip" => value(movie_clip.constr; DONT_ENUM);
+        "XMLSocket" => value(xml_socket.constr; DONT_ENUM);
+        "AsBroadcaster" => value(null; DONT_ENUM); // Actually in globals.as, reserve the spot here
+        "Color" => value(color.constr; DONT_ENUM);
+        "NetConnection" => value(netconnection.constr; DONT_ENUM);
+        "NetStream" => value(netstream.constr; DONT_ENUM);
+        "Camera" => value(camera.constr; DONT_ENUM);
+        "Microphone" => value(microphone.constr; DONT_ENUM);
+        "SharedObject" => value(shared_object.constr; DONT_ENUM);
+        "ContextMenuItem" => value(null; DONT_ENUM); // Actually in globals.as, reserve the spot here
+        "ContextMenu" => value(null; DONT_ENUM); // Actually in globals.as, reserve the spot here
+        "Error" => value(null; DONT_ENUM); // Actually in globals.as, reserve the spot here
+        "AsSetupError" => value(null; DONT_ENUM); // Actually in globals.as, reserve the spot here
+        "AssetCache" => value(asset_cache.constr; DONT_ENUM);
+        "RemoteLSOUsage" => value(remote_lso_usage.constr; DONT_ENUM);
 
-    let string_proto = string::create_proto(context, object_proto, function_proto);
-    let number_proto = number::create_proto(context, object_proto, function_proto);
-    let boolean_proto = boolean::create_proto(context, object_proto, function_proto);
-    let load_vars_proto = load_vars::create_proto(context, object_proto, function_proto);
-    let local_connection_proto =
-        local_connection::create_proto(context, object_proto, function_proto);
-    let matrix_proto = matrix::create_proto(context, object_proto, function_proto);
-    let point_proto = point::create_proto(context, object_proto, function_proto);
-    let rectangle_proto = rectangle::create_proto(context, object_proto, function_proto);
-    let color_transform_proto =
-        color_transform::create_proto(context, object_proto, function_proto);
-    let external_interface_proto = external_interface::create_proto(context, object_proto);
-    let selection_proto = selection::create_proto(context, object_proto);
+        "ASSetPropFlags" => method(object::as_set_prop_flags; DONT_ENUM); // TODO: (1, 0)
 
-    let (broadcaster_functions, as_broadcaster) =
-        as_broadcaster::create(context, object_proto, function_proto);
+        use fn as_set_native_method;
+        "ASSetNative" => method(AS_SET_NATIVE; DONT_ENUM);
+        "ASSetNativeAccessor" => method(AS_SET_NATIVE_ACCESSOR; DONT_ENUM);
 
-    let movie_clip_loader_proto = movie_clip_loader::create_proto(
-        context,
-        object_proto,
-        function_proto,
-        array_proto,
-        broadcaster_functions,
-    );
+        use fn method;
+        "escape" => method(ESCAPE; DONT_ENUM);
+        "unescape" => method(UNESCAPE; DONT_ENUM);
+        "parseInt" => method(PARSE_INT; DONT_ENUM);
+        "parseFloat" => method(PARSE_FLOAT; DONT_ENUM);
+        "trace" => value(null; DONT_ENUM); // Actually in globals.as, reserve the spot here
 
-    let movie_clip_loader = FunctionObject::native(
-        context,
-        movie_clip_loader::constructor,
-        function_proto,
-        movie_clip_loader_proto,
-    );
+        use default;
+        "updateAfterEvent" => method(update_after_event; DONT_ENUM); // TODO: (9, 0)
+        "isNaN" => method(is_nan; DONT_ENUM); // TODO: (200, 18)
+        "isFinite" => method(is_finite; DONT_ENUM); // TODO: (200, 19)
+        "setInterval" => method(set_interval; DONT_ENUM); // TODO: (250, 0)
+        "clearTimeout" => method(clear_interval; DONT_ENUM); // TODO: (250, 1)
+        // FIXME: this should the **same** function object as `clearTimeout`, not a copy
+        "clearInterval" => method(clear_interval; DONT_ENUM); // TODO: (250, 1)
+        "setTimeout" => method(set_timeout; DONT_ENUM); // TODO: (250, 2)
+        // TODO: showRedrawRegions - (1021, 1)
+        // TODO: addRequestHeader
+        // TODO: clearRequestHeaders
 
-    let video_proto = video::create_proto(context, object_proto, function_proto);
-    let netstream_proto = netstream::create_proto(context, object_proto, function_proto);
-    let netconnection_proto = netconnection::create_proto(context, object_proto, function_proto);
-    let xml_socket_proto = xml_socket::create_proto(context, object_proto, function_proto);
+        // The variable "o" is being used in Flash's globals to make referring
+        // to symbols more concise.  However, it's not being deleted at the very
+        // end, but instead set to `null`, which means that in every SWF, the
+        // variable "o" is `null` and not `undefined`.
+        "o" => value(null);
 
-    let object = object::create_object_object(context, object_proto, function_proto);
+        "Number" => value(number.constr; DONT_ENUM);
+        "Boolean" => value(boolean.constr; DONT_ENUM);
+        "Date" => value(date.constr; DONT_ENUM);
+        "String" => value(string.constr; DONT_ENUM);
+        "Array" => value(array.constr; DONT_ENUM);
+        "Math" => value(math; DONT_ENUM);
+        "Sound" => value(sound.constr; DONT_ENUM);
+        "XMLNode" => value(xmlnode.constr; DONT_ENUM);
+        "XML" => value(xml.constr; DONT_ENUM);
+        "LoadVars" => value(load_vars.constr; DONT_ENUM);
+        "Selection" => value(selection; DONT_ENUM);
+        "Mouse" => value(mouse; DONT_ENUM);
+        "Key" => value(key; DONT_ENUM);
+        "Button" => value(button.constr; DONT_ENUM);
+        "TextField" => value(text_field.constr; DONT_ENUM);
+        "TextFormat" => value(text_format.constr; DONT_ENUM);
+        "Stage" => value(stage; DONT_ENUM);
+        "Video" => value(video.constr; DONT_ENUM);
+        "Accessibility" => value(accessibility; DONT_ENUM);
+        "SoundCodec" => value(sound_codec; DONT_ENUM);
+        "System" => value(system; DONT_ENUM);
+        // The version flag is applied by playerglobal after initializing the package.
+        "flash" => value(flash; DONT_ENUM);
+        "textRenderer" => value(text_renderer.constr);
+        "LocalConnection" => value(local_connection.constr; DONT_ENUM);
+        "MovieClipLoader" => value(movie_clip_loader.constr; DONT_ENUM);
+        "PrintJob" => value(print_job.constr; DONT_ENUM);
+        "TextSnapshot" => value(text_snapshot.constr; DONT_ENUM);
+    };
+    context.define_properties_on(globals, decls);
 
-    let context_menu_proto = context_menu::create_proto(context, object_proto, function_proto);
-    let context_menu_item_proto =
-        context_menu_item::create_proto(context, object_proto, function_proto);
+    // flash
+    let decls = declare_properties! {
+        "text" => value(text);
+        "display" => value(display);
+        "filters" => value(filters);
+        "geom" => value(geom);
+        "net" => value(net);
+        "external" => value(external);
+        "automation" => value(automation);
+    };
+    context.define_properties_on(flash, decls);
 
-    let button = FunctionObject::empty(context, function_proto, button_proto);
-    let color = FunctionObject::native(context, color::constructor, function_proto, color_proto);
-    let error = FunctionObject::native(context, error::constructor, function_proto, error_proto);
-    let function = FunctionObject::constructor(
-        context,
-        function::constructor,
-        Some(function::function),
-        function_proto,
-        function_proto,
-    );
-    let load_vars = FunctionObject::empty(context, function_proto, load_vars_proto);
-    let local_connection = FunctionObject::constructor(
-        context,
-        local_connection::constructor,
-        None,
-        function_proto,
-        local_connection_proto,
-    );
-    let movie_clip = FunctionObject::empty(context, function_proto, movie_clip_proto);
+    // flash.automation
+    let decls = declare_properties! {
+        "StageCapture" => value(stage_capture.constr);
+        "ActionGenerator" => value(action_generator.constr);
+        "Configuration" => value(automation_configuration.constr);
+    };
+    context.define_properties_on(automation, decls);
 
-    let sound = sound::create_constructor(context, sound_proto, function_proto);
-    let style_sheet = FunctionObject::constructor(
-        context,
-        style_sheet::constructor,
-        None,
-        function_proto,
-        style_sheet_proto,
-    );
-    let text_field = FunctionObject::empty(context, function_proto, text_field_proto);
-    let text_format = FunctionObject::constructor(
-        context,
-        text_format::constructor,
-        None,
-        function_proto,
-        text_format_proto,
-    );
-    let array = array::create_array_object(context, array_proto, function_proto);
-    let xmlnode = FunctionObject::constructor(
-        context,
-        xml_node::constructor,
-        None,
-        function_proto,
-        xmlnode_proto,
-    );
-    let xml = xml::create_constructor(context, xmlnode_proto, function_proto);
-    let string = string::create_string_object(context, string_proto, function_proto);
-    let number = number::create_number_object(context, number_proto, function_proto);
-    let boolean = boolean::create_boolean_object(context, boolean_proto, function_proto);
-    let date = date::create_constructor(context, object_proto, function_proto);
-    let netstream = netstream::create_class(context, netstream_proto, function_proto);
-    let netconnection = netconnection::create_class(context, netconnection_proto, function_proto);
-    let xml_socket = xml_socket::create_class(context, xml_socket_proto, function_proto);
+    // flash.display
+    let decls = declare_properties! {
+        "BitmapData" => value(bitmap_data.constr);
+    };
+    context.define_properties_on(display, decls);
 
-    let flash = Object::new(context, Some(object_proto));
+    // flash.external
+    let decls = declare_properties! {
+        "ExternalInterface" => value(external_interface.constr);
+    };
+    context.define_properties_on(external, decls);
 
-    let geom = Object::new(context, Some(object_proto));
-    let filters = Object::new(context, Some(object_proto));
-    let display = Object::new(context, Some(object_proto));
-    let net = Object::new(context, Some(object_proto));
+    // flash.filters
+    let decls = declare_properties! {
+        "BitmapFilter" => value(bitmap_filter.constr);
+        "DropShadowFilter" => value(drop_shadow_filter.constr);
+        "BlurFilter" => value(blur_filter.constr);
+        "GlowFilter" => value(glow_filter.constr);
+        "BevelFilter" => value(bevel_filter.constr);
+        "GradientGlowFilter" => value(gradient_glow_filter.constr);
+        "GradientBevelFilter" => value(gradient_bevel_filter.constr);
+        "ConvolutionFilter" => value(convolution_filter.constr);
+        "ColorMatrixFilter" => value(color_matrix_filter.constr);
+        "DisplacementMapFilter" => value(displacement_map_filter.constr);
+    };
+    context.define_properties_on(filters, decls);
 
-    let matrix = matrix::create_matrix_object(context, matrix_proto, function_proto);
-    let point = point::create_point_object(context, point_proto, function_proto);
-    let rectangle = rectangle::create_rectangle_object(context, rectangle_proto, function_proto);
-    let color_transform = FunctionObject::constructor(
-        context,
-        color_transform::constructor,
-        None,
-        function_proto,
-        color_transform_proto,
-    );
-    let transform = transform::create_constructor(context, object_proto, function_proto);
-    let video = FunctionObject::empty(context, function_proto, video_proto);
+    // flash.geom
+    let decls = declare_properties! {
+        "Rectangle" => value(null); // Actually in globals.as, reserve the spot here
+        "Point" => value(null); // Actually in globals.as, reserve the spot here
+        "Matrix" => value(null); // Actually in globals.as, reserve the spot here
+        "ColorTransform" => value(color_transform.constr);
+        "Transform" => value(transform.constr);
+    };
+    context.define_properties_on(geom, decls);
 
-    let bitmap_filter_proto = bitmap_filter::create_proto(context, object_proto, function_proto);
-    let bitmap_filter = FunctionObject::empty(context, function_proto, bitmap_filter_proto);
+    // flash.net
+    let decls = declare_properties! {
+        "FileReference" => value(file_reference.constr);
+        "FileReferenceList" => value(file_reference_list.constr);
+    };
+    context.define_properties_on(net, decls);
 
-    let blur_filter_proto = blur_filter::create_proto(context, bitmap_filter_proto, function_proto);
-    let blur_filter = blur_filter::create_constructor(context, blur_filter_proto, function_proto);
+    // flash.text
+    let decls = declare_properties! {
+        "TextRenderer" => value(text_renderer.constr);
+    };
+    context.define_properties_on(text, decls);
 
-    let bevel_filter_proto =
-        bevel_filter::create_proto(context, bitmap_filter_proto, function_proto);
-    let bevel_filter =
-        bevel_filter::create_constructor(context, bevel_filter_proto, function_proto);
+    // System
+    let decls = declare_properties! {
+        "capabilities" => value(system_capabilities);
+        "Product" => value(system_product.constr);
+        "security" => value(system_security);
+        "IME" => value(system_ime);
+    };
+    context.define_properties_on(system, decls);
 
-    let glow_filter_proto = glow_filter::create_proto(context, bitmap_filter_proto, function_proto);
-    let glow_filter = glow_filter::create_constructor(context, glow_filter_proto, function_proto);
-
-    let drop_shadow_filter_proto =
-        drop_shadow_filter::create_proto(context, bitmap_filter_proto, function_proto);
-    let drop_shadow_filter =
-        drop_shadow_filter::create_constructor(context, drop_shadow_filter_proto, function_proto);
-
-    let color_matrix_filter_proto =
-        color_matrix_filter::create_proto(context, bitmap_filter_proto, function_proto);
-    let color_matrix_filter =
-        color_matrix_filter::create_constructor(context, color_matrix_filter_proto, function_proto);
-
-    let displacement_map_filter_proto =
-        displacement_map_filter::create_proto(context, bitmap_filter_proto, function_proto);
-    let displacement_map_filter = displacement_map_filter::create_constructor(
-        context,
-        displacement_map_filter_proto,
-        function_proto,
-    );
-
-    let convolution_filter_proto =
-        convolution_filter::create_proto(context, bitmap_filter_proto, function_proto);
-    let convolution_filter =
-        convolution_filter::create_constructor(context, convolution_filter_proto, function_proto);
-
-    let gradient_bevel_filter_proto =
-        gradient_filter::create_bevel_proto(context, bitmap_filter_proto, function_proto);
-    let gradient_bevel_filter = gradient_filter::create_bevel_constructor(
-        context,
-        gradient_bevel_filter_proto,
-        function_proto,
-    );
-
-    let gradient_glow_filter_proto =
-        gradient_filter::create_glow_proto(context, bitmap_filter_proto, function_proto);
-    let gradient_glow_filter = gradient_filter::create_glow_constructor(
-        context,
-        gradient_glow_filter_proto,
-        function_proto,
-    );
-
-    let bitmap_data_proto = Object::new(context, Some(object_proto));
-    let bitmap_data = bitmap_data::create_constructor(context, bitmap_data_proto, function_proto);
-
-    let external = Object::new(context, Some(object_proto));
-    let external_interface = external_interface::create_external_interface_object(
-        context,
-        external_interface_proto,
-        function_proto,
-    );
-
-    let file_reference = file_reference::create_constructor(
-        context,
-        object_proto,
-        function_proto,
-        array_proto,
-        broadcaster_functions,
-    );
-
-    let shared_object = shared_object::create_constructor(context, object_proto, function_proto);
-
-    let context_menu = FunctionObject::native(
-        context,
-        context_menu::constructor,
-        function_proto,
-        context_menu_proto,
-    );
-
-    let selection = selection::create_selection_object(
-        context,
-        selection_proto,
-        function_proto,
-        broadcaster_functions,
-        array_proto,
-    );
-
-    let context_menu_item = FunctionObject::native(
-        context,
-        context_menu_item::constructor,
-        function_proto,
-        context_menu_item_proto,
-    );
-
-    let system = system::create(context, object_proto, function_proto);
-    let system_security = system_security::create(context, object_proto, function_proto);
-    let system_capabilities = system_capabilities::create(context, object_proto, function_proto);
-    let system_ime = system_ime::create(
-        context,
-        object_proto,
-        function_proto,
-        broadcaster_functions,
-        array_proto,
-    );
-
-    let math = math::create(context, object_proto, function_proto);
-    let mouse = mouse::create_mouse_object(
-        context,
-        object_proto,
-        function_proto,
-        broadcaster_functions,
-        array_proto,
-    );
-    let key = key::create_key_object(
-        context,
-        object_proto,
-        function_proto,
-        broadcaster_functions,
-        array_proto,
-    );
-    let stage = stage::create_stage_object(
-        context,
-        object_proto,
-        array_proto,
-        function_proto,
-        broadcaster_functions,
-    );
-    let accessibility =
-        accessibility::create_accessibility_object(context, object_proto, function_proto);
-
-    let globals = Object::new(context, None);
-
-    type GlobalDefinition<'gc> = (Object<'gc>, &'static [u8], Object<'gc>, Attribute);
-    #[inline(never)]
-    fn define_globals<'gc>(context: &mut StringContext<'gc>, defs: &[GlobalDefinition<'gc>]) {
-        for &(obj, field, value, attrs) in defs {
-            let field = context.intern_static(WStr::from_units(field));
-            obj.define_value(context.gc(), field, value.into(), attrs);
-        }
-    }
-
-    define_properties_on(GLOBAL_DECLS, context, globals, function_proto);
-
-    #[rustfmt::skip]
-    define_globals(context, &[
-        (globals, b"Array", array, Attribute::DONT_ENUM),
-        (globals, b"AsBroadcaster", as_broadcaster, Attribute::DONT_ENUM),
-        (globals, b"Button", button, Attribute::DONT_ENUM),
-        (globals, b"Color", color, Attribute::DONT_ENUM),
-        (globals, b"Error", error, Attribute::DONT_ENUM),
-        (globals, b"Object", object, Attribute::DONT_ENUM),
-        (globals, b"Function", function, Attribute::DONT_ENUM),
-        (globals, b"LoadVars", load_vars, Attribute::DONT_ENUM),
-        (globals, b"LocalConnection", local_connection, Attribute::DONT_ENUM),
-        (globals, b"MovieClip", movie_clip, Attribute::DONT_ENUM),
-        (globals, b"MovieClipLoader", movie_clip_loader, Attribute::DONT_ENUM),
-        (globals, b"Sound", sound, Attribute::DONT_ENUM),
-        (globals, b"TextField", text_field, Attribute::DONT_ENUM),
-        (globals, b"TextFormat", text_format, Attribute::DONT_ENUM),
-        (globals, b"XMLNode", xmlnode, Attribute::DONT_ENUM),
-        (globals, b"XML", xml, Attribute::DONT_ENUM),
-        (globals, b"String", string, Attribute::DONT_ENUM),
-        (globals, b"Number", number, Attribute::DONT_ENUM),
-        (globals, b"Boolean", boolean, Attribute::DONT_ENUM),
-        (globals, b"Date", date, Attribute::DONT_ENUM),
-        (globals, b"SharedObject", shared_object, Attribute::DONT_ENUM),
-        (globals, b"ContextMenu", context_menu, Attribute::DONT_ENUM),
-        (globals, b"Selection", selection, Attribute::DONT_ENUM),
-        (globals, b"ContextMenuItem", context_menu_item, Attribute::DONT_ENUM),
-        (globals, b"System", system, Attribute::DONT_ENUM),
-        (globals, b"Math", math, Attribute::DONT_ENUM),
-        (globals, b"Mouse", mouse, Attribute::DONT_ENUM),
-        (globals, b"Key", key, Attribute::DONT_ENUM),
-        (globals, b"Stage", stage, Attribute::DONT_ENUM),
-        (globals, b"Accessibility", accessibility, Attribute::DONT_ENUM),
-        (globals, b"NetStream", netstream, Attribute::DONT_ENUM),
-        (globals, b"NetConnection", netconnection, Attribute::DONT_ENUM),
-        (globals, b"XMLSocket", xml_socket, Attribute::DONT_ENUM),
-
-        (display, b"BitmapData", bitmap_data, Attribute::empty()),
-
-        (external, b"ExternalInterface", external_interface, Attribute::empty()),
-
-        (globals, b"flash", flash, Attribute::DONT_ENUM),
-        (flash, b"display", display, Attribute::empty()),
-        (flash, b"external", external, Attribute::empty()),
-        (flash, b"filters", filters, Attribute::empty()),
-        (flash, b"geom", geom, Attribute::empty()),
-        (flash, b"net", net, Attribute::empty()),
-
-        (geom, b"ColorTransform", color_transform, Attribute::empty()),
-        (geom, b"Matrix", matrix, Attribute::empty()),
-        (geom, b"Point", point, Attribute::empty()),
-        (geom, b"Rectangle", rectangle, Attribute::empty()),
-        (geom, b"Transform", transform, Attribute::empty()),
-
-        (filters, b"BevelFilter", bevel_filter, Attribute::empty()),
-        (filters, b"BitmapFilter", bitmap_filter, Attribute::empty()),
-        (filters, b"BlurFilter", blur_filter, Attribute::empty()),
-        (filters, b"ColorMatrixFilter", color_matrix_filter, Attribute::empty()),
-        (filters, b"ConvolutionFilter", convolution_filter, Attribute::empty()),
-        (filters, b"DisplacementMapFilter", displacement_map_filter, Attribute::empty()),
-        (filters, b"DropShadowFilter", drop_shadow_filter, Attribute::empty()),
-        (filters, b"GradientBevelFilter", gradient_bevel_filter, Attribute::empty()),
-        (filters, b"GradientGlowFilter", gradient_glow_filter, Attribute::empty()),
-        (filters, b"GlowFilter", glow_filter, Attribute::empty()),
-
-        (net, b"FileReference", file_reference, Attribute::empty()),
-
-        (system, b"IME", system_ime, Attribute::empty()),
-        (system, b"security", system_security, Attribute::empty()),
-        (system, b"capabilities", system_capabilities, Attribute::empty()),
-
-        (text_field, b"StyleSheet", style_sheet, Attribute::DONT_ENUM | Attribute::VERSION_7),
-    ]);
+    // TextField
+    let decls = declare_properties! {
+        "StyleSheet" => value(style_sheet.constr; DONT_ENUM | VERSION_7);
+    };
+    context.define_properties_on(text_field.constr, decls);
 
     (
         SystemPrototypes {
-            button: button_proto,
-            object: object_proto,
-            object_constructor: object,
-            function: function_proto,
-            movie_clip: movie_clip_proto,
-            sound: sound_proto,
-            text_field: text_field_proto,
-            text_format: text_format_proto,
-            array: array_proto,
-            array_constructor: array,
-            xml_node_constructor: xmlnode,
-            xml_constructor: xml,
-            string: string_proto,
-            number: number_proto,
-            boolean: boolean_proto,
-            matrix: matrix_proto,
-            matrix_constructor: matrix,
-            point: point_proto,
-            point_constructor: point,
-            rectangle: rectangle_proto,
-            rectangle_constructor: rectangle,
-            transform_constructor: transform,
-            shared_object_constructor: shared_object,
-            color_transform: color_transform_proto,
-            color_transform_constructor: color_transform,
-            context_menu: context_menu_proto,
-            context_menu_constructor: context_menu,
-            context_menu_item: context_menu_item_proto,
-            context_menu_item_constructor: context_menu_item,
-            date_constructor: date,
-            bitmap_data: bitmap_data_proto,
-            video: video_proto,
-            video_constructor: video,
-            blur_filter: blur_filter_proto,
-            bevel_filter: bevel_filter_proto,
-            glow_filter: glow_filter_proto,
-            drop_shadow_filter: drop_shadow_filter_proto,
-            color_matrix_filter: color_matrix_filter_proto,
-            displacement_map_filter: displacement_map_filter_proto,
-            convolution_filter: convolution_filter_proto,
-            gradient_bevel_filter: gradient_bevel_filter_proto,
-            gradient_glow_filter: gradient_glow_filter_proto,
+            object: object.proto,
+            object_constructor: object.constr,
         },
         globals,
-        broadcaster_functions,
     )
 }
 
@@ -942,15 +793,13 @@ const AVM_MAX_DEPTH: i32 = 2_130_706_428;
 const AVM_MAX_REMOVE_DEPTH: i32 = 2_130_706_416;
 
 fn get_depth<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Object<'gc>,
     _args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
     if let Some(display_object) = this.as_display_object() {
-        if activation.swf_version() >= 6 {
-            let depth = display_object.depth().wrapping_sub(AVM_DEPTH_BIAS);
-            return Ok(depth.into());
-        }
+        let depth = display_object.depth().wrapping_sub(AVM_DEPTH_BIAS);
+        return Ok(depth.into());
     }
     Ok(Value::Undefined)
 }

@@ -1,28 +1,22 @@
-package flash.media
-{
+package flash.media {
     import __ruffle__.stub_method;
+    import __ruffle__.stub_getter;
 
     import flash.display.DisplayObject
     import flash.net.NetStream
-    
-    [Ruffle(InstanceAllocator)]
-    public class Video extends DisplayObject
-    {
-        private var _deblocking: int;
-        private var _smoothing: Boolean;
-        private var _videoWidth: int;
-        private var _videoHeight: int;
 
-        public function Video(width: int = 320, height: int = 240) {
-            if (width < 0 || height < 0) {
-                throw new RangeError("Error #2006: The supplied index is out of bounds.", 2006);
-            }
-            this._videoWidth = width;
-            this._videoHeight = height;
+    [Ruffle(InstanceAllocator)]
+    public class Video extends DisplayObject {
+        private var _deblocking:int;
+        private var _smoothing:Boolean;
+        private var _videoWidth:int;
+        private var _videoHeight:int;
+
+        public function Video(width:int = 320, height:int = 240) {
             this.init(width, height);
         }
 
-        private native function init(width: int, height: int);
+        private native function init(width:int, height:int);
 
         public function get deblocking():int {
             return this._deblocking;
@@ -41,14 +35,16 @@ package flash.media
         }
 
         public function get videoWidth():int {
-            return this._videoWidth;
+            stub_getter("flash.media.Video", "videoWidth");
+            return 0;
         }
 
         public function get videoHeight():int {
-            return this._videoHeight;
+            stub_getter("flash.media.Video", "videoHeight");
+            return 0;
         }
 
-        public native function attachNetStream(netStream: NetStream);
+        public native function attachNetStream(netStream:NetStream):void;
 
         public function clear():void {
             stub_method("flash.media.Video", "clear");

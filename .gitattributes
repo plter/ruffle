@@ -8,11 +8,14 @@
 *.frag			linguist-language=GLSL
 *.vert			linguist-language=GLSL
 
+# swfasm sources are written in RON
+*.swfasm linguist-language=RON
+
 # Binary files
 *.png  binary
 *.fla  binary
 *.swf  binary
 *.swc  binary
 
-# Fix GH saying Ruffle is written in ActionScript 
+# Ignore test files from GitHub's language stats
 tests/tests/swfs/** linguist-vendored

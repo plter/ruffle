@@ -27,7 +27,7 @@ fn create_sampler(
     filter: wgpu::FilterMode,
     sampler_label: Option<String>,
 ) -> wgpu::Sampler {
-    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+    device.create_sampler(&wgpu::SamplerDescriptor {
         label: sampler_label.as_deref(),
         address_mode_u,
         address_mode_v,
@@ -35,14 +35,16 @@ fn create_sampler(
         address_mode_w: wgpu::AddressMode::Repeat,
         mag_filter: filter,
         min_filter: filter,
-        mipmap_filter: filter,
+        mipmap_filter: match filter {
+            wgpu::FilterMode::Linear => wgpu::MipmapFilterMode::Linear,
+            wgpu::FilterMode::Nearest => wgpu::MipmapFilterMode::Nearest,
+        },
         lod_min_clamp: 0.0,
         lod_max_clamp: 100.0,
         compare: None,
         anisotropy_clamp: 1,
         border_color: None,
-    });
-    sampler
+    })
 }
 
 impl BitmapSamplers {

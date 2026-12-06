@@ -1,13 +1,12 @@
 use std::fmt;
 
-use crate::avm1::object::Object;
-use crate::avm1::property_decl::define_properties_on;
-use crate::avm1::{property_decl::Declaration, ArrayBuilder, ExecutionReason, NativeObject};
-use crate::avm1::{Activation, Error, Value};
+use crate::avm1::property_decl::{DeclContext, PropertyOrder, StaticDeclarations, SystemClass};
+use crate::avm1::{Activation, Error, Object, Value};
+use crate::avm1::{ArrayBuilder, ExecutionReason, NativeObject};
 use crate::backend::navigator::Request;
-use crate::html::{transform_dashes_to_camel_case, CssStream, StyleSheet, TextFormat};
-use crate::string::{AvmString, StringContext};
-use gc_arena::{Collect, Gc, Mutation};
+use crate::html::{CssStream, StyleSheet, TextFormat, transform_dashes_to_camel_case};
+use crate::string::AvmString;
+use gc_arena::{Collect, Mutation};
 use ruffle_macros::istr;
 use ruffle_wstr::{WStr, WString};
 
@@ -38,7 +37,8 @@ impl<'gc> StyleSheetObject<'gc> {
     }
 }
 
-const PROTO_DECLS: &[Declaration] = declare_properties! {
+// TODO: in FP, these methods appear to be implemented mostly in ActionScript.
+const PROTO_DECLS: StaticDeclarations = declare_static_properties! {
     "setStyle" => method(set_style; DONT_ENUM | DONT_DELETE | READ_ONLY | VERSION_7);
     "clear" => method(clear; DONT_ENUM | DONT_DELETE | READ_ONLY | VERSION_7);
     "getStyleNames" => method(get_style_names; DONT_ENUM | DONT_DELETE | READ_ONLY | VERSION_7);
@@ -49,12 +49,37 @@ const PROTO_DECLS: &[Declaration] = declare_properties! {
     "parse" => method(parse_css; DONT_ENUM | DONT_DELETE | READ_ONLY | VERSION_7);
 };
 
+pub fn create_class<'gc>(
+    context: &mut DeclContext<'_, 'gc>,
+    super_proto: Object<'gc>,
+) -> SystemClass<'gc> {
+    let class = context.native_class(
+        constructor,
+        None,
+        super_proto,
+        PropertyOrder::PrototypeFirst,
+    );
+    context.define_properties_on(class.proto, PROTO_DECLS(context));
+    class
+}
+
+fn constructor<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    this: Object<'gc>,
+    _args: &[Value<'gc>],
+) -> Result<Value<'gc>, Error<'gc>> {
+    let style_sheet = StyleSheetObject::new(activation.gc());
+    this.set_native(activation.gc(), NativeObject::StyleSheet(style_sheet));
+
+    Ok(this.into())
+}
+
 fn shallow_copy<'gc>(
     activation: &mut Activation<'_, 'gc>,
     value: Value<'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    if let Value::Object(object) = value {
-        let object_proto = activation.context.avm1.prototypes().object;
+    if let Some(object) = value.as_object_ignoring_clip() {
+        let object_proto = activation.prototypes().object;
         let result = Object::new(activation.strings(), Some(object_proto));
 
         for key in object.get_keys(activation, false) {
@@ -75,23 +100,19 @@ fn set_style<'gc>(
     if !this.has_property(activation, istr!("_styles")) {
         this.set(
             istr!("_styles"),
-            ArrayBuilder::empty(activation).into(),
+            ArrayBuilder::empty(activation),
             activation,
         )?;
     }
     if !this.has_property(activation, istr!("_css")) {
-        this.set(
-            istr!("_css"),
-            ArrayBuilder::empty(activation).into(),
-            activation,
-        )?;
+        this.set(istr!("_css"), ArrayBuilder::empty(activation), activation)?;
     }
     let css = this
         .get_stored(istr!("_css"), activation)?
-        .coerce_to_object(activation);
+        .coerce_to_object_or_bare(activation)?;
     let styles = this
         .get_stored(istr!("_styles"), activation)?
-        .coerce_to_object(activation);
+        .coerce_to_object_or_bare(activation)?;
     let name = args
         .get(0)
         .unwrap_or(&Value::Undefined)
@@ -107,15 +128,14 @@ fn set_style<'gc>(
     )?;
     styles.set(name, text_format, activation)?;
 
-    if let NativeObject::StyleSheet(style_sheet) = this.native() {
-        if let Value::Object(text_format) = text_format {
-            if let NativeObject::TextFormat(text_format) = text_format.native() {
-                style_sheet.set_style(
-                    name.as_wstr().to_ascii_lowercase(),
-                    text_format.borrow().clone(),
-                );
-            }
-        }
+    if let NativeObject::StyleSheet(style_sheet) = this.native()
+        && let Value::Object(text_format) = text_format
+        && let NativeObject::TextFormat(text_format) = text_format.native()
+    {
+        style_sheet.set_style(
+            name.as_wstr().to_ascii_lowercase(),
+            text_format.borrow().clone(),
+        );
     }
 
     Ok(Value::Undefined)
@@ -128,7 +148,7 @@ fn get_style<'gc>(
 ) -> Result<Value<'gc>, Error<'gc>> {
     let css = this
         .get_stored(istr!("_css"), activation)?
-        .coerce_to_object(activation);
+        .coerce_to_object_or_bare(activation)?;
     let name = args
         .get(0)
         .unwrap_or(&Value::Undefined)
@@ -144,7 +164,7 @@ fn get_style_names<'gc>(
 ) -> Result<Value<'gc>, Error<'gc>> {
     let css = this
         .get_stored(istr!("_css"), activation)?
-        .coerce_to_object(activation);
+        .coerce_to_object_or_bare(activation)?;
     Ok(ArrayBuilder::new(activation)
         .with(
             css.get_keys(activation, false)
@@ -166,11 +186,7 @@ fn load<'gc>(
 
     let request = Request::get(url.to_utf8_lossy().into_owned());
 
-    let future = activation.context.load_manager.load_stylesheet(
-        activation.context.player.clone(),
-        this,
-        request,
-    );
+    let future = crate::loader::load_stylesheet(activation.context, this, request);
     activation.context.navigator.spawn_future(future);
 
     Ok(true.into())
@@ -181,8 +197,9 @@ fn transform<'gc>(
     _this: Object<'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
+    let object = activation.instantiate_class_as_script([istr!("TextFormat")], &[])?;
+
     let mut text_format = TextFormat {
-        display: Some(crate::html::TextDisplay::Block),
         kerning: Some(false),
         ..Default::default()
     };
@@ -191,17 +208,16 @@ fn transform<'gc>(
         return Ok(Value::Null);
     };
 
-    let style_object = match style_object {
+    let style_object = match *style_object {
         Value::Undefined | Value::Null => {
             return Ok(Value::Null);
         }
-        Value::Object(object) => Some(object),
-        _ => None,
+        value => value.as_object_ignoring_clip(),
     };
 
     if let Some(style_object) = style_object {
         fn get_style<'gc>(
-            style_object: &Object<'gc>,
+            style_object: Object<'gc>,
             name: &'static str,
             activation: &mut Activation<'_, 'gc>,
         ) -> Option<Value<'gc>> {
@@ -258,13 +274,13 @@ fn transform<'gc>(
             }
         }
 
-        if let Some(family) = get_style(style_object, "fontFamily", activation) {
-            if family.as_bool(activation.swf_version()) {
-                let font_list =
-                    crate::html::parse_font_list(family.coerce_to_string(activation)?.as_wstr());
-                let font_list = AvmString::new(activation.gc(), font_list);
-                text_format.font = Some(font_list.as_wstr().to_owned());
-            }
+        if let Some(family) = get_style(style_object, "fontFamily", activation)
+            && family.as_bool(activation.swf_version())
+        {
+            let font_list =
+                crate::html::parse_font_list(family.coerce_to_string(activation)?.as_wstr());
+            let font_list = AvmString::new(activation.gc(), font_list);
+            text_format.font = Some(font_list.as_wstr().to_owned());
         }
 
         if let Some(size) = get_style(style_object, "fontSize", activation) {
@@ -300,32 +316,32 @@ fn transform<'gc>(
             text_format.kerning = Some(kerning);
         }
 
-        if let Some(leading) = get_style(style_object, "leading", activation) {
-            if leading.as_bool(activation.swf_version()) {
-                let leading = parse_suffixed_number_i32(activation, &leading)?;
-                text_format.leading = Some(leading as f64);
-            }
+        if let Some(leading) = get_style(style_object, "leading", activation)
+            && leading.as_bool(activation.swf_version())
+        {
+            let leading = parse_suffixed_number_i32(activation, &leading)?;
+            text_format.leading = Some(leading as f64);
         }
 
-        if let Some(letter_spacing) = get_style(style_object, "letterSpacing", activation) {
-            if letter_spacing.as_bool(activation.swf_version()) {
-                let letter_spacing = parse_suffixed_number_f64(activation, &letter_spacing)?;
-                text_format.letter_spacing = Some(letter_spacing);
-            }
+        if let Some(letter_spacing) = get_style(style_object, "letterSpacing", activation)
+            && letter_spacing.as_bool(activation.swf_version())
+        {
+            let letter_spacing = parse_suffixed_number_f64(activation, &letter_spacing)?;
+            text_format.letter_spacing = Some(letter_spacing);
         }
 
-        if let Some(left_margin) = get_style(style_object, "marginLeft", activation) {
-            if left_margin.as_bool(activation.swf_version()) {
-                let left_margin = parse_suffixed_number_i32(activation, &left_margin)?;
-                text_format.left_margin = Some(left_margin.max(0) as f64);
-            }
+        if let Some(left_margin) = get_style(style_object, "marginLeft", activation)
+            && left_margin.as_bool(activation.swf_version())
+        {
+            let left_margin = parse_suffixed_number_i32(activation, &left_margin)?;
+            text_format.left_margin = Some(left_margin.max(0) as f64);
         }
 
-        if let Some(right_margin) = get_style(style_object, "marginRight", activation) {
-            if right_margin.as_bool(activation.swf_version()) {
-                let right_margin = parse_suffixed_number_i32(activation, &right_margin)?;
-                text_format.right_margin = Some(right_margin.max(0) as f64);
-            }
+        if let Some(right_margin) = get_style(style_object, "marginRight", activation)
+            && right_margin.as_bool(activation.swf_version())
+        {
+            let right_margin = parse_suffixed_number_i32(activation, &right_margin)?;
+            text_format.right_margin = Some(right_margin.max(0) as f64);
         }
 
         if let Some(align) = get_style(style_object, "textAlign", activation) {
@@ -350,21 +366,21 @@ fn transform<'gc>(
             }
         }
 
-        if let Some(indent) = get_style(style_object, "textIndent", activation) {
-            if indent.as_bool(activation.swf_version()) {
-                let indent = parse_suffixed_number_i32(activation, &indent)?;
-                text_format.indent = Some(indent as f64);
-            }
+        if let Some(indent) = get_style(style_object, "textIndent", activation)
+            && indent.as_bool(activation.swf_version())
+        {
+            let indent = parse_suffixed_number_i32(activation, &indent)?;
+            text_format.indent = Some(indent as f64);
         }
     }
 
-    let proto = activation.context.avm1.prototypes().text_format;
-    let object = Object::new(activation.strings(), Some(proto));
-    object.set_native(
-        activation.gc(),
-        NativeObject::TextFormat(Gc::new(activation.gc(), text_format.into())),
-    );
-    Ok(object.into())
+    if let Value::Object(o) = object
+        && let NativeObject::TextFormat(tf) = o.native()
+    {
+        tf.replace(text_format);
+    }
+
+    Ok(object)
 }
 
 fn parse_css<'gc>(
@@ -380,13 +396,13 @@ fn parse_css<'gc>(
     if let Ok(css) = CssStream::new(&source).parse() {
         for (selector, properties) in css.into_iter() {
             if !selector.is_empty() {
-                let proto = activation.context.avm1.prototypes().object;
+                let proto = activation.prototypes().object;
                 let object = Object::new(activation.strings(), Some(proto));
 
                 for (key, value) in properties.into_iter() {
                     object.set(
                         AvmString::new(activation.gc(), transform_dashes_to_camel_case(key)),
-                        AvmString::new(activation.gc(), value).into(),
+                        AvmString::new(activation.gc(), value),
                         activation,
                     )?;
                 }
@@ -414,34 +430,9 @@ fn clear<'gc>(
 ) -> Result<Value<'gc>, Error<'gc>> {
     this.set(
         istr!("_styles"),
-        ArrayBuilder::empty(activation).into(),
+        ArrayBuilder::empty(activation),
         activation,
     )?;
-    this.set(
-        istr!("_css"),
-        ArrayBuilder::empty(activation).into(),
-        activation,
-    )?;
+    this.set(istr!("_css"), ArrayBuilder::empty(activation), activation)?;
     Ok(Value::Undefined)
-}
-
-pub fn constructor<'gc>(
-    activation: &mut Activation<'_, 'gc>,
-    this: Object<'gc>,
-    _args: &[Value<'gc>],
-) -> Result<Value<'gc>, Error<'gc>> {
-    let style_sheet = StyleSheetObject::new(activation.gc());
-    this.set_native(activation.gc(), NativeObject::StyleSheet(style_sheet));
-
-    Ok(this.into())
-}
-
-pub fn create_proto<'gc>(
-    context: &mut StringContext<'gc>,
-    proto: Object<'gc>,
-    fn_proto: Object<'gc>,
-) -> Object<'gc> {
-    let style_sheet_proto = Object::new(context, Some(proto));
-    define_properties_on(PROTO_DECLS, context, style_sheet_proto, fn_proto);
-    style_sheet_proto
 }

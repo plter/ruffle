@@ -1,28 +1,30 @@
 //! `flash.display.Loader` builtin/prototype
 
+use crate::avm2::function::FunctionArgs;
 use indexmap::IndexMap;
 
+use crate::avm2::ClassObject;
 use crate::avm2::activation::Activation;
-use crate::avm2::error::make_error_2007;
+use crate::avm2::error::{make_error_2007, make_error_2146};
 use crate::avm2::globals::flash::display::display_object::initialize_for_allocator;
 use crate::avm2::globals::slots::flash_display_loader as loader_slots;
 use crate::avm2::globals::slots::flash_net_url_request as url_request_slots;
 use crate::avm2::globals::slots::flash_net_url_request_header as url_request_header_slots;
 use crate::avm2::object::LoaderInfoObject;
 use crate::avm2::object::LoaderStream;
-use crate::avm2::object::TObject;
+use crate::avm2::object::TObject as _;
 use crate::avm2::parameters::ParametersExt;
 use crate::avm2::value::Value;
-use crate::avm2::ClassObject;
 use crate::avm2::{Error, Object};
 use crate::avm2_stub_method;
 use crate::backend::navigator::{NavigationMethod, Request};
+use crate::config::NetworkingAccessMode;
 use crate::display_object::LoaderDisplay;
 use crate::display_object::MovieClip;
 use crate::loader::LoadManager;
 use crate::loader::MovieLoaderVMData;
-use crate::tag_utils::SwfMovie;
-use std::sync::Arc;
+use crate::tag_utils::{SwfMovie, SwfMovieData};
+use ruffle_common::tag_utils::LoadBytesInfo;
 
 pub fn loader_allocator<'gc>(
     class: ClassObject<'gc>,
@@ -30,8 +32,8 @@ pub fn loader_allocator<'gc>(
 ) -> Result<Object<'gc>, Error<'gc>> {
     // Loader does not have an associated `Character` variant, and can never be
     // instantiated from the timeline.
-    let display_object = LoaderDisplay::empty(activation, activation.context.swf.clone()).into();
-    let loader = initialize_for_allocator(activation, display_object, class)?;
+    let display_object = LoaderDisplay::empty(activation, *activation.context.root_swf).into();
+    let loader = initialize_for_allocator(activation.context, display_object, class);
 
     // Note that the initialization of `_contentLoaderInfo` is intentionally done here,
     // and not in the Loader constructor - subclasess of Loader can observe 'contentLoaderInfo'
@@ -40,30 +42,36 @@ pub fn loader_allocator<'gc>(
     // Some LoaderInfo properties (such as 'bytesLoaded' and 'bytesTotal') are always
     // accessible, even before the 'init' event has fired. Using an empty movie gives
     // us the correct value (0) for them.
+    let movie = *activation.context.root_swf;
     let loader_info = LoaderInfoObject::not_yet_loaded(
         activation,
-        Arc::new(SwfMovie::empty(activation.context.swf.version())),
+        SwfMovie::new(
+            activation.gc(),
+            SwfMovieData::empty(movie.version(), Some(movie.url().into())),
+        ),
         Some(loader),
         None,
         false,
     )?;
+
     loader.set_slot(
         loader_slots::_CONTENT_LOADER_INFO,
         loader_info.into(),
         activation,
     )?;
-    Ok(loader)
+
+    Ok(loader.into())
 }
 
 pub fn load<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     let url_request = args.get_object(activation, 0, "request")?;
-    let context = args.try_get_object(activation, 1);
+    let context = args.try_get_object(1);
 
     let loader_info = this
         .get_slot(loader_slots::_CONTENT_LOADER_INFO)
@@ -71,6 +79,10 @@ pub fn load<'gc>(
         .unwrap();
 
     let loader_info = loader_info.as_loader_info_object().unwrap();
+
+    if activation.context.allow_networking == NetworkingAccessMode::None {
+        return Err(make_error_2146(activation, "Loader.load"));
+    }
 
     if loader_info.init_event_fired() {
         // FIXME: When calling load/loadBytes, then calling load/loadBytes again
@@ -84,18 +96,27 @@ pub fn load<'gc>(
     }
 
     // Unload the loader, in case something was already loaded.
-    loader_info.unload(activation);
+    loader_info.unload(activation.context);
 
     // This is a dummy MovieClip, which will get overwritten in `Loader`
+    let movie = &activation.context.root_swf;
     let content = MovieClip::new(
-        Arc::new(SwfMovie::empty(activation.context.swf.version())),
+        SwfMovie::new(
+            activation.gc(),
+            SwfMovieData::empty(movie.version(), Some(movie.url().into())),
+        ),
         activation.gc(),
     );
 
-    // Update the LoaderStream - we still have a fake SwfMovie, but we now have the real target clip.
+    // Update the LoaderStream - we still have a fake SwfMovieData, but we now have the real target clip.
     loader_info.set_loader_stream(
         LoaderStream::NotYetLoaded(
-            Arc::new(SwfMovie::empty(activation.context.swf.version())),
+            // TODO should we be reusing the SwfMovie allocated earlier for the
+            // dummy MC?
+            SwfMovie::new(
+                activation.gc(),
+                SwfMovieData::empty(movie.version(), Some(movie.url().into())),
+            ),
             Some(content.into()),
             false,
         ),
@@ -104,18 +125,20 @@ pub fn load<'gc>(
 
     let request = request_from_url_request(activation, url_request)?;
 
-    let url = request.url().to_string();
+    let loader_url = activation.caller_movie_or_root().url().to_string();
+
     let future = activation.context.load_manager.load_movie_into_clip(
-        activation.context.player.clone(),
+        activation.context.player_handle(),
         content.into(),
         request,
-        Some(url),
+        Some(loader_url),
         MovieLoaderVMData::Avm2 {
-            loader_info: *loader_info,
+            loader_info,
             context,
             default_domain: activation
                 .caller_domain()
                 .expect("Missing caller domain in Loader.load"),
+            load_bytes_info: None,
         },
     );
     activation.context.navigator.spawn_future(future);
@@ -227,13 +250,13 @@ pub fn request_from_url_request<'gc>(
 pub fn load_bytes<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     let arg0 = args.get_object(activation, 0, "data")?;
     let bytes = arg0.as_bytearray().unwrap().bytes().to_vec();
-    let context = args.try_get_object(activation, 1);
+    let context = args.try_get_object(1);
 
     let loader_info = this
         .get_slot(loader_slots::_CONTENT_LOADER_INFO)
@@ -254,11 +277,15 @@ pub fn load_bytes<'gc>(
     }
 
     // Unload the loader, in case something was already loaded.
-    loader_info.unload(activation);
+    loader_info.unload(activation.context);
 
     // This is a dummy MovieClip, which will get overwritten in `Loader`
+    let movie = &activation.context.root_swf;
     let content = MovieClip::new(
-        Arc::new(SwfMovie::empty(activation.context.swf.version())),
+        SwfMovie::new(
+            activation.gc(),
+            SwfMovieData::empty(movie.version(), Some(movie.url().into())),
+        ),
         activation.gc(),
     );
 
@@ -266,17 +293,25 @@ pub fn load_bytes<'gc>(
         .caller_domain()
         .expect("Missing caller domain in Loader.loadBytes");
 
+    let loader_url = activation.caller_movie_or_root().url().to_string();
+
+    let loader_sandbox_type = activation.caller_movie_or_root().sandbox_type();
+
     if let Err(e) = LoadManager::load_movie_into_clip_bytes(
         activation.context,
         content.into(),
         bytes,
+        loader_url,
         MovieLoaderVMData::Avm2 {
-            loader_info: *loader_info,
+            loader_info,
             context,
             default_domain,
+            load_bytes_info: Some(LoadBytesInfo {
+                loader_sandbox_type,
+            }),
         },
     ) {
-        return Err(Error::RustError(
+        return Err(Error::rust_error(
             format!("Error in Loader.loadBytes: {e:?}").into(),
         ));
     }
@@ -287,12 +322,9 @@ pub fn load_bytes<'gc>(
 pub fn unload<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
-
-    // TODO: Broadcast an "unload" event on the LoaderInfo
-    avm2_stub_method!(activation, "flash.display.Loader", "unload");
 
     let loader_info = this
         .get_slot(loader_slots::_CONTENT_LOADER_INFO)
@@ -301,7 +333,16 @@ pub fn unload<'gc>(
 
     let loader_info = loader_info.as_loader_info_object().unwrap();
 
-    loader_info.unload(activation);
+    loader_info.unload(activation.context);
 
     Ok(Value::Undefined)
+}
+
+pub fn unload_and_stop<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    this: Value<'gc>,
+    args: FunctionArgs<'_, 'gc>,
+) -> Result<Value<'gc>, Error<'gc>> {
+    avm2_stub_method!(activation, "flash.display.Loader", "unloadAndStop");
+    unload(activation, this, args)
 }

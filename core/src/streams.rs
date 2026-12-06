@@ -3,22 +3,20 @@
 use crate::avm1::{
     Activation as Avm1Activation, ActivationIdentifier as Avm1ActivationIdentifier,
     ExecutionReason as Avm1ExecutionReason, FlvValueAvm1Ext, Object as Avm1Object,
-    Value as Avm1Value,
 };
+use crate::avm2::object::NetStreamObject;
 use crate::avm2::{
     Activation as Avm2Activation, Avm2, Error as Avm2Error, EventObject as Avm2EventObject,
-    FlvValueAvm2Ext, Object as Avm2Object, Value as Avm2Value,
+    FlvValueAvm2Ext, FunctionArgs, Object as Avm2Object, Value as Avm2Value,
 };
 use crate::backend::audio::{
     DecodeError, SoundInstanceHandle, SoundStreamInfo, SoundStreamWrapping,
 };
 use crate::backend::navigator::Request;
-use crate::buffer::{Buffer, Slice, Substream, SubstreamError};
 use crate::context::UpdateContext;
 use crate::display_object::{MovieClip, TDisplayObject};
 use crate::loader::Error;
 use crate::string::AvmString;
-use crate::vminterface::AvmObject;
 use flv_rs::{
     AudioData as FlvAudioData, AudioDataType as FlvAudioDataType, Error as FlvError, FlvReader,
     FrameType as FlvFrameType, Header as FlvHeader, ScriptData as FlvScriptData,
@@ -27,11 +25,13 @@ use flv_rs::{
     VideoData as FlvVideoData, VideoPacket as FlvVideoPacket,
 };
 use gc_arena::barrier::unlock;
-use gc_arena::{Collect, Gc, Lock, Mutation};
+use gc_arena::{Collect, DynamicRoot, Gc, Lock, Mutation, Rootable};
+use ruffle_common::buffer::{Buffer, Slice, Substream, SubstreamError};
+use ruffle_common::duration::FloatDuration;
 use ruffle_macros::istr;
 use ruffle_render::bitmap::BitmapInfo;
-use ruffle_video::frame::EncodedFrame;
 use ruffle_video::VideoStreamHandle;
+use ruffle_video::frame::EncodedFrame;
 use std::cell::{Cell, RefCell};
 use std::cmp::max;
 use std::io::{Seek, SeekFrom};
@@ -127,12 +127,19 @@ impl<'gc> StreamManager<'gc> {
     /// support video framerates separate from the Stage frame rate.
     ///
     /// This does not borrow `&mut self` as we need the `UpdateContext`, too.
-    pub fn tick(context: &mut UpdateContext<'gc>, dt: f64) {
+    pub fn tick(context: &mut UpdateContext<'gc>, dt: FloatDuration) {
         let streams = context.stream_manager.active_streams.clone();
         for stream in streams {
             stream.tick(context, dt)
         }
     }
+}
+
+#[derive(Copy, Clone, Collect, Debug)]
+#[collect(no_drop)]
+enum NetStreamKind<'gc> {
+    Avm2(NetStreamObject<'gc>),
+    Avm1(Avm1Object<'gc>),
 }
 
 /// A stream representing download of some (audiovisual) data.
@@ -161,12 +168,25 @@ impl PartialEq for NetStream<'_> {
 
 impl Eq for NetStream<'_> {}
 
+#[derive(Clone)]
+pub struct NetStreamHandle(DynamicRoot<Rootable![NetStreamData<'_>]>);
+
+impl NetStreamHandle {
+    pub fn stash<'gc>(context: &UpdateContext<'gc>, this: NetStream<'gc>) -> Self {
+        Self(context.dynamic_root.stash(context.gc(), this.0))
+    }
+
+    pub fn fetch<'gc>(&self, context: &UpdateContext<'gc>) -> NetStream<'gc> {
+        NetStream(context.dynamic_root.fetch(&self.0))
+    }
+}
+
 /// The current type of the data in the stream buffer.
 #[derive(Clone, Debug)]
 pub enum NetStreamType {
     /// The stream is an FLV.
     Flv {
-        #[allow(dead_code)] // set but never read
+        #[expect(dead_code)] // set but never read
         header: FlvHeader,
 
         /// The currently playing video track's stream instance.
@@ -183,7 +203,7 @@ pub enum NetStreamType {
 
 #[derive(Clone, Debug, Collect)]
 #[collect(no_drop)]
-pub struct NetStreamData<'gc> {
+pub struct NetStreamSource {
     /// All data currently loaded in the stream.
     buffer: RefCell<Buffer>,
 
@@ -219,6 +239,20 @@ pub struct NetStreamData<'gc> {
     /// Seeks are only executed on the next stream tick.
     queued_seek_time: Cell<Option<f64>>,
 
+    /// The `Substream` associated with the currently playing audio track and
+    /// the expected playback format of that audio.
+    audio_stream: RefCell<Option<(Substream, SoundStreamInfo)>>,
+
+    /// The currently playing sound stream
+    sound_instance: Cell<Option<SoundInstanceHandle>>,
+}
+
+#[derive(Clone, Debug, Collect)]
+#[collect(no_drop)]
+pub struct NetStreamData<'gc> {
+    /// Stream source.
+    source: Lock<Gc<'gc, NetStreamSource>>,
+
     /// The number of seconds of video data that should be buffered. This is
     /// currently unsupported and changing it has no effect.
     buffer_time: Cell<f64>,
@@ -230,20 +264,13 @@ pub struct NetStreamData<'gc> {
     last_decoded_bitmap: RefCell<Option<BitmapInfo>>,
 
     /// The AVM side of this stream.
-    avm_object: Lock<Option<AvmObject<'gc>>>,
+    avm_object: Lock<Option<NetStreamKind<'gc>>>,
 
     /// The AVM2 client object, which corresponds to `NetStream.client`.
     avm2_client: Lock<Option<Avm2Object<'gc>>>,
 
     /// The URL of the requested FLV if one exists.
     url: RefCell<Option<String>>,
-
-    /// The `Substream` associated with the currently playing audio track and
-    /// the expected playback format of that audio.
-    audio_stream: RefCell<Option<(Substream, SoundStreamInfo)>>,
-
-    /// The currently playing sound stream
-    sound_instance: Cell<Option<SoundInstanceHandle>>,
 
     /// The MovieClip this `NetStream` is attached to.
     attached_to: Lock<Option<MovieClip<'gc>>>,
@@ -252,31 +279,54 @@ pub struct NetStreamData<'gc> {
     playing: Cell<bool>,
 }
 
+impl Default for NetStreamSource {
+    fn default() -> Self {
+        Self {
+            buffer: RefCell::new(Buffer::new()),
+            offset: Cell::new(0),
+            expected_length: Cell::new(Some(0)),
+            preload_offset: Cell::new(0),
+            stream_type: RefCell::new(None),
+            stream_time: Cell::new(0.0),
+            queued_seek_time: Cell::new(None),
+            audio_stream: RefCell::new(None),
+            sound_instance: Cell::new(None),
+        }
+    }
+}
+
 impl<'gc> NetStream<'gc> {
-    pub fn new(gc_context: &Mutation<'gc>, avm_object: Option<AvmObject<'gc>>) -> Self {
+    /// Create a `NetStream` for use in AVM1.
+    pub fn new_avm1(gc_context: &Mutation<'gc>, avm_object: Avm1Object<'gc>) -> Self {
+        Self::new(gc_context, Some(NetStreamKind::Avm1(avm_object)))
+    }
+
+    /// Create a `NetStream` for use in AVM2. The caller is expected to initialize
+    /// the AVM side of the `NetStream` later, by using `set_avm2_object`.
+    pub fn new_avm2(gc_context: &Mutation<'gc>) -> Self {
+        Self::new(gc_context, None)
+    }
+
+    fn new(gc_context: &Mutation<'gc>, avm_object: Option<NetStreamKind<'gc>>) -> Self {
         // IMPORTANT: When adding new fields consider if they need to be
-        // initialized in `reset_buffer` as well.
+        //     added here or to NetStreamSource.
         Self(Gc::new(
             gc_context,
             NetStreamData {
-                buffer: RefCell::new(Buffer::new()),
-                offset: Cell::new(0),
-                preload_offset: Cell::new(0),
-                stream_type: RefCell::new(None),
-                stream_time: Cell::new(0.0),
-                queued_seek_time: Cell::new(None),
+                source: Lock::new(Gc::new(gc_context, Default::default())),
                 buffer_time: Cell::new(0.1),
                 last_decoded_bitmap: RefCell::new(None),
                 avm_object: Lock::new(avm_object),
                 avm2_client: Lock::new(None),
                 url: RefCell::new(None),
-                audio_stream: RefCell::new(None),
-                sound_instance: Cell::new(None),
                 attached_to: Lock::new(None),
                 playing: Cell::new(false),
-                expected_length: Cell::new(Some(0)),
             },
         ))
+    }
+
+    fn source(self) -> Gc<'gc, NetStreamSource> {
+        self.0.source.get()
     }
 
     pub fn set_client(self, gc_context: &Mutation<'gc>, new_client: Avm2Object<'gc>) {
@@ -287,8 +337,9 @@ impl<'gc> NetStream<'gc> {
         self.0.avm2_client.get()
     }
 
-    pub fn set_avm_object(self, gc_context: &Mutation<'gc>, avm_object: AvmObject<'gc>) {
-        unlock!(Gc::write(gc_context, self.0), NetStreamData, avm_object).set(Some(avm_object));
+    pub fn set_avm2_object(self, gc_context: &Mutation<'gc>, object: NetStreamObject<'gc>) {
+        let write = Gc::write(gc_context, self.0);
+        unlock!(write, NetStreamData, avm_object).set(Some(NetStreamKind::Avm2(object)));
     }
 
     fn set_attached_to(self, gc_context: &Mutation<'gc>, attached_to: Option<MovieClip<'gc>>) {
@@ -303,8 +354,8 @@ impl<'gc> NetStream<'gc> {
     ///
     /// Externally visible AVM state must not be reinitialized here - i.e. the
     /// AS3 `client` doesn't go away because you played a new video file.
-    pub fn reset_buffer(self, context: &mut UpdateContext<'gc>) {
-        if let Some(instance) = self.0.sound_instance.get() {
+    fn reset_buffer(self, context: &mut UpdateContext<'gc>) {
+        if let Some(instance) = self.source().sound_instance.get() {
             // We stop the sound twice because sounds may have either been
             // played through the audio manager or through the backend directly
             // depending on the attachment state at the time of first audio
@@ -313,20 +364,14 @@ impl<'gc> NetStream<'gc> {
             context.audio_manager.stop_sound(context.audio, instance);
         }
 
-        self.0.buffer.replace(Buffer::new());
-        self.0.offset.set(0);
-        self.0.preload_offset.set(0);
-        self.0.stream_type.replace(None);
-        self.0.stream_time.set(0.0);
-        self.0.queued_seek_time.set(None);
-        self.0.audio_stream.replace(None);
-        self.0.sound_instance.set(None);
-        self.0.expected_length.set(Some(0));
+        unlock!(Gc::write(context.gc(), self.0), NetStreamData, source)
+            .set(Gc::new(context.gc(), Default::default()));
     }
 
     /// Set the total number of bytes expected to be downloaded.
     pub fn set_expected_length(self, expected: usize) {
-        let mut buffer = self.0.buffer.borrow_mut();
+        let source = self.source();
+        let mut buffer = source.buffer.borrow_mut();
         let len = buffer.len();
 
         // The subtract is to avoid reserving space for already-downloaded data.
@@ -334,7 +379,7 @@ impl<'gc> NetStream<'gc> {
             buffer.reserve(expected - len);
         }
 
-        self.0.expected_length.set(Some(expected));
+        source.expected_length.set(Some(expected));
     }
 
     /// Append data to the `NetStream`'s current internal buffer.
@@ -347,21 +392,21 @@ impl<'gc> NetStream<'gc> {
     /// that all data is appended in the correct order and that data from
     /// separate streams is not mixed together.
     pub fn load_buffer(self, context: &mut UpdateContext<'gc>, data: &mut Vec<u8>) {
-        self.0.buffer.borrow_mut().append(data);
+        self.source().buffer.borrow_mut().append(data);
 
         StreamManager::activate(context, self);
 
         // NOTE: The onMetaData event triggers before this event in Flash due to its streaming behavior.
         self.trigger_status_event(
             context,
-            vec![("code", "NetStream.Buffer.Full"), ("level", "status")],
+            [("code", "NetStream.Buffer.Full"), ("level", "status")],
         );
     }
 
     /// Indicate that the buffer has finished loading and that no further data
     /// is expected to be downloaded to it.
     pub fn finish_buffer(self) {
-        self.0.expected_length.set(None);
+        self.source().expected_length.set(None);
     }
 
     pub fn report_error(self, _error: Error) {
@@ -369,16 +414,17 @@ impl<'gc> NetStream<'gc> {
     }
 
     pub fn bytes_loaded(self) -> usize {
-        self.0.buffer.borrow().len()
+        self.source().buffer.borrow().len()
     }
 
     pub fn bytes_total(self) -> usize {
-        let buflen = self.0.buffer.borrow().len();
-        std::cmp::max(self.0.expected_length.get().unwrap_or(buflen), buflen)
+        let source = self.source();
+        let buflen = source.buffer.borrow().len();
+        std::cmp::max(source.expected_length.get().unwrap_or(buflen), buflen)
     }
 
     pub fn time(self) -> f64 {
-        self.0.stream_time.get()
+        self.source().stream_time.get()
     }
 
     pub fn buffer_time(self) -> f64 {
@@ -393,15 +439,15 @@ impl<'gc> NetStream<'gc> {
     ///
     /// `offset` is in milliseconds.
     pub fn seek(self, context: &mut UpdateContext<'gc>, offset: f64, notify: bool) {
-        self.0.queued_seek_time.set(Some(offset));
+        self.source().queued_seek_time.set(Some(offset));
         StreamManager::activate(context, self);
 
         if notify {
             let trigger = format!("Start Seeking {}", offset as u64);
             self.trigger_status_event(
                 context,
-                vec![
-                    ("description", &trigger),
+                [
+                    ("description", trigger.as_str()),
                     ("level", "status"),
                     ("code", "NetStream.SeekStart.Notify"),
                 ],
@@ -428,35 +474,37 @@ impl<'gc> NetStream<'gc> {
     pub fn execute_seek(self, context: &mut UpdateContext<'gc>, offset: f64) {
         self.trigger_status_event(
             context,
-            vec![("code", "NetStream.Seek.Notify"), ("level", "status")],
+            [("code", "NetStream.Seek.Notify"), ("level", "status")],
         );
 
+        let source = self.source();
+
         // Ensure the container stream type is known before continuing.
-        if self.0.stream_type.borrow().is_none() && !self.sniff_stream_type(context) {
+        if source.stream_type.borrow().is_none() && !self.sniff_stream_type(context) {
             return;
         }
 
-        if self.0.stream_time.get() == offset {
+        if source.stream_time.get() == offset {
             //Don't do anything for no-op seeks.
             return;
         }
 
-        if let Some(sound) = self.0.sound_instance.get() {
+        if let Some(sound) = source.sound_instance.get() {
             context.stop_sound(sound);
             context.audio.stop_sound(sound);
 
-            self.0.sound_instance.set(None);
-            self.0.audio_stream.replace(None);
+            source.sound_instance.set(None);
+            source.audio_stream.replace(None);
         }
 
         if matches!(
-            &*self.0.stream_type.borrow(),
+            &*source.stream_type.borrow(),
             Some(NetStreamType::Flv { .. })
         ) {
-            let slice = self.0.buffer.borrow().to_full_slice();
+            let slice = source.buffer.borrow().to_full_slice();
             let buffer = slice.data();
-            let mut reader = FlvReader::from_parts(&buffer, self.0.offset.get());
-            let skipping_back = self.0.stream_time.get() > offset;
+            let mut reader = FlvReader::from_parts(&buffer, source.offset.get());
+            let skipping_back = source.stream_time.get() > offset;
 
             loop {
                 if skipping_back {
@@ -496,7 +544,7 @@ impl<'gc> NetStream<'gc> {
 
                 let tag = tag.unwrap();
                 let stream_time = tag.timestamp as f64;
-                self.0.stream_time.set(stream_time);
+                source.stream_time.set(stream_time);
 
                 if skipping_back && stream_time > offset || !skipping_back && stream_time < offset {
                     continue;
@@ -522,13 +570,13 @@ impl<'gc> NetStream<'gc> {
             let offset = reader
                 .stream_position()
                 .expect("FLV reader stream position") as usize;
-            self.0.offset.set(offset);
+            source.offset.set(offset);
         }
 
-        if let Some(AvmObject::Avm2(_)) = self.0.avm_object.get() {
+        if let Some(NetStreamKind::Avm2(_)) = self.0.avm_object.get() {
             self.trigger_status_event(
                 context,
-                vec![
+                [
                     ("description", "Seek Complete -1"),
                     ("level", "status"),
                     ("code", "NetStream.Seek.Complete"),
@@ -544,18 +592,18 @@ impl<'gc> NetStream<'gc> {
     /// available in the buffer.
     pub fn play(self, context: &mut UpdateContext<'gc>, name: Option<AvmString<'gc>>) {
         if let Some(name) = name {
-            let request = if let Ok(stream_url) =
-                Url::parse(context.swf.url()).and_then(|url| url.join(name.to_string().as_str()))
+            let request = if let Ok(stream_url) = Url::parse(context.root_swf.url())
+                .and_then(|url| url.join(name.to_string().as_str()))
             {
                 Request::get(stream_url.to_string())
             } else {
                 Request::get(name.to_string())
             };
             self.0.url.replace(Some(request.url().to_string()));
-            self.0.preload_offset.set(0);
-            let future = context
-                .load_manager
-                .load_netstream(context.player.clone(), self, request);
+            self.source().preload_offset.set(0);
+            self.reset_buffer(context);
+
+            let future = crate::loader::load_netstream(context, self, request);
 
             context.navigator.spawn_future(future);
         }
@@ -565,7 +613,7 @@ impl<'gc> NetStream<'gc> {
 
         self.trigger_status_event(
             context,
-            vec![("code", "NetStream.Play.Start"), ("level", "status")],
+            [("code", "NetStream.Play.Start"), ("level", "status")],
         );
     }
 
@@ -578,7 +626,7 @@ impl<'gc> NetStream<'gc> {
         if notify {
             self.trigger_status_event(
                 context,
-                vec![
+                [
                     ("description", "Pausing"),
                     ("level", "status"),
                     ("code", "NetStream.Pause.Notify"),
@@ -604,29 +652,32 @@ impl<'gc> NetStream<'gc> {
 
     /// Indicates that this `NetStream`'s audio was detached from a `MovieClip` (AVM1)
     pub fn was_detached(self, context: &mut UpdateContext<'gc>) {
-        if let Some(sound_instance) = self.0.sound_instance.get() {
+        let source = self.source();
+        if let Some(sound_instance) = source.sound_instance.get() {
             context
                 .audio_manager
                 .stop_sound(context.audio, sound_instance);
         }
 
-        self.0.audio_stream.replace(None);
+        source.audio_stream.replace(None);
         self.set_attached_to(context.gc(), None);
     }
 
     /// Indicates that this `NetStream`'s audio was attached to a `MovieClip` (AVM1)
     pub fn was_attached(self, context: &mut UpdateContext<'gc>, clip: MovieClip<'gc>) {
+        let source = self.source();
+
         // A `NetStream` cannot be attached to two `MovieClip`s at once.
         // Stop the old sound; the new one will stream at the next tag read.
         // TODO: Change this to have `audio_manager` just switch the sound
         // transforms around
-        if let Some(sound_instance) = self.0.sound_instance.get() {
+        if let Some(sound_instance) = source.sound_instance.get() {
             context
                 .audio_manager
                 .stop_sound(context.audio, sound_instance);
         }
 
-        self.0.audio_stream.replace(None);
+        source.audio_stream.replace(None);
         self.set_attached_to(context.gc(), Some(clip));
     }
 
@@ -639,31 +690,17 @@ impl<'gc> NetStream<'gc> {
         slice: &Slice,
         audio_data: FlvAudioData<'_>,
     ) -> Result<(), NetstreamError> {
+        let is_aac_sequence_header =
+            matches!(audio_data.data, FlvAudioDataType::AacSequenceHeader(_));
         let data = match audio_data.data {
             FlvAudioDataType::Raw(data)
             | FlvAudioDataType::AacSequenceHeader(data)
             | FlvAudioDataType::AacRaw(data) => slice.to_subslice(data),
         };
-        let audio_stream = &mut *self.0.audio_stream.borrow_mut();
-        let substream = match audio_stream {
-            Some((substream, _sound_stream_info)) => {
-                if substream
-                    .last_chunk()
-                    .map(|lc| lc.end() > data.start())
-                    .unwrap_or(false)
-                {
-                    // Reject repeats of existing tags.
-                    // We need to do this because of lookahead - we will
-                    // encounter the same audio tag multiple times as we buffer
-                    // a few ahead for the audio backend.
-                    // This assumes that tags are processed in-order - which
-                    // should always be the case. Seeks should cancel the audio
-                    // stream before processing new tags.
-                    return Ok(());
-                }
-
-                substream
-            }
+        let source = self.source();
+        let audio_stream = &mut *source.audio_stream.borrow_mut();
+        let (substream, sound_stream_info) = match audio_stream {
+            Some(audio_stream) => audio_stream,
             audio_stream => {
                 // None
                 let substream = Substream::new(slice.buffer().clone());
@@ -678,15 +715,17 @@ impl<'gc> NetStream<'gc> {
                         FlvSoundFormat::Nellymoser16kHz => AudioCompression::Nellymoser16Khz,
                         FlvSoundFormat::Nellymoser8kHz => AudioCompression::Nellymoser8Khz,
                         FlvSoundFormat::Nellymoser => AudioCompression::Nellymoser,
-                        FlvSoundFormat::G711ALawPCM => return Err(NetstreamError::UnknownCodec),
-                        FlvSoundFormat::G711MuLawPCM => return Err(NetstreamError::UnknownCodec),
+                        FlvSoundFormat::G711ALawPCM => AudioCompression::G711ALawPCM,
+                        FlvSoundFormat::G711MuLawPCM => AudioCompression::G711MuLawPCM,
                         FlvSoundFormat::Aac => AudioCompression::Aac,
                         FlvSoundFormat::Speex => AudioCompression::Speex,
                         FlvSoundFormat::MP38kHz => AudioCompression::Mp3,
                         FlvSoundFormat::DeviceSpecific => return Err(NetstreamError::UnknownCodec),
                     },
                     sample_rate: match (audio_data.format, audio_data.rate) {
-                        (FlvSoundFormat::MP38kHz, _) => 8_000,
+                        (FlvSoundFormat::G711ALawPCM, _)
+                        | (FlvSoundFormat::G711MuLawPCM, _)
+                        | (FlvSoundFormat::MP38kHz, _) => 8_000,
                         (_, FlvSoundRate::R5_500) => 5_500,
                         (_, FlvSoundRate::R11_000) => 11_000,
                         (_, FlvSoundRate::R22_000) => 22_000,
@@ -707,13 +746,42 @@ impl<'gc> NetStream<'gc> {
                     stream_format: swf_format,
                     num_samples_per_block: 0,
                     latency_seek: 0,
+                    extra_data: None,
                 };
 
-                *audio_stream = Some((substream, sound_stream_head));
-
-                &mut audio_stream.as_mut().unwrap().0
+                audio_stream.insert((substream, sound_stream_head))
             }
         };
+
+        // An AAC sequence header carries the decoder configuration
+        // (`AudioSpecificConfig`), not playable audio. We demux it out-of-band
+        // into the stream info instead of appending it to the audio substream,
+        // so the decoder only ever sees raw AAC access units and never has to
+        // deal with FLV's packet framing.
+        //
+        // The decoder reads this config once, when it's constructed. A re-sent
+        // header just refreshes the field (a no-op for the identical configs FLV
+        // actually uses); a genuine mid-stream config *change* is not supported,
+        // but doesn't occur in practice.
+        if is_aac_sequence_header {
+            sound_stream_info.extra_data = Some((*data.data()).into());
+            return Ok(());
+        }
+
+        if substream
+            .last_chunk()
+            .map(|lc| lc.end() > data.start())
+            .unwrap_or(false)
+        {
+            // Reject repeats of existing tags.
+            // We need to do this because of lookahead - we will
+            // encounter the same audio tag multiple times as we buffer
+            // a few ahead for the audio backend.
+            // This assumes that tags are processed in-order - which
+            // should always be the case. Seeks should cancel the audio
+            // stream before processing new tags.
+            return Ok(());
+        }
 
         Ok(substream.append(data)?)
     }
@@ -738,9 +806,10 @@ impl<'gc> NetStream<'gc> {
     /// Intended to be called at the start of tag processing, before any new
     /// audio data has been streamed.
     fn cleanup_sound_stream(self, context: &mut UpdateContext<'gc>) {
-        if !Self::sound_currently_playing(context, self.0.sound_instance.get()) {
-            self.0.audio_stream.replace(None);
-            self.0.sound_instance.set(None);
+        let source = self.source();
+        if !Self::sound_currently_playing(context, source.sound_instance.get()) {
+            source.audio_stream.replace(None);
+            source.sound_instance.set(None);
         }
     }
 
@@ -751,22 +820,23 @@ impl<'gc> NetStream<'gc> {
     /// should occur only after a minimum number of tags have been processed to
     /// avoid audio underruns.
     fn commit_sound_stream(self, context: &mut UpdateContext<'gc>) -> Result<(), NetstreamError> {
-        if !Self::sound_currently_playing(context, self.0.sound_instance.get()) {
-            if let Some((substream, sound_stream_head)) = &mut *self.0.audio_stream.borrow_mut() {
-                let sound_instance = if let Some(mc) = self.0.attached_to.get() {
-                    context.audio_manager.start_substream(
-                        context.audio,
-                        substream.clone(),
-                        mc,
-                        sound_stream_head,
-                    )?
-                } else {
-                    context
-                        .audio
-                        .start_substream(substream.clone(), sound_stream_head)?
-                };
-                self.0.sound_instance.set(Some(sound_instance));
-            }
+        let source = self.source();
+        if !Self::sound_currently_playing(context, source.sound_instance.get())
+            && let Some((substream, sound_stream_head)) = &mut *source.audio_stream.borrow_mut()
+        {
+            let sound_instance = if let Some(mc) = self.0.attached_to.get() {
+                context.audio_manager.start_substream(
+                    context.audio,
+                    substream.clone(),
+                    mc,
+                    sound_stream_head,
+                )?
+            } else {
+                context
+                    .audio
+                    .start_substream(substream.clone(), sound_stream_head)?
+            };
+            source.sound_instance.set(Some(sound_instance));
         }
 
         Ok(())
@@ -779,24 +849,25 @@ impl<'gc> NetStream<'gc> {
     /// data is of an unrecognized format. This should be used as a signal to
     /// stop stream processing until new data has been retrieved.
     pub fn sniff_stream_type(self, context: &mut UpdateContext<'gc>) -> bool {
-        let slice = self.0.buffer.borrow().to_full_slice();
+        let source = self.source();
+        let slice = source.buffer.borrow().to_full_slice();
         let buffer = slice.data();
 
         // A nonzero preload offset indicates that we tried and failed to
         // sniff the container format, so in that case do not process the
         // stream anymore.
-        if self.0.preload_offset.get() > 0 {
+        if source.preload_offset.get() > 0 {
             return false;
         }
 
         match buffer.get(0..3) {
             Some([0x46, 0x4C, 0x56]) => {
-                let mut reader = FlvReader::from_parts(&buffer, self.0.offset.get());
+                let mut reader = FlvReader::from_parts(&buffer, source.offset.get());
                 match FlvHeader::parse(&mut reader) {
                     Ok(header) => {
-                        self.0.offset.set(reader.into_parts().1);
-                        self.0.preload_offset.set(self.0.offset.get());
-                        self.0.stream_type.replace(Some(NetStreamType::Flv {
+                        source.offset.set(reader.into_parts().1);
+                        source.preload_offset.set(source.offset.get());
+                        source.stream_type.replace(Some(NetStreamType::Flv {
                             header,
                             video_stream: None,
                             frame_id: 0,
@@ -807,7 +878,7 @@ impl<'gc> NetStream<'gc> {
                     Err(e) => {
                         //TODO: Fire an error event to AS & stop playing too
                         tracing::error!("FLV header parsing failed: {}", e);
-                        self.0.preload_offset.set(3);
+                        source.preload_offset.set(3);
                         false
                     }
                 }
@@ -816,7 +887,7 @@ impl<'gc> NetStream<'gc> {
                 //Unrecognized signature
                 //TODO: Fire an error event to AS & stop playing too
                 tracing::error!("Unrecognized file signature: {:?}", magic);
-                self.0.preload_offset.set(3);
+                source.preload_offset.set(3);
                 if let Some(url) = &*self.0.url.borrow() {
                     if url.is_empty() {
                         return false;
@@ -854,7 +925,8 @@ impl<'gc> NetStream<'gc> {
         video_data: FlvVideoData<'_>,
         tag_needs_preloading: bool,
     ) {
-        let (video_handle, frame_id) = match *self.0.stream_type.borrow() {
+        let source = self.source();
+        let (video_handle, frame_id) = match *source.stream_type.borrow() {
             Some(NetStreamType::Flv {
                 video_stream,
                 frame_id,
@@ -866,11 +938,11 @@ impl<'gc> NetStream<'gc> {
         let buffer = slice.data();
 
         match (video_handle, codec, video_data.data) {
-            (maybe_video_handle, Some(codec), FlvVideoPacket::Data(mut data))
-            | (
+            (
                 maybe_video_handle,
                 Some(codec),
-                FlvVideoPacket::Vp6Data {
+                FlvVideoPacket::Data(mut data)
+                | FlvVideoPacket::Vp6Data {
                     hadjust: _,
                     vadjust: _,
                     mut data,
@@ -889,7 +961,7 @@ impl<'gc> NetStream<'gc> {
                             VideoDeblocking::UseVideoPacketValue,
                         ) {
                             Ok(new_handle) => {
-                                match &mut *self.0.stream_type.borrow_mut() {
+                                match &mut *source.stream_type.borrow_mut() {
                                     Some(NetStreamType::Flv { video_stream, .. }) => {
                                         *video_stream = Some(new_handle)
                                     }
@@ -950,7 +1022,7 @@ impl<'gc> NetStream<'gc> {
                     Ok(bitmap_info) => {
                         self.0.last_decoded_bitmap.replace(Some(bitmap_info));
                         if let Some(mc) = self.0.attached_to.get() {
-                            mc.invalidate_cached_bitmap(context.gc());
+                            mc.invalidate_cached_bitmap();
                             *context.needs_render = true;
                         }
                     }
@@ -995,7 +1067,7 @@ impl<'gc> NetStream<'gc> {
                     Ok(bitmap_info) => {
                         self.0.last_decoded_bitmap.replace(Some(bitmap_info));
                         if let Some(mc) = self.0.attached_to.get() {
-                            mc.invalidate_cached_bitmap(context.gc());
+                            mc.invalidate_cached_bitmap();
                             *context.needs_render = true;
                         }
                     }
@@ -1018,10 +1090,8 @@ impl<'gc> NetStream<'gc> {
             }
         }
 
-        match &mut *self.0.stream_type.borrow_mut() {
-            Some(NetStreamType::Flv {
-                ref mut frame_id, ..
-            }) => *frame_id += 1,
+        match &mut *source.stream_type.borrow_mut() {
+            Some(NetStreamType::Flv { frame_id, .. }) => *frame_id += 1,
             _ => unreachable!(),
         };
     }
@@ -1039,7 +1109,8 @@ impl<'gc> NetStream<'gc> {
         script_data: FlvScriptData<'_>,
         tag_needs_preloading: bool,
     ) {
-        let has_stream_already = match &*self.0.stream_type.borrow() {
+        let source = self.source();
+        let has_stream_already = match &*source.stream_type.borrow() {
             Some(NetStreamType::Flv { video_stream, .. }) => video_stream.is_some(),
             _ => unreachable!(),
         };
@@ -1078,45 +1149,45 @@ impl<'gc> NetStream<'gc> {
             // Any errors while trying to lookup or call AVM2 properties are silently swallowed.
         }
 
-        if tag_needs_preloading {
-            if let (
+        if tag_needs_preloading
+            && let (
                 Some(width),
                 Some(height),
                 Some(video_codec_id),
                 Some(frame_rate),
                 Some(duration),
             ) = (width, height, video_codec_id, frame_rate, duration)
-            {
-                let num_frames = frame_rate * duration;
-                if let Some(video_codec) = VideoCodec::from_u8(video_codec_id as u8) {
-                    match context.video.register_video_stream(
-                        num_frames as u32,
-                        (width as u16, height as u16),
-                        video_codec,
-                        VideoDeblocking::UseVideoPacketValue,
-                    ) {
-                        Ok(stream_handle) => match &mut *self.0.stream_type.borrow_mut() {
-                            Some(NetStreamType::Flv { video_stream, .. }) => {
-                                *video_stream = Some(stream_handle)
-                            }
-                            _ => unreachable!(),
-                        },
-                        Err(e) => {
-                            tracing::error!("Got error when registering FLV video stream: {}", e)
+        {
+            let num_frames = frame_rate * duration;
+            if let Some(video_codec) = VideoCodec::from_u8(video_codec_id as u8) {
+                match context.video.register_video_stream(
+                    num_frames as u32,
+                    (width as u16, height as u16),
+                    video_codec,
+                    VideoDeblocking::UseVideoPacketValue,
+                ) {
+                    Ok(stream_handle) => match &mut *source.stream_type.borrow_mut() {
+                        Some(NetStreamType::Flv { video_stream, .. }) => {
+                            *video_stream = Some(stream_handle)
                         }
+                        _ => unreachable!(),
+                    },
+                    Err(e) => {
+                        tracing::error!("Got error when registering FLV video stream: {}", e)
                     }
-                } else {
-                    tracing::error!("FLV video stream has invalid codec ID {}", video_codec_id);
                 }
+            } else {
+                tracing::error!("FLV video stream has invalid codec ID {}", video_codec_id);
             }
         }
     }
 
     /// Process stream data.
     ///
-    /// `dt` is in milliseconds.
-    pub fn tick(self, context: &mut UpdateContext<'gc>, dt: f64) {
-        let seek_offset = self.0.queued_seek_time.take();
+    /// `dt` is the elapsed time since the last tick.
+    pub fn tick(self, context: &mut UpdateContext<'gc>, dt: FloatDuration) {
+        let source = self.source();
+        let seek_offset = source.queued_seek_time.take();
         if let Some(offset) = seek_offset {
             self.execute_seek(context, offset);
         }
@@ -1128,15 +1199,15 @@ impl<'gc> NetStream<'gc> {
         }
 
         // Ensure the container stream type is known before continuing.
-        if self.0.stream_type.borrow().is_none() && !self.sniff_stream_type(context) {
+        if source.stream_type.borrow().is_none() && !self.sniff_stream_type(context) {
             return;
         }
 
         self.cleanup_sound_stream(context);
-        let slice = self.0.buffer.borrow().to_full_slice();
+        let slice = source.buffer.borrow().to_full_slice();
         let buffer = slice.data();
 
-        let max_time = self.0.stream_time.get() + dt;
+        let max_time = source.stream_time.get() + dt.as_millis();
         let mut buffer_underrun = false;
         let mut error = false;
         let mut max_lookahead_audio_tags = 5;
@@ -1144,10 +1215,10 @@ impl<'gc> NetStream<'gc> {
 
         // At this point we should know our stream type.
         if matches!(
-            &*self.0.stream_type.borrow(),
+            &*source.stream_type.borrow(),
             Some(NetStreamType::Flv { .. })
         ) {
-            let mut reader = FlvReader::from_parts(&buffer, self.0.offset.get());
+            let mut reader = FlvReader::from_parts(&buffer, source.offset.get());
 
             loop {
                 let tag = FlvTag::parse(&mut reader);
@@ -1175,7 +1246,7 @@ impl<'gc> NetStream<'gc> {
 
                 let tag_needs_preloading = reader.stream_position().expect("valid position")
                     as usize
-                    >= self.0.preload_offset.get();
+                    >= source.preload_offset.get();
 
                 match tag.data {
                     FlvTagData::Audio(audio_data) => {
@@ -1205,42 +1276,45 @@ impl<'gc> NetStream<'gc> {
                         .stream_position()
                         .expect("FLV reader stream position")
                         as usize;
-                    self.0.offset.set(offset);
-                    self.0
+                    source.offset.set(offset);
+                    source
                         .preload_offset
-                        .set(max(self.0.offset.get(), self.0.preload_offset.get()));
+                        .set(max(source.offset.get(), source.preload_offset.get()));
                 }
             }
         }
 
-        self.0.stream_time.set(max_time);
+        source.stream_time.set(max_time);
         if let Err(e) = self.commit_sound_stream(context) {
             //TODO: Fire an error event at AS.
             tracing::error!("Error committing sound stream: {}", e);
         }
 
         if buffer_underrun {
-            let is_end_of_video = self.0.expected_length.get().is_none();
+            let is_end_of_video = source.expected_length.get().is_none();
 
             self.trigger_status_event(
                 context,
-                vec![("code", "NetStream.Buffer.Flush"), ("level", "status")],
+                [("code", "NetStream.Buffer.Flush"), ("level", "status")],
             );
 
             if is_end_of_video {
                 self.trigger_status_event(
                     context,
-                    vec![("code", "NetStream.Play.Stop"), ("level", "status")],
+                    [("code", "NetStream.Play.Stop"), ("level", "status")],
                 );
             }
 
-            self.trigger_status_event(
-                context,
-                vec![("code", "NetStream.Buffer.Empty"), ("level", "status")],
-            );
+            // Check if AVM code in the event handler invoked stream.play() and replaced the source.
+            if Gc::ptr_eq(source, self.source()) {
+                self.trigger_status_event(
+                    context,
+                    [("code", "NetStream.Buffer.Empty"), ("level", "status")],
+                );
 
-            if is_end_of_video {
-                self.pause(context, false);
+                if is_end_of_video {
+                    self.pause(context, false);
+                }
             }
         }
 
@@ -1255,17 +1329,21 @@ impl<'gc> NetStream<'gc> {
     }
 
     /// Trigger a status event on the stream.
-    pub fn trigger_status_event(self, context: &mut UpdateContext<'gc>, values: Vec<(&str, &str)>) {
+    pub fn trigger_status_event<'a>(
+        self,
+        context: &mut UpdateContext<'gc>,
+        values: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) {
         let object = self.0.avm_object.get();
         match object {
-            Some(AvmObject::Avm1(object)) => {
+            Some(NetStreamKind::Avm1(object)) => {
                 let root = context.stage.root_clip().expect("root");
-                let object_proto = context.avm1.prototypes().object;
                 let mut activation = Avm1Activation::from_nothing(
                     context,
                     Avm1ActivationIdentifier::root("[NetStream Status Event]"),
                     root,
                 );
+                let object_proto = activation.prototypes().object;
                 let info_object = Avm1Object::new(&activation.context.strings, Some(object_proto));
 
                 for (key, value) in values {
@@ -1273,7 +1351,7 @@ impl<'gc> NetStream<'gc> {
                     let value = AvmString::new_utf8(activation.gc(), value);
 
                     info_object
-                        .set(key, Avm1Value::String(value), &mut activation)
+                        .set(key, value, &mut activation)
                         .expect("valid set");
                 }
 
@@ -1289,11 +1367,11 @@ impl<'gc> NetStream<'gc> {
                     );
                 }
             }
-            Some(AvmObject::Avm2(object)) => {
+            Some(NetStreamKind::Avm2(object)) => {
                 let domain = context.avm2.stage_domain();
                 let mut activation = Avm2Activation::from_domain(context, domain);
                 let net_status_event = Avm2EventObject::net_status_event(&mut activation, values);
-                Avm2::dispatch_event(activation.context, net_status_event, object);
+                Avm2::dispatch_event(activation.context, net_status_event, object.into());
             }
             None => {}
         }
@@ -1301,19 +1379,20 @@ impl<'gc> NetStream<'gc> {
 
     fn handle_script_data(
         self,
-        avm_object: Option<AvmObject<'gc>>,
+        avm_object: Option<NetStreamKind<'gc>>,
         context: &mut UpdateContext<'gc>,
         variable_name: &[u8],
         variable_data: FlvValue,
     ) -> Result<(), Avm2Error<'gc>> {
         match avm_object {
-            Some(AvmObject::Avm1(object)) => {
+            Some(NetStreamKind::Avm1(object)) => {
                 let avm_string_name = AvmString::new_utf8_bytes(context.gc(), variable_name);
+                let activation_name = format!("[FLV {avm_string_name}]");
 
                 let root = context.stage.root_clip().expect("root");
                 let mut activation = Avm1Activation::from_nothing(
                     context,
-                    Avm1ActivationIdentifier::root(format!("[FLV {}]", avm_string_name)),
+                    Avm1ActivationIdentifier::root(&activation_name),
                     root,
                 );
 
@@ -1332,17 +1411,18 @@ impl<'gc> NetStream<'gc> {
                     );
                 }
             }
-            Some(AvmObject::Avm2(_object)) => {
+            Some(NetStreamKind::Avm2(_)) => {
                 let mut activation = Avm2Activation::from_nothing(context);
                 let client_object = self
                     .client()
                     .expect("Client should be initialized if script data is being accessed");
 
-                let data_object = variable_data.to_avm2_value(&mut activation);
+                let data_object = variable_data.to_avm2_value(activation.context);
+                let args = &[data_object];
 
                 Avm2Value::from(client_object).call_public_property(
                     AvmString::new_utf8_bytes(activation.gc(), variable_name),
-                    &[data_object],
+                    FunctionArgs::from_slice(args),
                     &mut activation,
                 )?;
             }

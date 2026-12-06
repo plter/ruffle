@@ -264,6 +264,66 @@ export enum NetworkingAccessMode {
 }
 
 /**
+ * The behavior of scrolling the web page.
+ */
+export enum ScrollingBehavior {
+    /**
+     * Always scroll the page.
+     */
+    Always = "always",
+
+    /**
+     * Never scroll the page.
+     */
+    Never = "never",
+
+    /**
+     * Scroll the page only when the Flash content hasn't handled the scroll.
+     */
+    Smart = "smart",
+}
+
+/**
+ * Specifies how device fonts should be rendered.
+ */
+export enum DeviceFontRenderer {
+    /**
+     * Use Ruffle's embedded text rendering engine.
+     *
+     * It cannot access device fonts and uses fonts provided in the
+     * configuration and the default Noto Sans font as a fallback.
+     *
+     * This is the default method.
+     */
+    Embedded = "embedded",
+
+    /**
+     * Use an offscreen canvas for text rendering.
+     *
+     * It can access and render device fonts, glyphs are rendered as bitmaps.
+     *
+     * This is an experimental method and some features might not work properly.
+     */
+    Canvas = "canvas",
+}
+
+/**
+ * Represents the various background execution behaviors that are supported.
+ */
+export enum BackgroundExecutionMode {
+    /**
+     * Ruffle will pause when the tab is hidden and resume when it becomes visible again.
+     */
+    None = "none",
+
+    /**
+     * Ruffle will keep running on the main thread while the tab is hidden,
+     * keeping audio and game logic alive at the cost of some background CPU usage.
+     */
+    MainThread = "mainThread",
+}
+
+/**
  * Represents a host, port and proxyUrl. Used when a SWF file tries to use a Socket.
  */
 export interface SocketProxy {
@@ -339,6 +399,26 @@ export enum GamepadButton {
     DPadDown = "dpad-down",
     DPadLeft = "dpad-left",
     DPadRight = "dpad-right",
+}
+
+/**
+ * The behavior when the bfcache takes effect
+ */
+export enum BfcacheBehavior {
+    /**
+     * Restore the content from the bfcache and inform the user that it was restored.
+     */
+    RestoreAndInform = "restore-and-inform",
+
+    /**
+     * Restore the content from the bfcache without a message.
+     */
+    Restore = "restore",
+
+    /**
+     * Reload the content so it starts fresh if the bfcache takes effect.
+     */
+    Reload = "reload",
 }
 
 /**
@@ -429,6 +509,13 @@ export interface BaseLoadOptions {
      * @default true
      */
     favorFlash?: boolean;
+
+    /**
+     * Behavior when the bfcache takes effect.
+     *
+     * @default BfcacheBehavior.RestoreAndInform
+     */
+    bfcacheBehavior?: BfcacheBehavior;
 
     /**
      * This is no longer used and does not affect anything.
@@ -531,9 +618,9 @@ export interface BaseLoadOptions {
     /**
      * This is equivalent to Stage.quality.
      *
-     * @default "high"
+     * @default null
      */
-    quality?: string;
+    quality?: string | null;
 
     /**
      * This is equivalent to Stage.scaleMode.
@@ -729,6 +816,29 @@ export interface BaseLoadOptions {
      * you can rewrite it to something else that works.
      */
     urlRewriteRules?: Array<[RegExp | string, string]>;
+
+    /**
+     * Set the scrolling behavior, i.e. how scrolling Flash content affects the web page.
+     *
+     * The original behavior in Flash Player differed across versions, browsers, and wmode settings.
+     *
+     * @default ScrollingBehavior.Smart
+     */
+    scrollingBehavior?: ScrollingBehavior;
+
+    /**
+     * Specify how device fonts should be rendered.
+     *
+     * @default DeviceFontRenderer.Embedded
+     */
+    deviceFontRenderer?: DeviceFontRenderer;
+
+    /**
+     * Controls how Ruffle behaves when the browser tab is hidden.
+     *
+     * @default BackgroundExecutionMode.MainThread
+     */
+    backgroundExecutionMode?: BackgroundExecutionMode;
 }
 
 /**
@@ -751,7 +861,7 @@ export interface DataLoadOptions extends BaseLoadOptions {
     /**
      * The data to load a movie from.
      */
-    data: ArrayLike<number> | ArrayBufferLike;
+    data: ArrayLike<number> | ArrayBuffer;
 
     /**
      * The filename of the SWF movie to provide to ActionScript.

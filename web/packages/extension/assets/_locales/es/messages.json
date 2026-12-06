@@ -26,11 +26,26 @@
     "settings_log_level_info": {
         "message": "Info"
     },
+    "settings_log_level_debug": {
+        "message": "Depuración"
+    },
+    "settings_log_level_trace": {
+        "message": "Rastreo"
+    },
     "settings_max_execution_duration": {
         "message": "Duración máxima de ejecución de ActionScript permitida (en segundos)"
     },
     "settings_player_version": {
         "message": "Versión de Flash Player a emular (rango 1-32)"
+    },
+    "settings_background_execution_mode": {
+        "message": "Ejecución en segundo plano"
+    },
+    "settings_background_execution_mode_none": {
+        "message": "Pausar"
+    },
+    "settings_background_execution_mode_main_thread": {
+        "message": "Correr en el hilo principal"
     },
     "settings_preferred_renderer": {
         "message": "Renderizador preferido"
@@ -38,11 +53,17 @@
     "settings_preferred_renderer_auto": {
         "message": "Automático"
     },
+    "settings_device_font_renderer": {
+        "message": "Renderizado de fuente del dispositivo"
+    },
+    "device_font_renderer_embedded": {
+        "message": "Embebido"
+    },
     "settings_advanced_options": {
-        "message": "Opciones Avanzadas"
+        "message": "Opciones avanzadas"
     },
     "settings_reset": {
-        "message": "Reiniciar Configuración"
+        "message": "Reiniciar configuración"
     },
     "settings_reset_confirm": {
         "message": "¿Está seguro de que desea restaurar la configuración de Ruffle a sus valores predeterminados originales?"
@@ -81,7 +102,7 @@
         "message": "Recargar la pestaña para aplicar los cambios"
     },
     "open_player_page": {
-        "message": "Abrir Reproductor de SWF"
+        "message": "Abrir reproductor de SWF"
     },
     "open_settings_page": {
         "message": "Abrir la página de configuración"

@@ -1,63 +1,262 @@
-use crate::backends::TestAudioBackend;
-use crate::environment::{Environment, RenderInterface};
+pub mod approximations;
+pub mod expression;
+pub mod font;
+pub mod image_comparison;
+pub mod known_failure;
+pub mod player;
+pub mod shared_object;
+
+use crate::compiler::SwfCompilerOptions;
+use crate::environment::Environment;
 use crate::image_trigger::ImageTrigger;
-use crate::util::write_image;
-use anyhow::{anyhow, Result};
-use approx::relative_eq;
-use image::ImageFormat;
-use regex::Regex;
-use ruffle_core::tag_utils::SwfMovie;
-use ruffle_core::{PlayerBuilder, PlayerRuntime, ViewportDimensions};
-use ruffle_render::backend::RenderBackend;
+use crate::options::approximations::Approximations;
+use crate::options::expression::TestExpression;
+use crate::options::font::{DefaultFontsOptions, FontOptions, FontSortOptions};
+use crate::options::image_comparison::ImageComparison;
+use crate::options::known_failure::KnownFailure;
+use crate::options::player::PlayerOptions;
+use anyhow::{Result, bail};
 use ruffle_render::quality::StageQuality;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, OnceLock};
+use toml::Spanned;
+use toml::de::{DeTable, DeValue};
 use vfs::VfsPath;
+
+fn merge_into_subtest<'a>(
+    base: &Spanned<DeValue<'a>>,
+    config: &mut Spanned<DeValue<'a>>,
+    path: &mut String,
+) -> Result<(), toml::de::Error> {
+    use serde::de::Error as _;
+    let err_msg = match (base.get_ref(), config.get_mut()) {
+        // Table into table, recurse into fields
+        (DeValue::Table(tbase), DeValue::Table(tconfig)) => {
+            let old_path_len = path.len();
+            for (k, vbase) in tbase {
+                if let Some(vconfig) = tconfig.get_mut(k) {
+                    path.push('.');
+                    path.push_str(k.get_ref());
+                    merge_into_subtest(vbase, vconfig, path)?;
+                    path.truncate(old_path_len);
+                } else {
+                    // No subtest-specific field, use the base value
+                    tconfig.insert(k.clone(), vbase.clone());
+                }
+            }
+            return Ok(());
+        }
+        (DeValue::Table(_), DeValue::Array(_)) => "cannot merge table into array",
+        (DeValue::Array(_), DeValue::Table(_)) => "cannot merge array into table",
+        (DeValue::Array(_), DeValue::Array(_)) => "merging arrays isn't supported",
+        // Otherwise, the subtest-specific value wins
+        _ => return Ok(()),
+    };
+
+    Err(toml::de::Error::custom(format_args!(
+        "{err_msg} (path = {path})"
+    )))
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum FrameSelection {
+    Array(Vec<u32>),
+    Range { from: u32, to: u32 },
+}
+
+impl FrameSelection {
+    pub fn includes_frame(&self, frame: u32) -> bool {
+        match self {
+            FrameSelection::Array(frames) => frames.contains(&frame),
+            &FrameSelection::Range { from, to } => from <= frame && frame <= to,
+        }
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioAssertion {
+    pub frames: FrameSelection,
+    pub max_amplitude: Option<f32>,
+    pub min_max_amplitude: Option<f32>,
+    #[serde(default)]
+    pub known_failure: bool,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedObjectConfig {
+    pub load: Option<String>,
+    pub expected: Option<String>,
+    #[serde(default)]
+    pub nondeterministic: bool,
+    #[serde(default)]
+    pub known_failure: Option<bool>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestSharedOptions {
+    #[serde(default)]
+    pub compilers: Vec<SwfCompilerOptions>,
+
+    // Used to only run compilers once per test group.
+    #[serde(skip, default)]
+    pub(crate) compile_ok: OnceLock<bool>,
+}
+
+impl TestSharedOptions {
+    const FIELD_NAMES: &[&str] = &["compilers"];
+
+    fn default_arc() -> Arc<Self> {
+        static DEFAULT: LazyLock<Arc<TestSharedOptions>> = LazyLock::new(|| {
+            Arc::new(TestSharedOptions {
+                compilers: Vec::new(),
+                compile_ok: OnceLock::from(true),
+            })
+        });
+        Arc::clone(&*DEFAULT)
+    }
+
+    fn validate(&self) -> Result<()> {
+        for options in &self.compilers {
+            options.validate()?;
+        }
+
+        Ok(())
+    }
+}
 
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TestOptions {
-    pub num_frames: Option<u32>,
+    // Only set when the `test.toml` file has multiple subtests,
+    // which we handle manually.
+    #[serde(skip)]
+    pub subtest_name: Option<String>,
+
+    // Options shared by every subtest in a test group.
+    // This will also be handled manually.
+    #[serde(skip, default = "TestSharedOptions::default_arc")]
+    pub shared: Arc<TestSharedOptions>,
+
     pub num_ticks: Option<u32>,
     pub tick_rate: Option<f64>,
     pub output_path: String,
     pub sleep_to_meet_frame_rate: bool,
     pub image_comparisons: HashMap<String, ImageComparison>,
+    pub audio_assertions: HashMap<String, AudioAssertion>,
+    pub log_warnings: bool,
     pub ignore: bool,
-    pub known_failure: bool,
+    pub filter: Option<TestExpression>,
+    pub known_failure: KnownFailure,
     pub approximations: Option<Approximations>,
     pub player_options: PlayerOptions,
     pub log_fetch: bool,
     pub required_features: RequiredFeatures,
     pub fonts: HashMap<String, FontOptions>,
+    pub font_sorts: HashMap<String, FontSortOptions>,
+    pub default_fonts: DefaultFontsOptions,
+    pub shared_objects: HashMap<String, SharedObjectConfig>,
 }
 
 impl Default for TestOptions {
     fn default() -> Self {
         Self {
-            num_frames: None,
+            subtest_name: None,
+            shared: TestSharedOptions::default_arc(),
             num_ticks: None,
             tick_rate: None,
             output_path: "output.txt".to_string(),
             sleep_to_meet_frame_rate: false,
             image_comparisons: Default::default(),
+            audio_assertions: Default::default(),
+            log_warnings: true,
             ignore: false,
-            known_failure: false,
+            filter: None,
+            known_failure: KnownFailure::None,
             approximations: None,
             player_options: PlayerOptions::default(),
             log_fetch: false,
             required_features: RequiredFeatures::default(),
             fonts: Default::default(),
+            font_sorts: Default::default(),
+            default_fonts: Default::default(),
+            shared_objects: Default::default(),
         }
     }
 }
 
 impl TestOptions {
-    pub fn read(path: &VfsPath) -> Result<Self> {
-        let result: Self = toml::from_str(&path.read_to_string()?)?;
-        result.validate()?;
-        Ok(result)
+    pub fn read_with_subtests(path: &VfsPath) -> Result<Vec<Self>> {
+        let contents = path.read_to_string()?;
+        let tests = Self::deserialize_toml(&contents).map_err(|mut e| {
+            // This improves TOML error messages.
+            e.set_input(Some(&contents));
+            e
+        })?;
+
+        if let Some(first) = tests.first() {
+            first.shared.validate()?;
+        }
+        for test in &tests {
+            test.validate()?;
+        }
+
+        Ok(tests)
+    }
+
+    fn deserialize_toml(contents: &str) -> Result<Vec<Self>, toml::de::Error> {
+        use serde::de::{Error, IntoDeserializer};
+
+        let mut raw = DeTable::parse(contents)?;
+
+        // `TestOptions` doesn't actually have this field, so remove it.
+        let raw_subtests = raw.get_mut().remove("subtests");
+
+        // Manually pull out shared options.
+        let shared = Arc::new({
+            let shared: DeTable = TestSharedOptions::FIELD_NAMES
+                .iter()
+                .filter_map(|name| raw.get_mut().remove_entry(*name))
+                .collect();
+            let shared = Spanned::new(raw.span(), shared);
+            TestSharedOptions::deserialize(shared.into_deserializer())?
+        });
+
+        let subtests = match raw_subtests.map(|spanned| spanned.into_inner()) {
+            // This is a single test, parse and return it.
+            None => {
+                let mut parsed = Self::deserialize(raw.into_deserializer())?;
+                parsed.shared = shared;
+                return Ok(vec![parsed]);
+            }
+            Some(DeValue::Table(table)) if table.len() >= 2 => table,
+            Some(_) => {
+                return Err(Error::custom(
+                    "'subtests' field should be a table with at least two entries",
+                ));
+            }
+        };
+
+        // Merge default values into each subtest, and deserialize the result.
+        let raw = Spanned::new(0..contents.len(), DeValue::Table(raw.into_inner()));
+        subtests
+            .into_iter()
+            .map(|(name, mut raw_config)| {
+                let mut name = name.into_inner().into_owned();
+
+                // Note: when this returns, `name` will be restored to its original value.
+                merge_into_subtest(&raw, &mut raw_config, &mut name)?;
+
+                let mut parsed = Self::deserialize(raw_config.into_deserializer())?;
+                parsed.subtest_name = Some(name);
+                parsed.shared = shared.clone();
+                Ok(parsed)
+            })
+            .collect()
     }
 
     fn validate(&self) -> Result<()> {
@@ -67,64 +266,62 @@ impl TestOptions {
                 if comparison.trigger != ImageTrigger::FsCommand
                     && !seen_triggers.insert(comparison.trigger)
                 {
-                    return Err(anyhow!(
+                    bail!(
                         "Multiple captures are set to trigger {:?}. This likely isn't intended!",
                         comparison.trigger
-                    ));
+                    );
                 }
+            }
+        }
+
+        if let Some(approx) = &self.approximations {
+            approx.validate()?;
+        }
+
+        for (name, shared_object) in &self.shared_objects {
+            if shared_object.load.is_none() && shared_object.expected.is_none() {
+                bail!("SharedObject '{name}' must specify either 'load' or 'expected'.");
+            }
+            if shared_object.nondeterministic && shared_object.expected.is_none() {
+                bail!(
+                    "SharedObject '{name}' cannot use 'nondeterministic = true' without an 'expected' output."
+                );
+            }
+            if shared_object.nondeterministic && shared_object.known_failure.is_some() {
+                bail!(
+                    "SharedObject '{name}' cannot specify 'known_failure' when 'nondeterministic = true'."
+                );
+            }
+            if shared_object.known_failure == Some(true) && shared_object.expected.is_none() {
+                bail!(
+                    "SharedObject '{name}' cannot set 'known_failure = true' without an 'expected' output."
+                );
             }
         }
 
         Ok(())
     }
 
+    pub fn has_known_failure(&self) -> bool {
+        !matches!(self.known_failure, KnownFailure::None)
+            || self.image_comparisons.values().any(|cmp| cmp.known_failure)
+            || self
+                .shared_objects
+                .values()
+                .any(|so| so.known_failure == Some(true))
+    }
+
     pub fn output_path(&self, test_directory: &VfsPath) -> Result<VfsPath> {
         Ok(test_directory.join(&self.output_path)?)
     }
-}
 
-#[derive(Clone, Deserialize, Default)]
-#[serde(default, deny_unknown_fields)]
-pub struct Approximations {
-    number_patterns: Vec<String>,
-    epsilon: Option<f64>,
-    max_relative: Option<f64>,
-}
-
-impl Approximations {
-    pub fn compare(&self, actual: f64, expected: f64) -> Result<()> {
-        let result = match (self.epsilon, self.max_relative) {
-            (Some(epsilon), Some(max_relative)) => relative_eq!(
-                actual,
-                expected,
-                epsilon = epsilon,
-                max_relative = max_relative
-            ),
-            (Some(epsilon), None) => relative_eq!(actual, expected, epsilon = epsilon),
-            (None, Some(max_relative)) => {
-                relative_eq!(actual, expected, max_relative = max_relative)
-            }
-            (None, None) => relative_eq!(actual, expected),
-        };
-
-        if result {
-            Ok(())
-        } else {
-            Err(anyhow!(
-                "Approximation failed: expected {}, found {}. Episilon = {:?}, Max Relative = {:?}",
-                expected,
-                actual,
-                self.epsilon,
-                self.max_relative
-            ))
-        }
-    }
-
-    pub fn number_patterns(&self) -> Vec<Regex> {
-        self.number_patterns
-            .iter()
-            .map(|p| Regex::new(p).unwrap())
-            .collect()
+    pub fn can_run(&self, check_renderer: bool, environment: &impl Environment) -> bool {
+        self.required_features.can_run()
+            && self
+                .filter
+                .as_ref()
+                .is_none_or(|f| f.evaluate().expect("invalid 'filter' expression"))
+            && self.player_options.can_run(check_renderer, environment)
     }
 }
 
@@ -136,255 +333,8 @@ pub struct RequiredFeatures {
 }
 
 impl RequiredFeatures {
-    pub fn can_run(&self) -> bool {
+    fn can_run(&self) -> bool {
         (!self.lzma || cfg!(feature = "lzma")) && (!self.jpegxr || cfg!(feature = "jpegxr"))
-    }
-}
-
-#[derive(Clone, Deserialize, Default)]
-#[serde(default, deny_unknown_fields)]
-pub struct PlayerOptions {
-    max_execution_duration: Option<Duration>,
-    viewport_dimensions: Option<ViewportDimensions>,
-    with_renderer: Option<RenderOptions>,
-    with_audio: bool,
-    with_video: bool,
-    runtime: PlayerRuntime,
-}
-
-impl PlayerOptions {
-    pub fn setup(&self, mut player_builder: PlayerBuilder) -> Result<PlayerBuilder> {
-        if let Some(max_execution_duration) = self.max_execution_duration {
-            player_builder = player_builder.with_max_execution_duration(max_execution_duration);
-        }
-
-        if let Some(render_options) = &self.with_renderer {
-            player_builder = player_builder.with_quality(match render_options.sample_count {
-                16 => StageQuality::High16x16,
-                8 => StageQuality::High8x8,
-                4 => StageQuality::High,
-                2 => StageQuality::Medium,
-                _ => StageQuality::Low,
-            });
-        }
-
-        if self.with_audio {
-            player_builder = player_builder.with_audio(TestAudioBackend::default());
-        }
-
-        player_builder = player_builder.with_player_runtime(self.runtime);
-
-        if self.with_video {
-            #[cfg(feature = "ruffle_video_external")]
-            {
-                let current_exe = std::env::current_exe()?;
-                let directory = current_exe.parent().expect("Executable parent dir");
-
-                use ruffle_video_external::{
-                    backend::ExternalVideoBackend, decoder::openh264::OpenH264Codec,
-                };
-                let openh264 = OpenH264Codec::load(directory)
-                    .map_err(|e| anyhow!("Couldn't load OpenH264: {}", e))?;
-
-                player_builder =
-                    player_builder.with_video(ExternalVideoBackend::new_with_openh264(openh264));
-            }
-
-            #[cfg(all(
-                not(feature = "ruffle_video_external"),
-                feature = "ruffle_video_software"
-            ))]
-            {
-                player_builder = player_builder
-                    .with_video(ruffle_video_software::backend::SoftwareVideoBackend::new());
-            }
-        }
-
-        Ok(player_builder)
-    }
-
-    pub fn can_run(&self, check_renderer: bool, environment: &impl Environment) -> bool {
-        if let Some(render) = &self.with_renderer {
-            // If we don't actually want to check the renderer (ie we're just listing potential tests),
-            // don't spend the cost to create it
-            if check_renderer && !render.optional && !environment.is_render_supported(render) {
-                return false;
-            }
-        }
-        true
-    }
-
-    pub fn viewport_dimensions(&self, movie: &SwfMovie) -> ViewportDimensions {
-        self.viewport_dimensions
-            .unwrap_or_else(|| ViewportDimensions {
-                width: movie.width().to_pixels() as u32,
-                height: movie.height().to_pixels() as u32,
-                scale_factor: 1.0,
-            })
-    }
-
-    pub fn create_renderer(
-        &self,
-        environment: &impl Environment,
-        dimensions: ViewportDimensions,
-    ) -> Option<(Box<dyn RenderInterface>, Box<dyn RenderBackend>)> {
-        if self.with_renderer.is_some() {
-            environment.create_renderer(dimensions.width, dimensions.height)
-        } else {
-            None
-        }
-    }
-}
-
-#[derive(Deserialize, Default, Clone, Debug)]
-#[serde(default, deny_unknown_fields)]
-pub struct ImageComparison {
-    tolerance: u8,
-    max_outliers: usize,
-    pub trigger: ImageTrigger,
-}
-
-fn calc_difference(lhs: u8, rhs: u8) -> u8 {
-    (lhs as i16 - rhs as i16).unsigned_abs() as u8
-}
-
-impl ImageComparison {
-    pub fn test(
-        &self,
-        name: &str,
-        actual_image: image::RgbaImage,
-        expected_image: image::RgbaImage,
-        test_path: &VfsPath,
-        environment_name: String,
-        known_failure: bool,
-    ) -> Result<()> {
-        use anyhow::Context;
-
-        let save_actual_image = || {
-            if !known_failure {
-                // If we're expecting failure, spamming files isn't productive.
-                write_image(
-                    &test_path.join(format!("{name}.actual-{environment_name}.png"))?,
-                    &actual_image,
-                    ImageFormat::Png,
-                )
-            } else {
-                Ok(())
-            }
-        };
-
-        if actual_image.width() != expected_image.width()
-            || actual_image.height() != expected_image.height()
-        {
-            save_actual_image()?;
-            return Err(anyhow!(
-                "'{}' image is not the right size. Expected = {}x{}, actual = {}x{}.",
-                name,
-                expected_image.width(),
-                expected_image.height(),
-                actual_image.width(),
-                actual_image.height()
-            ));
-        }
-
-        let mut is_alpha_different = false;
-
-        let difference_data: Vec<u8> = expected_image
-            .as_raw()
-            .chunks_exact(4)
-            .zip(actual_image.as_raw().chunks_exact(4))
-            .flat_map(|(cmp_chunk, data_chunk)| {
-                if cmp_chunk[3] != data_chunk[3] {
-                    is_alpha_different = true;
-                }
-
-                [
-                    calc_difference(cmp_chunk[0], data_chunk[0]),
-                    calc_difference(cmp_chunk[1], data_chunk[1]),
-                    calc_difference(cmp_chunk[2], data_chunk[2]),
-                    calc_difference(cmp_chunk[3], data_chunk[3]),
-                ]
-            })
-            .collect();
-
-        let outliers: usize = difference_data
-            .chunks_exact(4)
-            .map(|colors| {
-                (colors[0] > self.tolerance) as usize
-                    + (colors[1] > self.tolerance) as usize
-                    + (colors[2] > self.tolerance) as usize
-                    + (colors[3] > self.tolerance) as usize
-            })
-            .sum();
-
-        let max_difference = difference_data
-            .chunks_exact(4)
-            .map(|colors| colors[0].max(colors[1]).max(colors[2]).max(colors[3]))
-            .max()
-            .unwrap();
-
-        if outliers > self.max_outliers {
-            save_actual_image()?;
-
-            let mut difference_color = Vec::with_capacity(
-                actual_image.width() as usize * actual_image.height() as usize * 3,
-            );
-            for p in difference_data.chunks_exact(4) {
-                difference_color.extend_from_slice(&p[..3]);
-            }
-
-            if !known_failure {
-                // If we're expecting failure, spamming files isn't productive.
-                let difference_image = image::RgbImage::from_raw(
-                    actual_image.width(),
-                    actual_image.height(),
-                    difference_color,
-                )
-                .context("Couldn't create color difference image")?;
-                write_image(
-                    &test_path.join(format!("{name}.difference-color-{environment_name}.png"))?,
-                    &difference_image,
-                    ImageFormat::Png,
-                )?;
-            }
-
-            if is_alpha_different {
-                let mut difference_alpha = Vec::with_capacity(
-                    actual_image.width() as usize * actual_image.height() as usize,
-                );
-                for p in difference_data.chunks_exact(4) {
-                    difference_alpha.push(p[3])
-                }
-
-                if !known_failure {
-                    // If we're expecting failure, spamming files isn't productive.
-                    let difference_image = image::GrayImage::from_raw(
-                        actual_image.width(),
-                        actual_image.height(),
-                        difference_alpha,
-                    )
-                    .context("Couldn't create alpha difference image")?;
-                    write_image(
-                        &test_path
-                            .join(format!("{name}.difference-alpha-{environment_name}.png"))?,
-                        &difference_image,
-                        ImageFormat::Png,
-                    )?;
-                }
-            }
-
-            return Err(anyhow!(
-                "Image '{}' failed: Number of outliers ({}) is bigger than allowed limit of {}. Max difference is {}",
-                name,
-                outliers,
-                self.max_outliers,
-                max_difference
-            ));
-        } else {
-            println!("Image '{name}' succeeded: {outliers} outliers found, max difference {max_difference}",);
-        }
-
-        Ok(())
     }
 }
 
@@ -392,23 +342,137 @@ impl ImageComparison {
 #[serde(default, deny_unknown_fields)]
 pub struct RenderOptions {
     optional: bool,
-    pub sample_count: u32,
+    quality: Quality,
 }
 
 impl Default for RenderOptions {
     fn default() -> Self {
         Self {
             optional: false,
-            sample_count: 1,
+            quality: Quality(StageQuality::High),
         }
     }
 }
 
-#[derive(Deserialize, Default, Clone)]
-#[serde(default, deny_unknown_fields)]
-pub struct FontOptions {
-    pub family: String,
-    pub path: String,
-    pub bold: bool,
-    pub italic: bool,
+impl RenderOptions {
+    pub fn quality(&self) -> StageQuality {
+        self.quality.0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Quality(StageQuality);
+
+impl<'de> Deserialize<'de> for Quality {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        let quality = std::str::FromStr::from_str(&s)
+            .map_err(|_| serde::de::Error::custom(format!("Unknown quality: {s}")))?;
+        Ok(Quality(quality))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TestOptions;
+
+    #[test]
+    fn shared_objects_can_load_and_expect_outputs_independently() {
+        let options = TestOptions::deserialize_toml(
+            r#"
+num_ticks = 1
+
+[shared_objects."localhost//RuffleTest"]
+load = "initial"
+expected = "expected"
+
+[shared_objects."localhost//LoadOnly"]
+load = "load_only"
+
+[shared_objects."localhost//ExpectedOnly"]
+expected = "expected_only"
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(options.len(), 1);
+        assert!(options[0].validate().is_ok());
+
+        let both = options[0]
+            .shared_objects
+            .get("localhost//RuffleTest")
+            .unwrap();
+        assert_eq!(both.load.as_deref(), Some("initial"));
+        assert_eq!(both.expected.as_deref(), Some("expected"));
+
+        let load_only = options[0]
+            .shared_objects
+            .get("localhost//LoadOnly")
+            .unwrap();
+        assert_eq!(load_only.load.as_deref(), Some("load_only"));
+        assert_eq!(load_only.expected.as_deref(), None);
+
+        let expected_only = options[0]
+            .shared_objects
+            .get("localhost//ExpectedOnly")
+            .unwrap();
+        assert_eq!(expected_only.load.as_deref(), None);
+        assert_eq!(expected_only.expected.as_deref(), Some("expected_only"));
+    }
+
+    #[test]
+    fn nondeterministic_shared_objects_use_only_ruffle_output() {
+        let options = TestOptions::deserialize_toml(
+            r#"
+num_ticks = 1
+
+[shared_objects."localhost//NonDeterministic"]
+expected = "expected"
+nondeterministic = true
+"#,
+        )
+        .unwrap();
+
+        assert!(options[0].validate().is_ok());
+        let config = options[0]
+            .shared_objects
+            .get("localhost//NonDeterministic")
+            .unwrap();
+        assert!(config.nondeterministic);
+        assert_eq!(config.known_failure, None);
+
+        for known_failure in ["true", "false"] {
+            let contents = format!(
+                r#"
+num_ticks = 1
+
+[shared_objects."localhost//NonDeterministic"]
+expected = "expected"
+nondeterministic = true
+known_failure = {known_failure}
+"#
+            );
+            let options = TestOptions::deserialize_toml(&contents).unwrap();
+            assert!(options[0].validate().is_err());
+        }
+
+        let options = TestOptions::deserialize_toml(
+            r#"
+num_ticks = 1
+
+[shared_objects."localhost//NonDeterministic"]
+load = "initial"
+nondeterministic = true
+"#,
+        )
+        .unwrap();
+        let error = options[0].validate().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "SharedObject 'localhost//NonDeterministic' cannot use 'nondeterministic = true' without an 'expected' output."
+        );
+    }
 }

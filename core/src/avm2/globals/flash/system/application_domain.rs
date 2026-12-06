@@ -1,9 +1,8 @@
 //! `flash.system.ApplicationDomain` class
 
-use ruffle_macros::istr;
-
 use crate::avm2::activation::Activation;
-use crate::avm2::object::{DomainObject, Object, TObject, VectorObject};
+use crate::avm2::function::FunctionArgs;
+use crate::avm2::object::{DomainObject, Object, VectorObject};
 use crate::avm2::parameters::ParametersExt;
 use crate::avm2::value::Value;
 use crate::avm2::vector::VectorStorage;
@@ -16,19 +15,21 @@ pub use crate::avm2::object::application_domain_allocator;
 pub fn init<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    let parent_domain = if matches!(args[0], Value::Null) {
-        activation.avm2().playerglobals_domain()
-    } else {
-        args.get_object(activation, 0, "parentDomain")?
+    let parent_domain = if let Some(domain) = args.try_get_object(0) {
+        domain
             .as_application_domain()
             .expect("Invalid parent domain")
+    } else {
+        activation.avm2().playerglobals_domain()
     };
-    let fresh_domain = Domain::movie_domain(activation, parent_domain);
-    this.init_application_domain(activation.gc(), fresh_domain);
+
+    let target_domain = this.as_domain_object().expect("Invalid target domain");
+    let fresh_domain = Domain::movie_domain(activation.context, parent_domain);
+    target_domain.init_domain(activation.gc(), fresh_domain);
 
     Ok(Value::Undefined)
 }
@@ -37,30 +38,30 @@ pub fn init<'gc>(
 pub fn get_current_domain<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let appdomain = activation
         .caller_domain()
         .expect("Missing caller domain in ApplicationDomain.currentDomain");
 
-    Ok(DomainObject::from_domain(activation, appdomain)?.into())
+    Ok(DomainObject::from_domain(activation, appdomain).into())
 }
 
 /// `parentDomain` property
 pub fn get_parent_domain<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    if let Some(appdomain) = this.as_application_domain() {
-        if let Some(parent_domain) = appdomain.parent_domain() {
-            if parent_domain.is_playerglobals_domain(activation.avm2()) {
-                return Ok(Value::Null);
-            }
-            return Ok(DomainObject::from_domain(activation, parent_domain)?.into());
+    if let Some(appdomain) = this.as_application_domain()
+        && let Some(parent_domain) = appdomain.parent_domain()
+    {
+        if parent_domain.is_playerglobals_domain(activation.avm2()) {
+            return Ok(Value::Null);
         }
+        return Ok(DomainObject::from_domain(activation, parent_domain).into());
     }
 
     Ok(Value::Null)
@@ -70,15 +71,13 @@ pub fn get_parent_domain<'gc>(
 pub fn get_definition<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(appdomain) = this.as_application_domain() {
-        let name = match args.get(0) {
-            Some(arg) => arg.coerce_to_string(activation)?,
-            None => istr!(""),
-        };
+        let name = args.get_string_non_null(activation, 0, "definitionName")?;
+
         return appdomain.get_defined_value_handling_vector(activation, name);
     }
 
@@ -89,20 +88,18 @@ pub fn get_definition<'gc>(
 pub fn has_definition<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(appdomain) = this.as_application_domain() {
-        let name = match args.get(0) {
-            Some(arg) => arg.coerce_to_string(activation)?,
-            None => istr!(""),
+        let name = match args.try_get_string(0) {
+            Some(arg) => arg,
+            None => return Ok(false.into()),
         };
 
-        return Ok(appdomain
-            .get_defined_value_handling_vector(activation, name)
-            .is_ok()
-            .into());
+        let result = appdomain.has_defined_value_handling_vector(activation, name);
+        return Ok(result.into());
     }
 
     Ok(Value::Undefined)
@@ -114,12 +111,12 @@ pub fn has_definition<'gc>(
 pub fn get_qualified_definition_names<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(appdomain) = this.as_application_domain() {
-        // NOTE: According to the docs of 'getQualifiedDeinitionNames',
+        // NOTE: According to the docs of 'getQualifiedDefinitionNames',
         // it is able to throw a 'SecurityError' if "The definition belongs
         // to a domain to which the calling code does not have access."
         //
@@ -136,7 +133,7 @@ pub fn get_qualified_definition_names<'gc>(
             Some(activation.avm2().class_defs().string),
         );
 
-        let name_vector = VectorObject::from_vector(storage, activation)?;
+        let name_vector = VectorObject::from_vector(storage, activation);
 
         return Ok(name_vector.into());
     }
@@ -148,12 +145,12 @@ pub fn get_qualified_definition_names<'gc>(
 pub fn set_domain_memory<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(appdomain) = this.as_application_domain() {
-        let obj = args.try_get_object(activation, 0);
+        let obj = args.try_get_object(0);
         if let Some(obj) = obj {
             appdomain.set_domain_memory(activation, Some(obj.as_bytearray_object().unwrap()))?;
         } else {
@@ -168,7 +165,7 @@ pub fn set_domain_memory<'gc>(
 pub fn get_domain_memory<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 

@@ -1,6 +1,7 @@
-import type { BaseLoadOptions } from "./load-options";
+import type { BaseLoadOptions } from "./load-options.js";
 import {
     AutoPlay,
+    BackgroundExecutionMode,
     ContextMenu,
     Letterbox,
     LogLevel,
@@ -9,7 +10,10 @@ import {
     PlayerRuntime,
     UnmuteOverlay,
     WindowMode,
-} from "./load-options";
+    ScrollingBehavior,
+    DeviceFontRenderer,
+    BfcacheBehavior,
+} from "./load-options.js";
 
 export const DEFAULT_CONFIG: Required<BaseLoadOptions> = {
     allowScriptAccess: false,
@@ -21,6 +25,7 @@ export const DEFAULT_CONFIG: Required<BaseLoadOptions> = {
     upgradeToHttps: true,
     compatibilityRules: true,
     favorFlash: true,
+    bfcacheBehavior: BfcacheBehavior.RestoreAndInform,
     warnOnUnsupportedContent: true,
     logLevel: LogLevel.Error,
     showSwfDownload: false,
@@ -35,7 +40,7 @@ export const DEFAULT_CONFIG: Required<BaseLoadOptions> = {
     salign: "",
     fullScreenAspectRatio: "",
     forceAlign: false,
-    quality: "high",
+    quality: null,
     scale: "showAll",
     forceScale: false,
     frameRate: null,
@@ -54,4 +59,7 @@ export const DEFAULT_CONFIG: Required<BaseLoadOptions> = {
     playerRuntime: PlayerRuntime.FlashPlayer,
     gamepadButtonMapping: {},
     urlRewriteRules: [],
+    scrollingBehavior: ScrollingBehavior.Smart,
+    deviceFontRenderer: DeviceFontRenderer.Embedded,
+    backgroundExecutionMode: BackgroundExecutionMode.MainThread,
 };

@@ -1,9 +1,9 @@
 //! `flash.events.Event` builtin/prototype
 
-use crate::avm2::activation::Activation;
-use crate::avm2::object::TObject;
-use crate::avm2::value::Value;
 use crate::avm2::Error;
+use crate::avm2::activation::Activation;
+use crate::avm2::function::FunctionArgs;
+use crate::avm2::value::Value;
 
 pub use crate::avm2::object::event_allocator;
 use crate::avm2::parameters::ParametersExt;
@@ -11,12 +11,12 @@ use crate::avm2::parameters::ParametersExt;
 pub fn init<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     let mut evt = this.as_event_mut(activation.gc()).unwrap();
-    evt.set_event_type(args.get_string(activation, 0)?);
+    evt.set_event_type(args.get_string(activation, 0));
     evt.set_bubbles(args.get_bool(1));
     evt.set_cancelable(args.get_bool(2));
     Ok(Value::Undefined)
@@ -26,7 +26,7 @@ pub fn init<'gc>(
 pub fn get_bubbles<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -41,7 +41,7 @@ pub fn get_bubbles<'gc>(
 pub fn get_cancelable<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -56,7 +56,7 @@ pub fn get_cancelable<'gc>(
 pub fn get_type<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -71,7 +71,7 @@ pub fn get_type<'gc>(
 pub fn get_target<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -86,7 +86,7 @@ pub fn get_target<'gc>(
 pub fn get_current_target<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -104,7 +104,7 @@ pub fn get_current_target<'gc>(
 pub fn get_event_phase<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -120,7 +120,7 @@ pub fn get_event_phase<'gc>(
 pub fn is_default_prevented<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -135,7 +135,7 @@ pub fn is_default_prevented<'gc>(
 pub fn prevent_default<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -150,7 +150,7 @@ pub fn prevent_default<'gc>(
 pub fn stop_propagation<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -165,7 +165,7 @@ pub fn stop_propagation<'gc>(
 pub fn stop_immediate_propagation<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 

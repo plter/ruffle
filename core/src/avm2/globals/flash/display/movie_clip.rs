@@ -1,13 +1,14 @@
 //! `flash.display.MovieClip` builtin/prototype
 
+use crate::avm2::Error;
 use crate::avm2::activation::Activation;
 use crate::avm2::array::ArrayStorage;
-use crate::avm2::error::argument_error;
-use crate::avm2::object::{ArrayObject, TObject};
+use crate::avm2::error::{make_error_2001, make_error_2109};
+use crate::avm2::function::FunctionArgs;
+use crate::avm2::object::ArrayObject;
 use crate::avm2::parameters::ParametersExt;
 use crate::avm2::value::Value;
-use crate::avm2::Error;
-use crate::display_object::{MovieClip, Scene, TDisplayObject};
+use crate::display_object::{GotoInfo, MovieClip, Scene, StopOrPlay};
 use crate::string::{AvmString, WString};
 
 /// Implements `addFrameScript`, an undocumented method of `MovieClip` used to
@@ -15,16 +16,25 @@ use crate::string::{AvmString, WString};
 pub fn add_frame_script<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
+
+    if args.is_empty() || !args.len().is_multiple_of(2) {
+        return Err(make_error_2001(activation, args.len()));
+    }
 
     if let Some(mc) = this
         .as_display_object()
         .and_then(|dobj| dobj.as_movie_clip())
     {
-        for (frame_id, callable) in args.chunks_exact(2).map(|s| (s[0], s[1])) {
+        // TODO: Use `Iterator::array_chunks` once it gets stabilized.
+        let args = args.to_slice();
+
+        for (frame_id, callable) in args.as_chunks::<2>().0.iter().map(|s| (s[0], s[1])) {
             let frame_id = frame_id.coerce_to_u32(activation)? as u16 + 1;
+            // This is correct; FP will attempt to call any Object when running
+            // frame scripts
             let callable = callable.as_object();
 
             mc.register_frame_script(frame_id, callable, activation.context);
@@ -40,7 +50,7 @@ pub fn add_frame_script<'gc>(
 pub fn get_current_frame<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -67,7 +77,7 @@ pub fn get_current_frame<'gc>(
 pub fn get_current_frame_label<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -94,7 +104,7 @@ pub fn get_current_frame_label<'gc>(
 pub fn get_current_label<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -126,22 +136,23 @@ fn labels_for_scene<'gc>(
         length: scene_length,
     } = scene;
     let frame_label_class = activation.context.avm2.classes().framelabel;
-    let labels = mc.labels_in_range(*scene_start, scene_start + scene_length);
-    let mut frame_labels = Vec::with_capacity(labels.len());
 
-    for (name, frame) in labels {
-        let name: Value<'gc> = AvmString::new(activation.gc(), name).into();
-        let local_frame = frame - scene_start + 1;
-        let args = [name, local_frame.into()];
-        let frame_label = frame_label_class.construct(activation, &args)?;
+    let frame_labels = mc
+        .labels_in_range(*scene_start, scene_start + scene_length)
+        .into_iter()
+        .map(|(name, frame)| {
+            let name: Value<'gc> = AvmString::new(activation.gc(), name).into();
+            let local_frame = frame - scene_start + 1;
+            let args = [name, local_frame.into()];
 
-        frame_labels.push(Some(frame_label));
-    }
+            frame_label_class.construct(activation, &args)
+        })
+        .collect::<Result<ArrayStorage<'gc>, Error<'gc>>>()?;
 
     Ok((
         scene_name.to_string(),
         *scene_length,
-        ArrayObject::from_storage(activation, ArrayStorage::from_storage(frame_labels)),
+        ArrayObject::from_storage(activation.context, frame_labels),
     ))
 }
 
@@ -149,7 +160,7 @@ fn labels_for_scene<'gc>(
 pub fn get_current_labels<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -160,7 +171,7 @@ pub fn get_current_labels<'gc>(
         let scene = mc.current_scene().unwrap_or_else(|| Scene {
             name: WString::default(),
             start: 1,
-            length: mc.total_frames(),
+            length: mc.header_frames(),
         });
         return Ok(labels_for_scene(activation, mc, &scene)?.2.into());
     }
@@ -172,7 +183,7 @@ pub fn get_current_labels<'gc>(
 pub fn get_current_scene<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -183,7 +194,7 @@ pub fn get_current_scene<'gc>(
         let scene = mc.current_scene().unwrap_or_else(|| Scene {
             name: WString::default(),
             start: 1,
-            length: mc.total_frames(),
+            length: mc.header_frames(),
         });
         let (scene_name, scene_length, scene_labels) = labels_for_scene(activation, mc, &scene)?;
         let scene_class = activation.context.avm2.classes().scene;
@@ -204,7 +215,7 @@ pub fn get_current_scene<'gc>(
 pub fn get_enabled<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -221,7 +232,7 @@ pub fn get_enabled<'gc>(
 pub fn set_enabled<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -241,7 +252,7 @@ pub fn set_enabled<'gc>(
 pub fn get_scenes<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -254,31 +265,27 @@ pub fn get_scenes<'gc>(
             mc_scenes.push(Scene {
                 name: WString::default(),
                 start: 1,
-                length: mc.total_frames(),
+                length: mc.header_frames(),
             });
         }
 
-        let mut scene_objects = Vec::with_capacity(mc_scenes.len());
-        for scene in mc_scenes {
-            let (scene_name, scene_length, scene_labels) =
-                labels_for_scene(activation, mc, &scene)?;
-            let scene_class = activation.context.avm2.classes().scene;
-            let args = [
-                AvmString::new_utf8(activation.gc(), scene_name).into(),
-                scene_labels.into(),
-                scene_length.into(),
-            ];
+        let scene_objects = mc_scenes
+            .into_iter()
+            .map(|scene| {
+                let (scene_name, scene_length, scene_labels) =
+                    labels_for_scene(activation, mc, &scene)?;
+                let scene_class = activation.context.avm2.classes().scene;
+                let args = [
+                    AvmString::new_utf8(activation.gc(), scene_name).into(),
+                    scene_labels.into(),
+                    scene_length.into(),
+                ];
 
-            let scene = scene_class.construct(activation, &args)?;
+                scene_class.construct(activation, &args)
+            })
+            .collect::<Result<ArrayStorage<'gc>, Error<'gc>>>()?;
 
-            scene_objects.push(Some(scene));
-        }
-
-        return Ok(ArrayObject::from_storage(
-            activation,
-            ArrayStorage::from_storage(scene_objects),
-        )
-        .into());
+        return Ok(ArrayObject::from_storage(activation.context, scene_objects).into());
     }
 
     Ok(Value::Undefined)
@@ -288,7 +295,7 @@ pub fn get_scenes<'gc>(
 pub fn get_frames_loaded<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -296,7 +303,7 @@ pub fn get_frames_loaded<'gc>(
         .as_display_object()
         .and_then(|dobj| dobj.as_movie_clip())
     {
-        return Ok(mc.frames_loaded().into());
+        return Ok(mc.frames_loaded().min(mc.header_frames() as i32).into());
     }
 
     Ok(Value::Undefined)
@@ -306,7 +313,7 @@ pub fn get_frames_loaded<'gc>(
 pub fn get_is_playing<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -324,7 +331,7 @@ pub fn get_is_playing<'gc>(
 pub fn get_total_frames<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -332,7 +339,7 @@ pub fn get_total_frames<'gc>(
         .as_display_object()
         .and_then(|dobj| dobj.as_movie_clip())
     {
-        return Ok(mc.total_frames().into());
+        return Ok(mc.header_frames().into());
     }
 
     Ok(Value::Undefined)
@@ -342,7 +349,7 @@ pub fn get_total_frames<'gc>(
 pub fn goto_and_play<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -351,7 +358,11 @@ pub fn goto_and_play<'gc>(
         .and_then(|dobj| dobj.as_movie_clip())
     {
         mc.set_programmatically_played();
-        goto_frame(activation, mc, args, false)?;
+
+        let frame_or_label = args.get_value(0);
+        let scene = args.try_get_string(1);
+
+        goto_frame(activation, mc, frame_or_label, scene, StopOrPlay::Play)?;
     }
 
     Ok(Value::Undefined)
@@ -361,7 +372,7 @@ pub fn goto_and_play<'gc>(
 pub fn goto_and_stop<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -369,7 +380,10 @@ pub fn goto_and_stop<'gc>(
         .as_display_object()
         .and_then(|dobj| dobj.as_movie_clip())
     {
-        goto_frame(activation, mc, args, true)?;
+        let frame_or_label = args.get_value(0);
+        let scene = args.try_get_string(1);
+
+        goto_frame(activation, mc, frame_or_label, scene, StopOrPlay::Stop)?;
     }
 
     Ok(Value::Undefined)
@@ -378,12 +392,11 @@ pub fn goto_and_stop<'gc>(
 pub fn goto_frame<'gc>(
     activation: &mut Activation<'_, 'gc>,
     mc: MovieClip<'gc>,
-    args: &[Value<'gc>],
-    stop: bool,
+    frame_or_label: Value<'gc>,
+    scene_str: Option<AvmString<'gc>>,
+    stop_or_play: StopOrPlay,
 ) -> Result<(), Error<'gc>> {
-    let frame_or_label = args.get(0).cloned().unwrap_or(Value::Null);
-
-    let scene = match args.try_get_string(activation, 1)? {
+    let scene = match scene_str {
         None => mc
             .current_scene()
             .and_then(|scene| mc.scene_label_to_number(&scene.name))
@@ -393,7 +406,8 @@ pub fn goto_frame<'gc>(
             .map(|v| v.saturating_sub(1)),
     }
     .unwrap_or(0) as i32;
-    let frame = match frame_or_label {
+
+    let frame = match frame_or_label.normalize() {
         Value::Integer(i) => i + scene,
         frame_or_label => {
             let frame_or_label = frame_or_label.coerce_to_string(activation)?;
@@ -404,30 +418,32 @@ pub fn goto_frame<'gc>(
                     .wrapping_add(scene)
                     .saturating_add(1)
             } else {
-                if !matches!(args[1], Value::Null) {
+                if let Some(scene_str) = scene_str {
                     //If the user specified a scene, we need to validate that
                     //the requested frame exists within that scene.
-                    let scene = args[1].coerce_to_string(activation)?;
-                    if !mc.frame_exists_within_scene(&frame_or_label, &scene, activation.context) {
-                        return Err(Error::AvmError(argument_error(
-                            activation,
-                            &format!("Error #2109: Frame label {frame_or_label} not found in scene {scene}."),
-                            2109,
-                        )?));
+                    if !mc.frame_exists_within_scene(
+                        &frame_or_label,
+                        &scene_str,
+                        activation.context,
+                    ) {
+                        return Err(make_error_2109(activation, frame_or_label, scene_str));
                     }
                 }
 
                 let frame = mc.frame_label_to_number(&frame_or_label, activation.context);
 
                 if activation.caller_movie_or_root().version() >= 11 {
-                    frame.ok_or(
-                        // TODO: Also include the scene in the error message, as done above
-                        Error::AvmError(argument_error(
+                    if let Some(frame) = frame {
+                        frame as i32
+                    } else {
+                        return Err(make_error_2109(
                             activation,
-                            &format!("Error #2109: {frame_or_label} is not a valid frame label."),
-                            2109,
-                        )?),
-                    )? as i32
+                            frame_or_label,
+                            // For some reason Flash uses the frame label as the
+                            // name of the scene
+                            frame_or_label,
+                        ));
+                    }
                 } else {
                     frame.unwrap_or(0) as i32 // Old swf versions silently jump to frame 1 for invalid labels.
                 }
@@ -435,7 +451,18 @@ pub fn goto_frame<'gc>(
         }
     };
 
-    mc.goto_frame(activation.context, frame.max(1) as u16, stop);
+    if frame == 0 && mc.is_executing_avm2_frame_script() {
+        // Frame zero itself and other invalid values that get coerced into
+        // it should NOOP the Goto.
+        return Ok(());
+    }
+
+    let goto_info = GotoInfo {
+        frame: frame.max(1) as u16,
+        stop_or_play,
+    };
+
+    mc.goto_frame(activation.context, goto_info);
 
     Ok(())
 }
@@ -444,7 +471,7 @@ pub fn goto_frame<'gc>(
 pub fn stop<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -462,7 +489,7 @@ pub fn stop<'gc>(
 pub fn play<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -481,7 +508,7 @@ pub fn play<'gc>(
 pub fn prev_frame<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -499,7 +526,7 @@ pub fn prev_frame<'gc>(
 pub fn next_frame<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -517,22 +544,25 @@ pub fn next_frame<'gc>(
 pub fn prev_scene<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(mc) = this
         .as_display_object()
         .and_then(|dobj| dobj.as_movie_clip())
-    {
-        if let Some(Scene {
+        && let Some(Scene {
             name: _,
             start,
             length: _,
         }) = mc.previous_scene()
-        {
-            mc.goto_frame(activation.context, start, false);
-        }
+    {
+        let goto_info = GotoInfo {
+            frame: start,
+            stop_or_play: StopOrPlay::Play,
+        };
+
+        mc.goto_frame(activation.context, goto_info);
     }
 
     Ok(Value::Undefined)
@@ -542,22 +572,25 @@ pub fn prev_scene<'gc>(
 pub fn next_scene<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(mc) = this
         .as_display_object()
         .and_then(|dobj| dobj.as_movie_clip())
-    {
-        if let Some(Scene {
+        && let Some(Scene {
             name: _,
             start,
             length: _,
         }) = mc.next_scene()
-        {
-            mc.goto_frame(activation.context, start, false);
-        }
+    {
+        let goto_info = GotoInfo {
+            frame: start,
+            stop_or_play: StopOrPlay::Play,
+        };
+
+        mc.goto_frame(activation.context, goto_info);
     }
 
     Ok(Value::Undefined)

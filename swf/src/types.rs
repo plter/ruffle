@@ -7,7 +7,6 @@
 use crate::string::SwfStr;
 use bitflags::bitflags;
 use enum_map::Enum;
-use std::borrow::Cow;
 use std::fmt::{self, Display, Formatter};
 use std::num::NonZeroU8;
 use std::str::FromStr;
@@ -34,7 +33,7 @@ pub use color_matrix_filter::ColorMatrixFilter;
 pub use color_transform::ColorTransform;
 pub use convolution_filter::{ConvolutionFilter, ConvolutionFilterFlags};
 pub use drop_shadow_filter::{DropShadowFilter, DropShadowFilterFlags};
-pub use fixed::{Fixed16, Fixed8};
+pub use fixed::{Fixed8, Fixed16};
 pub use glow_filter::{GlowFilter, GlowFilterFlags};
 pub use gradient_filter::{GradientFilter, GradientFilterFlags};
 pub use matrix::Matrix;
@@ -126,11 +125,11 @@ impl HeaderExt {
     }
 
     /// Returns the header for a loaded image (JPEG, GIF or PNG).
-    pub fn default_with_uncompressed_len(length: i32) -> Self {
+    pub fn default_with_uncompressed_len(length: i32, stage_size: Rectangle<Twips>) -> Self {
         let header = Header {
             compression: Compression::None,
             version: 0,
-            stage_size: Default::default(),
+            stage_size,
             frame_rate: Fixed8::ONE,
             num_frames: 1,
         };
@@ -324,7 +323,7 @@ pub struct PlaceObject<'a> {
     pub filters: Option<Vec<Filter>>,
     pub background_color: Option<Color>,
     pub blend_mode: Option<BlendMode>,
-    pub clip_actions: Option<Vec<ClipAction<'a>>>,
+    pub clip_actions: Option<ClipActions<'a>>,
     pub has_image: bool,
     pub is_bitmap_cached: Option<bool>,
     pub is_visible: Option<bool>,
@@ -358,6 +357,7 @@ pub enum PlaceObjectAction {
     Place(CharacterId),
     Modify,
     Replace(CharacterId),
+    None,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -458,6 +458,12 @@ pub struct ClipAction<'a> {
     pub action_data: &'a [u8],
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClipActions<'a> {
+    pub all_event_flags: ClipEventFlag,
+    pub records: Vec<ClipAction<'a>>,
+}
+
 bitflags! {
     /// An event that can be attached to a MovieClip instance using an `onClipEvent` or `on` block.
     ///
@@ -523,13 +529,13 @@ pub enum Tag<'a> {
         jpeg_data: &'a [u8],
     },
     DefineBitsJpeg3(DefineBitsJpeg3<'a>),
-    DefineBitsLossless(DefineBitsLossless<'a>),
+    DefineBitsLossless(DefineBitsLossless<&'a [u8]>),
     DefineButton(Box<Button<'a>>),
     DefineButton2(Box<Button<'a>>),
     DefineButtonColorTransform(ButtonColorTransform),
     DefineButtonSound(Box<ButtonSounds>),
     DefineEditText(Box<EditText<'a>>),
-    DefineFont(Box<FontV1>),
+    DefineFont(FontV1),
     DefineFont2(Box<Font<'a>>),
     DefineFont4(Font4<'a>),
     DefineFontAlignZones {
@@ -548,8 +554,8 @@ pub enum Tag<'a> {
         id: CharacterId,
         splitter_rect: Rectangle<Twips>,
     },
-    DefineShape(Shape),
-    DefineSound(Box<Sound<'a>>),
+    DefineShape(Box<Shape>),
+    DefineSound(Sound<'a>),
     DefineSprite(Sprite<'a>),
     DefineText(Box<Text>),
     DefineText2(Box<Text>),
@@ -571,6 +577,10 @@ pub enum Tag<'a> {
         url: &'a SwfStr,
         imports: Vec<ExportedAsset<'a>>,
     },
+    ImportAssets2 {
+        url: &'a SwfStr,
+        imports: Vec<ExportedAsset<'a>>,
+    },
     JpegTables(JpegTables<'a>),
     NameCharacter(NameCharacter<'a>),
     SetBackgroundColor(SetBackgroundColor),
@@ -579,8 +589,8 @@ pub enum Tag<'a> {
         tab_index: u16,
     },
     SoundStreamBlock(SoundStreamBlock<'a>),
-    SoundStreamHead(Box<SoundStreamHead>),
-    SoundStreamHead2(Box<SoundStreamHead>),
+    SoundStreamHead(SoundStreamHead),
+    SoundStreamHead2(SoundStreamHead),
     StartSound(StartSound),
     StartSound2 {
         class_name: &'a SwfStr,
@@ -611,7 +621,7 @@ pub struct ExportedAsset<'a> {
     pub name: &'a SwfStr,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct RemoveObject {
     pub depth: Depth,
     pub character_id: Option<CharacterId>,
@@ -1026,6 +1036,8 @@ pub enum AudioCompression {
     Nellymoser16Khz = 4,
     Nellymoser8Khz = 5,
     Nellymoser = 6,
+    G711ALawPCM = 7,
+    G711MuLawPCM = 8,
     Aac = 10,
     Speex = 11,
 }
@@ -1217,7 +1229,7 @@ pub struct Font4<'a> {
 pub struct Glyph {
     pub shape_records: Vec<ShapeRecord>,
     pub code: u16,
-    pub advance: i16,
+    pub advance: u16,
     pub bounds: Option<Rectangle<Twips>>,
 }
 
@@ -1378,10 +1390,10 @@ impl<'a> EditText<'a> {
     }
 
     #[inline]
-    pub fn color(&self) -> Option<&Color> {
+    pub fn color(&self) -> Option<Color> {
         self.flags
             .contains(EditTextFlag::HAS_TEXT_COLOR)
-            .then_some(&self.color)
+            .then_some(self.color)
     }
 
     #[inline]
@@ -1654,6 +1666,10 @@ pub struct FontAlignZone {
     pub width: i16,
     pub bottom: i16,
     pub height: i16,
+    /// Whether the zone is used for alignment along the X axis.
+    pub has_x: bool,
+    /// Whether the zone is used for alignment along the Y axis.
+    pub has_y: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, FromPrimitive, PartialEq)]
@@ -1692,13 +1708,13 @@ impl TextGridFit {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DefineBitsLossless<'a> {
+pub struct DefineBitsLossless<D> {
     pub version: u8,
     pub id: CharacterId,
     pub format: BitmapFormat,
     pub width: u16,
     pub height: u16,
-    pub data: Cow<'a, [u8]>,
+    pub data: D,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1818,26 +1834,35 @@ mod tests {
 
     #[test]
     fn button_conditions_match() {
-        assert!(ButtonActionCondition::OVER_DOWN_TO_OVER_UP
-            .matches(ButtonActionCondition::OVER_DOWN_TO_OVER_UP));
+        assert!(
+            ButtonActionCondition::OVER_DOWN_TO_OVER_UP
+                .matches(ButtonActionCondition::OVER_DOWN_TO_OVER_UP)
+        );
 
-        assert!(!ButtonActionCondition::OVER_DOWN_TO_OVER_UP
-            .matches(ButtonActionCondition::IDLE_TO_OVER_UP));
+        assert!(
+            !ButtonActionCondition::OVER_DOWN_TO_OVER_UP
+                .matches(ButtonActionCondition::IDLE_TO_OVER_UP)
+        );
 
-        assert!((ButtonActionCondition::OVER_DOWN_TO_OVER_UP
-            | ButtonActionCondition::IDLE_TO_OVER_UP)
-            .matches(ButtonActionCondition::IDLE_TO_OVER_UP));
+        assert!(
+            (ButtonActionCondition::OVER_DOWN_TO_OVER_UP | ButtonActionCondition::IDLE_TO_OVER_UP)
+                .matches(ButtonActionCondition::IDLE_TO_OVER_UP)
+        );
 
-        assert!((ButtonActionCondition::OVER_DOWN_TO_OVER_UP
-            | ButtonActionCondition::from_key_code(3))
-        .matches(ButtonActionCondition::OVER_DOWN_TO_OVER_UP));
+        assert!(
+            (ButtonActionCondition::OVER_DOWN_TO_OVER_UP | ButtonActionCondition::from_key_code(3))
+                .matches(ButtonActionCondition::OVER_DOWN_TO_OVER_UP)
+        );
 
-        assert!((ButtonActionCondition::OVER_DOWN_TO_OVER_UP
-            | ButtonActionCondition::from_key_code(3))
-        .matches(ButtonActionCondition::from_key_code(3)));
+        assert!(
+            (ButtonActionCondition::OVER_DOWN_TO_OVER_UP | ButtonActionCondition::from_key_code(3))
+                .matches(ButtonActionCondition::from_key_code(3))
+        );
 
-        assert!(!(ButtonActionCondition::OVER_DOWN_TO_OVER_UP
-            | ButtonActionCondition::from_key_code(3))
-        .matches(ButtonActionCondition::from_key_code(1)));
+        assert!(
+            !(ButtonActionCondition::OVER_DOWN_TO_OVER_UP
+                | ButtonActionCondition::from_key_code(3))
+            .matches(ButtonActionCondition::from_key_code(1))
+        );
     }
 }

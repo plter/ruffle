@@ -1,14 +1,16 @@
 //! `RegExp` impl
 
+use crate::avm2::function::FunctionArgs;
 use ruffle_macros::istr;
 
-use crate::avm2::error::type_error;
-use crate::avm2::object::{ArrayObject, Object, TObject};
+use crate::avm2::Error;
+use crate::avm2::activation::Activation;
+use crate::avm2::error::make_error_1100;
+use crate::avm2::object::{ArrayObject, TObject as _};
+use crate::avm2::parameters::ParametersExt;
 use crate::avm2::regexp::RegExpFlags;
 use crate::avm2::value::Value;
-use crate::avm2::Error;
-use crate::avm2::{activation::Activation, array::ArrayStorage};
-use crate::string::{AvmString, WString};
+use crate::string::AvmString;
 
 pub use crate::avm2::object::reg_exp_allocator;
 
@@ -16,35 +18,32 @@ pub use crate::avm2::object::reg_exp_allocator;
 pub fn init<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(mut regexp) = this.as_regexp_mut(activation.gc()) {
-        let source: AvmString<'gc> = match args.get(0) {
-            Some(Value::Undefined) => istr!(""),
-            Some(Value::Object(Object::RegExpObject(o))) => {
-                if !matches!(args.get(1), Some(Value::Undefined)) {
-                    return Err(Error::AvmError(type_error(
-                        activation,
-                        "Error #1100: Cannot supply flags when constructing one RegExp from another.",
-                        1100,
-                    )?));
+        let source = match args.get_value(0) {
+            Value::Undefined => istr!(""),
+            Value::Object(o) if let Some(re) = o.as_regexp_object() => {
+                if !matches!(args.get_value(1), Value::Undefined) {
+                    return Err(make_error_1100(activation));
                 }
-                let other = o.as_regexp().unwrap();
+
+                let other = re.regexp();
                 regexp.set_source(other.source());
                 regexp.set_flags(other.flags());
+
                 return Ok(Value::Undefined);
             }
-            Some(arg) => arg.coerce_to_string(activation)?,
-            None => istr!(""),
+            arg => arg.coerce_to_string(activation)?,
         };
 
         regexp.set_source(source);
 
-        let flag_chars = match args.get(1) {
-            None | Some(Value::Undefined) => istr!(""),
-            Some(arg) => arg.coerce_to_string(activation)?,
+        let flag_chars = match args.get_value(1) {
+            Value::Undefined => istr!(""),
+            arg => arg.coerce_to_string(activation)?,
         };
 
         let mut flags = RegExpFlags::empty();
@@ -68,24 +67,23 @@ pub fn init<'gc>(
 pub fn call_handler<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this_class = activation.avm2().classes().regexp;
 
-    if args.len() == 1 {
-        let arg = args.get(0).cloned().unwrap();
-        if arg.as_object().and_then(|o| o.as_regexp_object()).is_some() {
-            return Ok(arg);
-        }
+    if let Some(arg) = args.get_optional(0).filter(|_| args.len() == 1)
+        && arg.as_object().and_then(|o| o.as_regexp_object()).is_some()
+    {
+        return Ok(arg);
     }
-    this_class.construct(activation, args)
+    this_class.construct_with_args(activation, args)
 }
 
 /// Implements `RegExp.dotall`
 pub fn get_dotall<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -100,7 +98,7 @@ pub fn get_dotall<'gc>(
 pub fn get_extended<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -115,7 +113,7 @@ pub fn get_extended<'gc>(
 pub fn get_global<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -130,7 +128,7 @@ pub fn get_global<'gc>(
 pub fn get_ignore_case<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -145,7 +143,7 @@ pub fn get_ignore_case<'gc>(
 pub fn get_multiline<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -160,12 +158,12 @@ pub fn get_multiline<'gc>(
 pub fn get_last_index<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(re) = this.as_regexp() {
-        return Ok(re.last_index().into());
+        return Ok(Value::from_usize_lossy(re.last_index()));
     }
 
     Ok(Value::Undefined)
@@ -175,15 +173,13 @@ pub fn get_last_index<'gc>(
 pub fn set_last_index<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(mut re) = this.as_regexp_mut(activation.gc()) {
-        let i = args
-            .get(0)
-            .unwrap_or(&Value::Undefined)
-            .coerce_to_u32(activation)?;
+        // FIXME what is the behavior for negative lastIndex?
+        let i = args.get_i32(0);
         re.set_last_index(i as usize);
     }
 
@@ -194,7 +190,7 @@ pub fn set_last_index<'gc>(
 pub fn get_source<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -209,41 +205,48 @@ pub fn get_source<'gc>(
 pub fn exec<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(mut re) = this.as_regexp_mut(activation.gc()) {
-        let text = args
-            .get(0)
-            .unwrap_or(&Value::Undefined)
-            .coerce_to_string(activation)?;
+        let text = args.get_string(activation, 0);
 
-        let (storage, index) = match re.exec(text) {
-            Some(matched) => {
-                let substrings = matched
-                    .groups()
-                    .map(|range| range.map(|r| WString::from(&text[r])));
-
-                let storage = ArrayStorage::from_iter(substrings.map(|s| match s {
-                    None => Value::Undefined,
-                    Some(s) => AvmString::new(activation.gc(), s).into(),
-                }));
-
-                (storage, matched.start())
-            }
+        let matched = match re.exec(text) {
+            Some(matched) => matched,
             None => return Ok(Value::Null),
         };
 
-        let object = ArrayObject::from_storage(activation, storage);
+        let storage = matched
+            .groups()
+            .map(|range| {
+                range.map_or(Value::Undefined, |range| {
+                    activation.strings().substring(text, range).into()
+                })
+            })
+            .collect();
 
-        object.set_string_property_local(
+        let object = ArrayObject::from_storage(activation.context, storage);
+
+        for (name, range) in matched.named_groups() {
+            let string = range.map_or(istr!(""), |range| {
+                activation.strings().substring(text, range)
+            });
+
+            object.set_dynamic_property(
+                AvmString::new_utf8(activation.gc(), name),
+                string.into(),
+                activation.gc(),
+            );
+        }
+
+        object.set_dynamic_property(
             istr!("index"),
-            Value::Number(index as f64),
-            activation,
-        )?;
+            Value::Number(matched.start() as f64),
+            activation.gc(),
+        );
 
-        object.set_string_property_local(istr!("input"), text.into(), activation)?;
+        object.set_dynamic_property(istr!("input"), text.into(), activation.gc());
 
         return Ok(object.into());
     }
@@ -255,15 +258,12 @@ pub fn exec<'gc>(
 pub fn test<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(mut re) = this.as_regexp_mut(activation.gc()) {
-        let text = args
-            .get(0)
-            .unwrap_or(&Value::Undefined)
-            .coerce_to_string(activation)?;
+        let text = args.get_string(activation, 0);
         return Ok(re.test(text).into());
     }
 

@@ -1,11 +1,14 @@
 //! `flash.net` namespace
 
-use crate::avm2::error::{make_error_1014, make_error_2007, Error1014Type};
+use crate::avm2::error::{Error1014Type, make_error_1014, make_error_2007, make_error_2146};
+use crate::avm2::function::FunctionArgs;
 use crate::avm2::globals::slots::flash_net_url_request as url_request_slots;
 use crate::avm2::object::TObject;
 use crate::avm2::parameters::ParametersExt;
 use crate::avm2::{Activation, Error, Object, Value};
+use crate::avm2_stub_method;
 use crate::backend::navigator::NavigationMethod;
+use crate::config::NetworkingAccessMode;
 use indexmap::IndexMap;
 
 pub mod file_reference;
@@ -55,12 +58,12 @@ fn parse_data<'gc>(
         .urlvariables
         .inner_class_definition();
 
-    if data.is_of_type(activation, urlvariables) {
+    if data.is_of_type(urlvariables) {
         let obj = data
             .as_object()
             .expect("URLVariables object should be Value::Object");
         vars = object_to_index_map(activation, &obj).unwrap_or_default();
-    } else if *data != Value::Null {
+    } else if !matches!(data, Value::Null) {
         let str_data = data.coerce_to_string(activation)?.to_string();
         if !url.contains('?') {
             url.push('?');
@@ -75,11 +78,15 @@ fn parse_data<'gc>(
 pub fn navigate_to_url<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
+    if activation.context.allow_networking != NetworkingAccessMode::All {
+        return Err(make_error_2146(activation, "navigateToURL"));
+    }
+
     let request = args.get_object(activation, 0, "request")?;
 
-    let target = args.get_string(activation, 1)?;
+    let target = args.get_string(activation, 1);
 
     match request.get_slot(url_request_slots::_URL) {
         Value::Null => Err(make_error_2007(activation, "url")),
@@ -92,7 +99,7 @@ pub fn navigate_to_url<'gc>(
             let data = request.get_slot(url_request_slots::_DATA);
             let (url, vars) = parse_data(activation, &url, &data)?;
 
-            activation.context.navigator.navigate_to_url(
+            activation.context.navigator.navigate_to_url_normalized(
                 &url,
                 &target.to_utf8_lossy(),
                 Some((method, vars)),
@@ -103,10 +110,24 @@ pub fn navigate_to_url<'gc>(
     }
 }
 
+/// Implements `flash.net.sendToURL`
+pub fn send_to_url<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    _this: Value<'gc>,
+    _args: FunctionArgs<'_, 'gc>,
+) -> Result<Value<'gc>, Error<'gc>> {
+    if activation.context.allow_networking == NetworkingAccessMode::None {
+        return Err(make_error_2146(activation, "sendToURL"));
+    }
+
+    avm2_stub_method!(activation, "flash.net", "sendToURL");
+    Ok(Value::Undefined)
+}
+
 pub fn register_class_alias<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let name = args.get_string_non_null(activation, 0, "aliasName")?;
     let class_object = args
@@ -121,7 +142,7 @@ pub fn register_class_alias<'gc>(
 pub fn get_class_by_alias<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let name = args.get_string_non_null(activation, 0, "aliasName")?;
 

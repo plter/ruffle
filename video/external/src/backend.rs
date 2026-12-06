@@ -1,13 +1,13 @@
+use crate::decoder::VideoDecoder;
 #[cfg(feature = "openh264")]
 use crate::decoder::openh264::OpenH264Codec;
-use crate::decoder::VideoDecoder;
 
 use ruffle_render::backend::RenderBackend;
 use ruffle_render::bitmap::{BitmapHandle, BitmapInfo, PixelRegion};
+use ruffle_video::VideoStreamHandle;
 use ruffle_video::backend::VideoBackend;
 use ruffle_video::error::Error;
 use ruffle_video::frame::{EncodedFrame, FrameDependency};
-use ruffle_video::VideoStreamHandle;
 use ruffle_video_software::backend::SoftwareVideoBackend;
 use slotmap::SlotMap;
 
@@ -48,7 +48,7 @@ impl Default for ExternalVideoBackend {
 }
 
 impl ExternalVideoBackend {
-    fn make_decoder(&mut self) -> Result<Box<dyn VideoDecoder>, Error> {
+    fn make_decoder(&self) -> Result<Box<dyn VideoDecoder>, Error> {
         #[cfg(feature = "openh264")]
         if let Some(h264_codec) = self.openh264_codec.as_ref() {
             let decoder = Box::new(crate::decoder::openh264::H264Decoder::new(h264_codec));
@@ -180,14 +180,16 @@ impl VideoBackend for ExternalVideoBackend {
                 self.software
                     .decode_video_stream_frame(*handle, encoded_frame, renderer)
             }
-            ProxyOrStream::Owned(stream) => {
-                let frame = stream.decoder.decode_frame(encoded_frame)?;
-
-                let w = frame.width();
-                let h = frame.height();
+            ProxyOrStream::Owned(stream) => stream.decoder.decode_frame(encoded_frame, |frame| {
+                let width = frame.width();
+                let height = frame.height();
 
                 let handle = if let Some(bitmap) = stream.bitmap.clone() {
-                    renderer.update_texture(&bitmap, frame, PixelRegion::for_whole_size(w, h))?;
+                    renderer.update_texture(
+                        &bitmap,
+                        frame,
+                        PixelRegion::for_whole_size(width, height),
+                    )?;
                     bitmap
                 } else {
                     renderer.register_bitmap(frame)?
@@ -196,10 +198,10 @@ impl VideoBackend for ExternalVideoBackend {
 
                 Ok(BitmapInfo {
                     handle,
-                    width: w as u16,
-                    height: h as u16,
+                    width,
+                    height,
                 })
-            }
+            }),
         }
     }
 }

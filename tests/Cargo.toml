@@ -5,6 +5,7 @@ edition.workspace = true
 homepage.workspace = true
 license.workspace = true
 repository.workspace = true
+rust-version.workspace = true
 version.workspace = true
 
 [lints]
@@ -19,22 +20,27 @@ imgtests = [
     "ruffle_test_framework/ruffle_video_software",
     "ruffle_test_framework/ruffle_video_external",
 ]
+freetype = ["ruffle_test_framework/freetype"]
 jpegxr = ["ruffle_test_framework/jpegxr"]
 lzma = ["ruffle_test_framework/lzma"]
 
 [dependencies]
 ruffle_render_wgpu = { path = "../render/wgpu", optional = true }
-regex = "1.11.1"
+ruffle_fs_tests_runner = { path = "fs-tests-runner" }
+ruffle_test_framework = { path = "framework", features = ["clap"] }
+clap = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
+temp-dir = "0.2.0"
+ruffle_core = { path = "../core" }
 
 [dev-dependencies]
-ruffle_core = { path = "../core", features = ["deterministic", "timeline_debug", "avm_debug", "audio", "mp3", "aac", "default_font"] }
-ruffle_test_framework = { path = "framework" }
-libtest-mimic = "0.8.1"
-walkdir = { workspace = true }
-anyhow = { workspace = true }
-image = { workspace = true, features  = ["png"] }
+ruffle_core = { path = "../core", features = ["timeline_debug", "avm2_debug", "audio", "mp3", "aac", "default_font"] }
+libtest-mimic = { workspace = true }
+image = { workspace = true, features = ["png"] }
 futures = { workspace = true }
-env_logger = "0.11.8"
+env_logger = "0.11.10"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 

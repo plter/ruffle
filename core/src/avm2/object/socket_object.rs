@@ -1,12 +1,14 @@
-use crate::avm2::bytearray::{ByteArrayError, Endian, ObjectEncoding};
-use crate::avm2::error::{make_error_2006, Error};
-use crate::avm2::object::script_object::ScriptObjectData;
-use crate::avm2::object::{ClassObject, Object, ObjectPtr, TObject};
 use crate::avm2::Activation;
+use crate::avm2::bytearray::{ByteArrayError, Endian, ObjectEncoding};
+use crate::avm2::error::{Error, Error2006Type, make_error_2006};
+use crate::avm2::object::script_object::ScriptObjectData;
+use crate::avm2::object::{ClassObject, Object, TObject};
 use crate::socket::SocketHandle;
 use gc_arena::GcWeak;
 use gc_arena::{Collect, Gc};
+use ruffle_common::utils::HasPrefixField;
 use std::cell::{Cell, RefCell, RefMut};
+use std::collections::VecDeque;
 use std::fmt;
 
 /// A class instance allocator that allocates ShaderData objects.
@@ -25,7 +27,7 @@ pub fn socket_allocator<'gc>(
             object_encoding: Cell::new(ObjectEncoding::Amf3),
             timeout: Cell::new(0),
             handle: Cell::new(None),
-            read_buffer: RefCell::new(vec![]),
+            read_buffer: RefCell::new(VecDeque::new()),
             write_buffer: RefCell::new(vec![]),
         },
     ))
@@ -42,58 +44,46 @@ pub struct SocketObjectWeak<'gc>(pub GcWeak<'gc, SocketObjectData<'gc>>);
 
 impl<'gc> TObject<'gc> for SocketObject<'gc> {
     fn gc_base(&self) -> Gc<'gc, ScriptObjectData<'gc>> {
-        // SAFETY: Object data is repr(C), and a compile-time assert ensures
-        // that the ScriptObjectData stays at offset 0 of the struct- so the
-        // layouts are compatible
-
-        unsafe { Gc::cast(self.0) }
-    }
-
-    fn as_ptr(&self) -> *const ObjectPtr {
-        Gc::as_ptr(self.0) as *const ObjectPtr
-    }
-
-    fn as_socket(&self) -> Option<SocketObject<'gc>> {
-        Some(*self)
+        HasPrefixField::as_prefix_gc(self.0)
     }
 }
 
 impl<'gc> SocketObject<'gc> {
-    pub fn endian(&self) -> Endian {
+    pub fn endian(self) -> Endian {
         self.0.endian.get()
     }
 
-    pub fn set_endian(&self, endian: Endian) {
+    pub fn set_endian(self, endian: Endian) {
         self.0.endian.set(endian)
     }
 
-    pub fn object_encoding(&self) -> ObjectEncoding {
+    pub fn object_encoding(self) -> ObjectEncoding {
         self.0.object_encoding.get()
     }
 
-    pub fn set_object_encoding(&self, object_encoding: ObjectEncoding) {
+    pub fn set_object_encoding(self, object_encoding: ObjectEncoding) {
         self.0.object_encoding.set(object_encoding)
     }
 
-    pub fn timeout(&self) -> u32 {
+    pub fn timeout(self) -> u32 {
         self.0.timeout.get()
     }
 
-    pub fn set_timeout(&self, timeout: u32) {
+    pub fn set_timeout(self, timeout: u32) {
         // NOTE: When a timeout of smaller than 250 milliseconds is provided,
         //       we clamp it to 250 milliseconds.
         self.0.timeout.set(std::cmp::max(250, timeout));
     }
 
-    pub fn handle(&self) -> Option<SocketHandle> {
+    pub fn handle(self) -> Option<SocketHandle> {
         self.0.handle.get()
     }
 
-    pub fn set_handle(&self, handle: SocketHandle) -> Option<SocketHandle> {
+    pub fn set_handle(self, handle: SocketHandle) -> Option<SocketHandle> {
         self.0.handle.replace(Some(handle))
     }
 
-    pub fn read_buffer(&self) -> RefMut<'_, Vec<u8>> {
+    pub fn read_buffer(&self) -> RefMut<'_, VecDeque<u8>> {
         self.0.read_buffer.borrow_mut()
     }
 
@@ -101,7 +91,7 @@ impl<'gc> SocketObject<'gc> {
         self.0.write_buffer.borrow_mut()
     }
 
-    pub fn read_bytes(&self, amnt: usize) -> Result<Vec<u8>, ByteArrayError> {
+    pub fn read_bytes(self, amnt: usize) -> Result<Vec<u8>, ByteArrayError> {
         let mut buf = self.read_buffer();
 
         if amnt > buf.len() {
@@ -114,22 +104,22 @@ impl<'gc> SocketObject<'gc> {
         Ok(bytes.collect())
     }
 
-    pub fn write_bytes(&self, bytes: &[u8]) {
+    pub fn write_bytes(self, bytes: &[u8]) {
         self.0.write_buffer.borrow_mut().extend_from_slice(bytes)
     }
 
-    pub fn read_boolean(&self) -> Result<bool, ByteArrayError> {
+    pub fn read_boolean(self) -> Result<bool, ByteArrayError> {
         Ok(self.read_bytes(1)? != [0])
     }
 
-    pub fn write_boolean(&self, val: bool) {
+    pub fn write_boolean(self, val: bool) {
         self.write_bytes(&[val as u8; 1])
     }
 
     /// Same as `read_bytes`, but:
     /// - cuts the result at the first null byte to recreate a bug in FP
     /// - strips off an optional UTF8 BOM at the beginning
-    pub fn read_utf_bytes(&self, amnt: usize) -> Result<Vec<u8>, ByteArrayError> {
+    pub fn read_utf_bytes(self, amnt: usize) -> Result<Vec<u8>, ByteArrayError> {
         let mut bytes = &*self.read_bytes(amnt)?;
         if let Some(without_bom) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
             bytes = without_bom;
@@ -140,7 +130,7 @@ impl<'gc> SocketObject<'gc> {
         Ok(bytes.to_vec())
     }
 
-    pub fn read_utf(&self) -> Result<Vec<u8>, ByteArrayError> {
+    pub fn read_utf(self) -> Result<Vec<u8>, ByteArrayError> {
         let len = self.read_unsigned_short()?;
         let val = self.read_utf_bytes(len.into())?;
         Ok(val)
@@ -148,7 +138,7 @@ impl<'gc> SocketObject<'gc> {
 
     // Writes a UTF String into the buffer, with its length as a prefix
     pub fn write_utf(
-        &self,
+        self,
         activation: &mut Activation<'_, 'gc>,
         utf_string: &str,
     ) -> Result<(), Error<'gc>> {
@@ -157,7 +147,7 @@ impl<'gc> SocketObject<'gc> {
             self.write_bytes(utf_string.as_bytes());
             Ok(())
         } else {
-            Err(make_error_2006(activation))
+            Err(make_error_2006(activation, Error2006Type::RangeError))
         }
     }
 }
@@ -196,7 +186,7 @@ macro_rules! impl_read{
 impl_write!(write_float f32, write_double f64, write_int i32, write_unsigned_int u32, write_short i16, write_unsigned_short u16);
 impl_read!(read_float 4; f32, read_double 8; f64, read_int 4; i32, read_unsigned_int 4; u32, read_short 2; i16, read_unsigned_short 2; u16, read_byte 1; i8, read_unsigned_byte 1; u8);
 
-#[derive(Collect)]
+#[derive(Collect, HasPrefixField)]
 #[collect(no_drop)]
 #[repr(C, align(8))]
 pub struct SocketObjectData<'gc> {
@@ -210,13 +200,9 @@ pub struct SocketObjectData<'gc> {
     /// Socket connection timeout in milliseconds.
     timeout: Cell<u32>,
 
-    read_buffer: RefCell<Vec<u8>>,
+    read_buffer: RefCell<VecDeque<u8>>,
     write_buffer: RefCell<Vec<u8>>,
 }
-
-const _: () = assert!(std::mem::offset_of!(SocketObjectData, base) == 0);
-const _: () =
-    assert!(std::mem::align_of::<SocketObjectData>() == std::mem::align_of::<ScriptObjectData>());
 
 impl fmt::Debug for SocketObject<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

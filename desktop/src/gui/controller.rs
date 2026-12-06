@@ -1,8 +1,10 @@
+use super::dialogs::export_bundle_dialog::ExportBundleDialogConfiguration;
+use super::{DialogDescriptor, FilePicker};
 use crate::backends::DesktopUiBackend;
 use crate::custom_event::RuffleEvent;
 use crate::gui::movie::{MovieView, MovieViewRenderer};
 use crate::gui::theme::ThemeController;
-use crate::gui::{RuffleGui, MENU_HEIGHT};
+use crate::gui::{MENU_HEIGHT, RuffleGui};
 use crate::player::{LaunchOptions, PlayerController};
 use crate::preferences::GlobalPreferences;
 use anyhow::anyhow;
@@ -10,21 +12,23 @@ use egui::{Context, FontData, FontDefinitions, ViewportId};
 use fontdb::{Database, Family, Query, Source};
 use ruffle_core::events::{ImeCursorArea, ImePurpose};
 use ruffle_core::{Player, PlayerEvent};
-use ruffle_render_wgpu::backend::{request_adapter_and_device, WgpuRenderBackend};
+use ruffle_frontend_utils::content::ContentDescriptor;
+use ruffle_render_wgpu::backend::{
+    WgpuRenderBackend, create_wgpu_instance, request_adapter_and_device,
+};
 use ruffle_render_wgpu::descriptors::Descriptors;
 use ruffle_render_wgpu::utils::{format_list, get_backend_names};
 use std::any::Any;
+use std::fs::File;
+use std::path::Path;
 use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
 use url::Url;
-use wgpu::SurfaceError;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::EventLoopProxy;
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{ImePurpose as WinitImePurpose, Theme, Window};
-
-use super::{DialogDescriptor, FilePicker};
 
 /// Integration layer connecting wgpu+winit to egui.
 pub struct GuiController {
@@ -44,6 +48,8 @@ pub struct GuiController {
     /// If this is set, we should not render the main menu.
     no_gui: bool,
     theme_controller: ThemeController,
+    #[cfg(feature = "tracy_images")]
+    tracy_frame_captures: crate::tracy::FrameCapturesHolder,
 }
 
 impl GuiController {
@@ -55,16 +61,14 @@ impl GuiController {
         initial_movie_url: Option<Url>,
         no_gui: bool,
     ) -> anyhow::Result<Self> {
-        let (instance, backend) = create_wgpu_instance(preferences.graphics_backends().into())?;
-        let surface = unsafe {
-            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::from_window(window.as_ref())?)
-        }?;
+        let (instance, backend) =
+            select_wgpu_backend(preferences.graphics_backends().into(), &window)?;
+        let surface = instance.create_surface(window.clone())?;
         let (adapter, device, queue) = futures::executor::block_on(request_adapter_and_device(
             backend,
             &instance,
             Some(&surface),
             preferences.graphics_power_preference().into(),
-            preferences.cli.trace_path(),
         ))
         .map_err(|e| anyhow!(e.to_string()))?;
         let adapter_info = adapter.get_info();
@@ -74,18 +78,30 @@ impl GuiController {
             adapter_info.name,
             adapter_info.device_type
         );
-        let surface_format = surface
-            .get_capabilities(&adapter)
-            .formats
-            .first()
-            .cloned()
-            .expect("At least one format should be supported");
+        let preferred_formats = [
+            // by egui
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Bgra8Unorm,
+        ];
+        let supported_formats = surface.get_capabilities(&adapter).formats;
+        let surface_format = preferred_formats
+            .iter()
+            .find(|format| supported_formats.contains(format))
+            .copied()
+            .unwrap_or_else(|| {
+                supported_formats
+                    .first()
+                    .copied()
+                    .expect("At least one format should be supported")
+            });
+        tracing::info!("Using surface format {:?}", surface_format);
         let size = window.inner_size();
         surface.configure(
             &device,
             &wgpu::SurfaceConfiguration {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 format: surface_format,
+                color_space: wgpu::SurfaceColorSpace::Auto,
                 width: size.width,
                 height: size.height,
                 present_mode: Default::default(),
@@ -96,6 +112,10 @@ impl GuiController {
         );
         let descriptors = Descriptors::new(instance, adapter, device, queue);
         let egui_ctx = Context::default();
+        // The rest of the desktop UI (menu bar offset, movie viewport, egui-wgpu
+        // screen descriptor) assumes egui's pixels_per_point equals the window
+        // scale factor, so egui's own UI zoom would break the layout.
+        egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
 
         let theme_controller = futures::executor::block_on(ThemeController::new(
             window.clone(),
@@ -119,20 +139,34 @@ impl GuiController {
             size.height,
             window.scale_factor(),
         ));
-        let egui_renderer =
-            egui_wgpu::Renderer::new(&descriptors.device, surface_format, None, 1, true);
+        let egui_renderer = egui_wgpu::Renderer::new(
+            &descriptors.device,
+            surface_format,
+            egui_wgpu::RendererOptions {
+                msaa_samples: 1,
+                depth_stencil_format: None,
+                dithering: false,
+                predictable_texture_filtering: false,
+            },
+        );
         let descriptors = Arc::new(descriptors);
         let gui = RuffleGui::new(
             Arc::downgrade(&window),
             event_loop,
-            initial_movie_url.clone(),
+            initial_movie_url.map(|url| ContentDescriptor {
+                url,
+                root_content_path: None,
+            }),
             LaunchOptions::from(&preferences),
             preferences.clone(),
         );
-        let system_fonts = load_system_fonts(font_database, preferences.language().to_owned());
+        let system_fonts = load_system_fonts(font_database, preferences.language());
         egui_winit.egui_ctx().set_fonts(system_fonts);
 
         egui_extras::install_image_loaders(egui_winit.egui_ctx());
+
+        #[cfg(feature = "tracy_images")]
+        let tracy_frame_captures = crate::tracy::FrameCapturesHolder::new(&descriptors.device);
 
         Ok(Self {
             descriptors,
@@ -148,6 +182,8 @@ impl GuiController {
             size,
             no_gui,
             theme_controller,
+            #[cfg(feature = "tracy_images")]
+            tracy_frame_captures,
         })
     }
 
@@ -174,12 +210,13 @@ impl GuiController {
         }
     }
 
-    pub fn reconfigure_surface(&mut self) {
+    pub fn reconfigure_surface(&self) {
         self.surface.configure(
             &self.descriptors.device,
             &wgpu::SurfaceConfiguration {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 format: self.surface_format,
+                color_space: wgpu::SurfaceColorSpace::Auto,
                 width: self.size.width,
                 height: self.size.height,
                 present_mode: Default::default(),
@@ -236,19 +273,23 @@ impl GuiController {
         &mut self,
         player: &mut PlayerController,
         opt: LaunchOptions,
-        movie_url: Url,
+        content_descriptor: ContentDescriptor,
     ) {
+        tracing::info!("Opening {}", content_descriptor.describe());
+
         self.close_movie(player);
         let movie_view = MovieView::new(
             self.movie_view_renderer.clone(),
             &self.descriptors.device,
             self.size.width,
             self.size.height,
+            #[cfg(feature = "tracy_images")]
+            self.tracy_frame_captures.clone(),
         );
-        player.create(&opt, &movie_url, movie_view);
+        player.create(&opt, &content_descriptor, movie_view);
         self.gui.on_player_created(
             opt,
-            movie_url,
+            content_descriptor,
             player
                 .get()
                 .expect("Player must exist after being created."),
@@ -276,8 +317,16 @@ impl GuiController {
 
     pub fn render(&mut self, mut player: Option<MutexGuard<Player>>) {
         let surface_texture = match self.surface.get_current_texture() {
-            Ok(surface_texture) => surface_texture,
-            Err(e @ (SurfaceError::Lost | SurfaceError::Outdated)) => {
+            wgpu::CurrentSurfaceTexture::Success(surface_texture) => surface_texture,
+            wgpu::CurrentSurfaceTexture::Suboptimal(surface_texture) => {
+                // The acquired texture is still usable - no reason to waste
+                // this frame. The surface should ideally be reconfigured
+                // before the next acquire; usually a resize event arrives and
+                // does that, but not always (e.g. on a display transform
+                // change) - we accept staying suboptimal in that case for now.
+                surface_texture
+            }
+            state @ (wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated) => {
                 // Reconfigure the surface if lost or outdated.
                 // Some sources suggest ignoring `Outdated` and waiting for the next frame,
                 // but I suspect this advice is related explicitly to resizing,
@@ -286,32 +335,45 @@ impl GuiController {
                 // to become outdated (resolution / refresh rate change, some internal
                 // platform-specific reasons, wgpu bugs?).
                 // Testing on Vulkan shows that reconfiguring the surface works in that case.
-                tracing::warn!("Surface became unavailable: {:?}, reconfiguring", e);
+                tracing::warn!("Surface became unavailable: {:?}, reconfiguring", state);
                 self.reconfigure_surface();
                 return;
             }
-            Err(e @ SurfaceError::Timeout) => {
-                // An operation related to the surface took too long to complete.
-                // This error may happen due to many reasons (GPU overload, GPU driver bugs, etc.),
-                // the best thing we can do is skip a frame and wait.
-                tracing::warn!("Surface became unavailable: {:?}, skipping a frame", e);
+            wgpu::CurrentSurfaceTexture::Timeout => {
+                // Acquiring the frame took too long (a full second, as of wgpu 29).
+                // The best thing we can do is skip a frame and wait.
+                tracing::warn!("Surface acquisition timed out, skipping a frame");
                 return;
             }
-            Err(SurfaceError::OutOfMemory) => {
-                // Cannot help with that :(
-                panic!("wgpu: Out of memory: no more memory left to allocate a new frame");
+            wgpu::CurrentSurfaceTexture::Occluded => {
+                // The window is occluded (e.g. minimized or fully covered by
+                // another window), so there is no point in drawing anything.
+                // We normally don't even get here, as `WindowEvent::Occluded`
+                // makes us skip rendering entirely - but the two can race, and
+                // not every platform reports occlusion through winit.
+                // Unlike `Timeout`, this returns immediately, so it would repeat
+                // at the movie's frame rate: keep it quiet, it's not an error.
+                tracing::trace!("Surface is occluded, skipping a frame");
+                return;
             }
-            Err(SurfaceError::Other) => {
+            wgpu::CurrentSurfaceTexture::Validation => {
                 // Generic error, not much we can do.
-                panic!("wgpu: Acquiring a texture failed with a generic error");
+                panic!("wgpu: Acquiring a texture failed with a validation error");
             }
         };
 
+        #[cfg(feature = "tracy_images")]
+        if player.is_none() {
+            self.tracy_frame_captures
+                .set_target(&self.descriptors.device, None);
+        }
+
         let raw_input = self.egui_winit.take_egui_input(&self.window);
         let show_menu = self.window.fullscreen().is_none() && !self.no_gui;
-        let mut full_output = self.egui_winit.egui_ctx().run(raw_input, |context| {
+        let mut full_output = self.egui_winit.egui_ctx().run_ui(raw_input, |ui| {
             self.gui.update(
-                context,
+                self.egui_winit.egui_ctx(),
+                ui,
                 show_menu,
                 player.as_deref_mut(),
                 if show_menu {
@@ -328,13 +390,13 @@ impl GuiController {
             .repaint_delay;
 
         // If we're not in a UI, tell egui which cursor we prefer to use instead
-        if !self.egui_winit.egui_ctx().wants_pointer_input() {
-            if let Some(player) = player.as_deref() {
-                full_output.platform_output.cursor_icon =
-                    <dyn Any>::downcast_ref::<DesktopUiBackend>(player.ui())
-                        .unwrap_or_else(|| panic!("UI Backend should be DesktopUiBackend"))
-                        .cursor();
-            }
+        if !self.egui_winit.egui_ctx().egui_wants_pointer_input()
+            && let Some(player) = player.as_deref()
+        {
+            full_output.platform_output.cursor_icon =
+                <dyn Any>::downcast_ref::<DesktopUiBackend>(player.ui())
+                    .unwrap_or_else(|| panic!("UI Backend should be DesktopUiBackend"))
+                    .cursor();
         }
         self.egui_winit
             .handle_platform_output(&self.window, full_output.platform_output);
@@ -357,13 +419,15 @@ impl GuiController {
                     label: Some("egui encoder"),
                 });
 
-        for (id, image_delta) in &full_output.textures_delta.set {
-            self.egui_renderer.update_texture(
-                &self.descriptors.device,
-                &self.descriptors.queue,
-                *id,
-                image_delta,
-            );
+        for (id, image_deltas) in full_output.textures_delta.set.drain() {
+            for image_delta in &image_deltas {
+                self.egui_renderer.update_texture(
+                    &self.descriptors.device,
+                    &self.descriptors.queue,
+                    id,
+                    image_delta,
+                );
+            }
         }
 
         let mut command_buffers = self.egui_renderer.update_buffers(
@@ -373,6 +437,19 @@ impl GuiController {
             &clipped_primitives,
             &screen_descriptor,
         );
+
+        // Debug tools draw over the movie and can modify it. While any of them
+        // is open, show that right away, instead of waiting for the movie to
+        // render on its own. This happens after updating the GUI, so that
+        // the changes made in this pass are visible.
+        //
+        // TODO This does not match how Flash renders the movie, maybe put that
+        //      behind a setting?
+        if let Some(player) = player.as_deref_mut()
+            && player.debug_ui().has_open_windows()
+        {
+            player.render();
+        }
 
         let movie_view = if let Some(player) = player.as_deref_mut() {
             let renderer =
@@ -395,6 +472,7 @@ impl GuiController {
                             load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                             store: wgpu::StoreOp::Store,
                         },
+                        depth_slice: None,
                     })],
                     label: Some("egui_render"),
                     ..Default::default()
@@ -407,16 +485,31 @@ impl GuiController {
 
             self.egui_renderer
                 .render(&mut render_pass, &clipped_primitives, &screen_descriptor);
-        }
 
-        for id in &full_output.textures_delta.free {
-            self.egui_renderer.free_texture(id);
+            #[cfg(feature = "tracy_images")]
+            {
+                drop(render_pass);
+                self.tracy_frame_captures
+                    .capture_frame(&self.descriptors.device, &mut encoder);
+            }
         }
 
         command_buffers.push(encoder.finish());
         self.descriptors.queue.submit(command_buffers);
+
+        // Free textures only after submitting the command buffer that may still
+        // reference them.  Destroying a texture before its usage is submitted
+        // causes a wgpu validation panic.
+        for id in full_output.textures_delta.free.drain() {
+            self.egui_renderer.free_texture(&id);
+        }
+
         self.window.pre_present_notify();
-        surface_texture.present();
+        self.descriptors.queue.present(surface_texture);
+        #[cfg(feature = "tracy")]
+        tracing_tracy::client::frame_mark();
+        #[cfg(feature = "tracy_images")]
+        self.tracy_frame_captures.finish_frame();
     }
 
     pub fn show_context_menu(
@@ -460,13 +553,29 @@ impl GuiController {
             PhysicalSize::new(cursor_area.width, cursor_area.height),
         );
     }
+
+    pub fn export_bundle(&mut self) {
+        let Some(content_descriptor) = self.gui.dialogs.saved_content_descriptor() else {
+            return;
+        };
+
+        let launch_options = self.gui.dialogs.saved_launch_options();
+        let player_options = launch_options.player.clone();
+        self.gui
+            .dialogs
+            .open_dialog(DialogDescriptor::ExportBundle(Box::new(
+                ExportBundleDialogConfiguration::new(content_descriptor, player_options),
+            )));
+        self.gui.on_player_destroyed();
+    }
 }
 
-fn create_wgpu_instance(
+fn select_wgpu_backend(
     preferred_backends: wgpu::Backends,
+    window: &Arc<Window>,
 ) -> anyhow::Result<(wgpu::Instance, wgpu::Backends)> {
     for backend in preferred_backends.iter() {
-        if let Some(instance) = try_wgpu_backend(backend) {
+        if let Some(instance) = try_wgpu_backend(backend, window.clone()) {
             tracing::info!(
                 "Using preferred backend {}",
                 format_list(&get_backend_names(backend), "and")
@@ -481,7 +590,7 @@ fn create_wgpu_instance(
     );
 
     for backend in wgpu::Backends::all() - preferred_backends {
-        if let Some(instance) = try_wgpu_backend(backend) {
+        if let Some(instance) = try_wgpu_backend(backend, window.clone()) {
             tracing::info!(
                 "Using fallback backend {}",
                 format_list(&get_backend_names(backend), "and")
@@ -495,13 +604,13 @@ fn create_wgpu_instance(
     ))
 }
 
-fn try_wgpu_backend(backend: wgpu::Backends) -> Option<wgpu::Instance> {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-        backends: backend,
-        flags: wgpu::InstanceFlags::default().with_env(),
-        ..Default::default()
-    });
-    if instance.enumerate_adapters(backend).is_empty() {
+fn try_wgpu_backend(backend: wgpu::Backends, window: Arc<Window>) -> Option<wgpu::Instance> {
+    let instance = create_wgpu_instance(
+        backend,
+        wgpu::BackendOptions::default(),
+        Some(Box::new(window)),
+    );
+    if futures::executor::block_on(instance.enumerate_adapters(backend)).is_empty() {
         None
     } else {
         Some(instance)
@@ -579,6 +688,7 @@ fn load_system_fonts(
         4,
         vec![
             Family::Name("Noto Sans Hebrew"), // Open font
+            Family::Name("Tahoma"),           // Windows
         ],
     ));
 
@@ -587,6 +697,16 @@ fn load_system_fonts(
         5,
         vec![
             Family::Name("Noto Sans Arabic"), // Open font
+            Family::Name("Tahoma"),           // Windows
+        ],
+    ));
+
+    // Thai
+    queries.push((
+        6,
+        vec![
+            Family::Name("Noto Sans Thai"), // Open font
+            Family::Name("Tahoma"),         // Windows
         ],
     ));
 
@@ -629,7 +749,7 @@ fn register_family_font(
         }
     };
 
-    tracing::info!("Registering font {name} as {family}");
+    tracing::debug!("Registering font {name} as {family}");
 
     fd.font_data.insert(name.clone(), fontdata.into());
     fd.families.entry(family).or_default().push(name);
@@ -653,11 +773,16 @@ fn load_system_font(
         .expect("id not found in font database");
 
     let mut fontdata = match src {
-        Source::File(path) => {
-            let data = std::fs::read(path)?;
-            egui::FontData::from_owned(data)
+        Source::File(path) | Source::SharedFile(path, _) => {
+            let data = mmap_system_font(&path)?;
+
+            // egui accepts only static data, so we have to leak mmapped fonts.
+            // This is acceptable, as we're doing it only once.
+            let data = Box::leak(Box::new(data));
+
+            egui::FontData::from_static(data)
         }
-        Source::Binary(bin) | Source::SharedFile(_, bin) => {
+        Source::Binary(bin) => {
             let data = bin.as_ref().as_ref().to_vec();
             egui::FontData::from_owned(data)
         }
@@ -665,4 +790,15 @@ fn load_system_font(
     fontdata.index = index;
 
     Ok((name, fontdata))
+}
+
+fn mmap_system_font(path: &Path) -> anyhow::Result<memmap2::Mmap> {
+    let file = File::open(path).map_err(|e| anyhow!("Couldn't open font file at {path:?}: {e}"))?;
+
+    // SAFETY: We have to assume that the font file won't change.
+    // This assumption is realistic, as we're using system fonts only.
+    let mmap = unsafe { memmap2::Mmap::map(&file) };
+
+    let mmap = mmap.map_err(|e| anyhow!("Failed to mmap font file at {path:?}: {e}"))?;
+    Ok(mmap)
 }

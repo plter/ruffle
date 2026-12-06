@@ -1,15 +1,14 @@
+use crate::buffer_builder::BufferBuilder;
 use crate::filters::{FilterVertex, Filters};
 use crate::layouts::BindLayouts;
-use crate::pipelines::VERTEX_BUFFERS_DESCRIPTION_POS;
 use crate::shaders::Shaders;
-use crate::{
-    create_buffer_with_data, BitmapSamplers, Pipelines, PosColorVertex, PosVertex,
-    TextureTransforms,
-};
+use crate::{BitmapSamplers, Pipelines, PosColorVertex, PosUvVertex, PosVertex};
 use fnv::FnvHashMap;
 use std::fmt::Debug;
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use wgpu::Backend;
+use wgpu::util::DeviceExt;
 
 pub struct Descriptors {
     pub wgpu_instance: wgpu::Instance,
@@ -22,7 +21,6 @@ pub struct Descriptors {
     pub bind_layouts: BindLayouts,
     pub quad: Quad,
     copy_pipeline: Mutex<FnvHashMap<(u32, wgpu::TextureFormat), wgpu::RenderPipeline>>,
-    copy_srgb_pipeline: Mutex<FnvHashMap<(u32, wgpu::TextureFormat), wgpu::RenderPipeline>>,
     pub shaders: Shaders,
     pipelines: Mutex<FnvHashMap<(u32, wgpu::TextureFormat), Arc<Pipelines>>>,
     pub filters: Filters,
@@ -60,79 +58,10 @@ impl Descriptors {
             bind_layouts,
             quad,
             copy_pipeline: Default::default(),
-            copy_srgb_pipeline: Default::default(),
             shaders,
             pipelines: Default::default(),
             filters,
         }
-    }
-
-    pub fn copy_srgb_pipeline(
-        &self,
-        format: wgpu::TextureFormat,
-        msaa_sample_count: u32,
-    ) -> wgpu::RenderPipeline {
-        let mut pipelines = self
-            .copy_srgb_pipeline
-            .lock()
-            .expect("Pipelines should not be already locked");
-        pipelines
-            .entry((msaa_sample_count, format))
-            .or_insert_with(|| {
-                let copy_texture_pipeline_layout =
-                    &self
-                        .device
-                        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                            label: create_debug_label!("Copy sRGB pipeline layout").as_deref(),
-                            bind_group_layouts: &[
-                                &self.bind_layouts.globals,
-                                &self.bind_layouts.transforms,
-                                &self.bind_layouts.bitmap,
-                            ],
-                            push_constant_ranges: &[],
-                        });
-                self.device
-                    .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                        label: create_debug_label!("Copy sRGB pipeline").as_deref(),
-                        layout: Some(copy_texture_pipeline_layout),
-                        vertex: wgpu::VertexState {
-                            module: &self.shaders.copy_srgb_shader,
-                            entry_point: Some("main_vertex"),
-                            buffers: &VERTEX_BUFFERS_DESCRIPTION_POS,
-                            compilation_options: Default::default(),
-                        },
-                        fragment: Some(wgpu::FragmentState {
-                            module: &self.shaders.copy_srgb_shader,
-                            entry_point: Some("main_fragment"),
-                            targets: &[Some(wgpu::ColorTargetState {
-                                format,
-                                // All of our blending has been done by now, so we want
-                                // to overwrite the target pixels without any blending
-                                blend: Some(wgpu::BlendState::REPLACE),
-                                write_mask: Default::default(),
-                            })],
-                            compilation_options: Default::default(),
-                        }),
-                        primitive: wgpu::PrimitiveState {
-                            topology: wgpu::PrimitiveTopology::TriangleList,
-                            strip_index_format: None,
-                            front_face: wgpu::FrontFace::Ccw,
-                            cull_mode: None,
-                            polygon_mode: wgpu::PolygonMode::default(),
-                            unclipped_depth: false,
-                            conservative: false,
-                        },
-                        depth_stencil: None,
-                        multisample: wgpu::MultisampleState {
-                            count: msaa_sample_count,
-                            mask: !0,
-                            alpha_to_coverage_enabled: false,
-                        },
-                        multiview: None,
-                        cache: None,
-                    })
-            })
-            .clone()
     }
 
     pub fn copy_pipeline(
@@ -152,12 +81,8 @@ impl Descriptors {
                         .device
                         .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                             label: create_debug_label!("Copy pipeline layout").as_deref(),
-                            bind_group_layouts: &[
-                                &self.bind_layouts.globals,
-                                &self.bind_layouts.transforms,
-                                &self.bind_layouts.bitmap,
-                            ],
-                            push_constant_ranges: &[],
+                            bind_group_layouts: &[None, None, Some(&self.bind_layouts.bitmap)],
+                            immediate_size: 0,
                         });
                 self.device
                     .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -166,7 +91,7 @@ impl Descriptors {
                         vertex: wgpu::VertexState {
                             module: &self.shaders.copy_shader,
                             entry_point: Some("main_vertex"),
-                            buffers: &VERTEX_BUFFERS_DESCRIPTION_POS,
+                            buffers: &[],
                             compilation_options: Default::default(),
                         },
                         fragment: Some(wgpu::FragmentState {
@@ -196,7 +121,7 @@ impl Descriptors {
                             mask: !0,
                             alpha_to_coverage_enabled: false,
                         },
-                        multiview: None,
+                        multiview_mask: None,
                         cache: None,
                     })
             })
@@ -224,133 +149,125 @@ impl Descriptors {
 }
 
 pub struct Quad {
-    pub vertices_pos: wgpu::Buffer,
-    pub vertices_pos_color: wgpu::Buffer,
-    pub filter_vertices: wgpu::Buffer,
-    pub indices: wgpu::Buffer,
-    pub indices_line: wgpu::Buffer,
-    pub indices_line_rect: wgpu::Buffer,
-    pub texture_transforms: wgpu::Buffer,
+    pub vertex_buffer: wgpu::Buffer,
+    pub vertices_pos: Range<wgpu::BufferAddress>,
+    pub vertices_pos_uv: Range<wgpu::BufferAddress>,
+    pub vertices_pos_color: Range<wgpu::BufferAddress>,
+    pub vertices_filter: Range<wgpu::BufferAddress>,
+    pub index_buffer: wgpu::Buffer,
+    pub indices_quad: Range<u32>,
+    pub indices_line: Range<u32>,
+    pub indices_line_rect: Range<u32>,
+    pub full_index_range: Range<wgpu::BufferAddress>,
 }
 
 impl Quad {
     pub fn new(device: &wgpu::Device) -> Self {
-        let vertices_pos = [
-            PosVertex {
-                position: [0.0, 0.0],
-            },
-            PosVertex {
-                position: [1.0, 0.0],
-            },
-            PosVertex {
-                position: [1.0, 1.0],
-            },
-            PosVertex {
-                position: [0.0, 1.0],
-            },
-        ];
-        let vertices_pos_color = [
-            PosColorVertex {
-                position: [0.0, 0.0],
-                color: [1.0, 1.0, 1.0, 1.0],
-            },
-            PosColorVertex {
-                position: [1.0, 0.0],
-                color: [1.0, 1.0, 1.0, 1.0],
-            },
-            PosColorVertex {
-                position: [1.0, 1.0],
-                color: [1.0, 1.0, 1.0, 1.0],
-            },
-            PosColorVertex {
-                position: [0.0, 1.0],
-                color: [1.0, 1.0, 1.0, 1.0],
-            },
-        ];
-        let filter_vertices = [
-            FilterVertex {
-                position: [0.0, 0.0],
-                uv: [0.0, 0.0],
-            },
-            FilterVertex {
-                position: [1.0, 0.0],
-                uv: [1.0, 0.0],
-            },
-            FilterVertex {
-                position: [1.0, 1.0],
-                uv: [1.0, 1.0],
-            },
-            FilterVertex {
-                position: [0.0, 1.0],
-                uv: [0.0, 1.0],
-            },
-        ];
-        let indices: [u32; 6] = [0, 1, 2, 0, 2, 3];
-        let indices_line: [u32; 2] = [0, 1];
-        let indices_line_rect: [u32; 5] = [0, 1, 2, 3, 0];
+        let mut vertex_buffer = BufferBuilder::new(&device.limits(), 0);
+        let vertices_pos = vertex_buffer
+            .add(&[
+                PosVertex {
+                    position: [0.0, 0.0],
+                },
+                PosVertex {
+                    position: [1.0, 0.0],
+                },
+                PosVertex {
+                    position: [1.0, 1.0],
+                },
+                PosVertex {
+                    position: [0.0, 1.0],
+                },
+            ])
+            .expect("Quad vertices must fit");
+        let vertices_pos_uv = vertex_buffer
+            .add(&[
+                PosUvVertex {
+                    position: [0.0, 0.0],
+                    uv: [0.0, 0.0, 1.0],
+                },
+                PosUvVertex {
+                    position: [1.0, 0.0],
+                    uv: [1.0, 0.0, 1.0],
+                },
+                PosUvVertex {
+                    position: [1.0, 1.0],
+                    uv: [1.0, 1.0, 1.0],
+                },
+                PosUvVertex {
+                    position: [0.0, 1.0],
+                    uv: [0.0, 1.0, 1.0],
+                },
+            ])
+            .expect("Quad vertices must fit");
+        let vertices_pos_color = vertex_buffer
+            .add(&[
+                PosColorVertex {
+                    position: [0.0, 0.0],
+                    color: [1.0, 1.0, 1.0, 1.0],
+                },
+                PosColorVertex {
+                    position: [1.0, 0.0],
+                    color: [1.0, 1.0, 1.0, 1.0],
+                },
+                PosColorVertex {
+                    position: [1.0, 1.0],
+                    color: [1.0, 1.0, 1.0, 1.0],
+                },
+                PosColorVertex {
+                    position: [0.0, 1.0],
+                    color: [1.0, 1.0, 1.0, 1.0],
+                },
+            ])
+            .expect("Quad vertices must fit");
+        let filter_vertices = vertex_buffer
+            .add(&[
+                FilterVertex {
+                    position: [0.0, 0.0],
+                    uv: [0.0, 0.0],
+                },
+                FilterVertex {
+                    position: [1.0, 0.0],
+                    uv: [1.0, 0.0],
+                },
+                FilterVertex {
+                    position: [1.0, 1.0],
+                    uv: [1.0, 1.0],
+                },
+                FilterVertex {
+                    position: [0.0, 1.0],
+                    uv: [0.0, 1.0],
+                },
+            ])
+            .expect("Filter vertices must fit");
 
-        let vbo_pos = create_buffer_with_data(
+        let vbo = vertex_buffer.finish(
             device,
-            bytemuck::cast_slice(&vertices_pos),
+            Some("Quad vertices".to_string()),
             wgpu::BufferUsages::VERTEX,
-            create_debug_label!("Quad vbo (pos)"),
         );
 
-        let vbo_pos_color = create_buffer_with_data(
-            device,
-            bytemuck::cast_slice(&vertices_pos_color),
-            wgpu::BufferUsages::VERTEX,
-            create_debug_label!("Quad vbo (pos & color)"),
-        );
-
-        let vbo_filter = create_buffer_with_data(
-            device,
-            bytemuck::cast_slice(&filter_vertices),
-            wgpu::BufferUsages::VERTEX,
-            create_debug_label!("Quad vbo (filter)"),
-        );
-
-        let ibo = create_buffer_with_data(
-            device,
-            bytemuck::cast_slice(&indices),
-            wgpu::BufferUsages::INDEX,
-            create_debug_label!("Quad ibo"),
-        );
-        let ibo_line = create_buffer_with_data(
-            device,
-            bytemuck::cast_slice(&indices_line),
-            wgpu::BufferUsages::INDEX,
-            create_debug_label!("Line ibo"),
-        );
-        let ibo_line_rect = create_buffer_with_data(
-            device,
-            bytemuck::cast_slice(&indices_line_rect),
-            wgpu::BufferUsages::INDEX,
-            create_debug_label!("Line rect ibo"),
-        );
-
-        let tex_transforms = create_buffer_with_data(
-            device,
-            bytemuck::cast_slice(&[TextureTransforms {
-                u_matrix: [
-                    [1.0, 0.0, 0.0, 0.0],
-                    [0.0, 1.0, 0.0, 0.0],
-                    [0.0, 0.0, 1.0, 0.0],
-                    [0.0, 0.0, 0.0, 1.0],
-                ],
-            }]),
-            wgpu::BufferUsages::UNIFORM,
-            create_debug_label!("Quad tex transforms"),
-        );
+        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Quad indices"),
+            contents: bytemuck::cast_slice(&[0, 1, 2, 0, 2, 3, 0, 1, 2, 3, 0]),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let indices_quad = 0..6;
+        let indices_line = 0..2;
+        let indices_line_rect = 6..11;
+        let full_index_range = 0..index_buffer.size();
 
         Self {
-            vertices_pos: vbo_pos,
-            vertices_pos_color: vbo_pos_color,
-            filter_vertices: vbo_filter,
-            indices: ibo,
-            indices_line: ibo_line,
-            indices_line_rect: ibo_line_rect,
-            texture_transforms: tex_transforms,
+            vertex_buffer: vbo,
+            vertices_pos,
+            vertices_pos_uv,
+            vertices_pos_color,
+            vertices_filter: filter_vertices,
+            index_buffer,
+            indices_quad,
+            indices_line,
+            indices_line_rect,
+            full_index_range,
         }
     }
 }

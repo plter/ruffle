@@ -1,4 +1,4 @@
-use super::{object::ObjectWeak, Activation, Object, Value};
+use super::{Activation, Object, object::ObjectWeak};
 use crate::{
     display_object::{DisplayObject, TDisplayObject, TDisplayObjectContainer},
     string::{AvmString, WStr, WString},
@@ -61,8 +61,8 @@ struct MovieClipReferenceData<'gc> {
     path: MovieClipPath<'gc>,
 
     /// A weak reference to the target stage object that `path` points to
-    /// This is used for fast-path resvoling when possible, as well as for re-generating `path` (in the case the target object is renamed)
-    /// If this is `None` then we have previously missed the cache, due to the target object being removed and re-created, causing us to fallback to the slow path resolution
+    /// This is used for fast-path resolving when possible, as well as for re-generating `path` (in the case the target object is renamed)
+    /// If this is `None` then we have previously missed the cache, due to the target object being removed and re-created, causing us to fall back to the slow path resolution
     cached_object: Lock<Option<ObjectWeak<'gc>>>,
 }
 
@@ -74,16 +74,12 @@ impl<'gc> MovieClipReference<'gc> {
         // We can't use as_display_object here as we explicitly don't want to convert `SuperObjects`
         let display_object = object.as_display_object_no_super()?;
         let (path, cached) = if let DisplayObject::MovieClip(mc) = display_object {
-            (mc.path(), display_object.object())
+            (mc.path(), display_object.object1()?)
         } else if activation.swf_version() <= 5 {
             let display_object = Self::process_swf5_references(activation, display_object)?;
 
-            (display_object.path(), display_object.object())
+            (display_object.path(), display_object.object1()?)
         } else {
-            return None;
-        };
-
-        let Value::Object(cached) = cached else {
             return None;
         };
 
@@ -94,6 +90,14 @@ impl<'gc> MovieClipReference<'gc> {
         Some(Self(Gc::new(activation.gc(), mc_ref)))
     }
 
+    pub fn from_path(gc: &'gc Mutation<'gc>, path: &WStr) -> Self {
+        let mc_ref = MovieClipReferenceData {
+            path: MovieClipPath::new_from_path(gc, path.to_owned()),
+            cached_object: None.into(),
+        };
+        Self(Gc::new(gc, mc_ref))
+    }
+
     /// Handle the logic of swfv5 DisplayObjects
     fn process_swf5_references(
         activation: &mut Activation<'_, 'gc>,
@@ -102,6 +106,7 @@ impl<'gc> MovieClipReference<'gc> {
         // In swfv5 paths resolve to the first MovieClip parent if the target isn't a movieclip
         if activation.swf_version() <= 5 {
             while display_object.as_movie_clip().is_none() {
+                #[allow(clippy::question_mark)]
                 if let Some(p) = display_object.avm1_parent() {
                     display_object = p;
                 } else {
@@ -115,7 +120,7 @@ impl<'gc> MovieClipReference<'gc> {
     }
 
     /// Resolve this reference to an object
-    /// First tuple param indificates if this path came from the cache or not
+    /// First tuple param indicates if this path came from the cache or not
     pub fn resolve_reference(
         self,
         activation: &mut Activation<'_, 'gc>,
@@ -126,26 +131,25 @@ impl<'gc> MovieClipReference<'gc> {
             .cached_object
             .get()
             .and_then(|c| c.upgrade(activation.gc()))
+            && let Some(display_object) = cache.as_display_object_no_super()
         {
-            if let Some(display_object) = cache.as_display_object_no_super() {
-                // We have to fallback to manual path-walking if the object is removed
-                if !display_object.avm1_removed() {
-                    let display_object = Self::process_swf5_references(activation, display_object)?;
+            // We have to fallback to manual path-walking if the object is removed
+            if !display_object.avm1_removed() {
+                let display_object = Self::process_swf5_references(activation, display_object)?;
 
-                    // Note that there is a bug here but this *is* how it works in Flash:
-                    // If we are using the cached DisplayObject, we return it's path, which can be changed by modifying `_name`
-                    // However, if we remove and re-create the clip, the stored path (the original path) will differ from the path of the cached object (the modified path)
-                    // Essentially, changes to `_name` are reverted after the clip is re-created
+                // Note that there is a bug here but this *is* how it works in Flash:
+                // If we are using the cached DisplayObject, we return it's path, which can be changed by modifying `_name`
+                // However, if we remove and re-create the clip, the stored path (the original path) will differ from the path of the cached object (the modified path)
+                // Essentially, changes to `_name` are reverted after the clip is re-created
 
-                    return Some((true, cache, display_object));
-                }
+                return Some((true, cache, display_object));
             }
         }
 
         // We missed the cache, switch to always use the slow-path
         self.0.cached_object.take();
 
-        // Either the GcWeak ref is gone, or the clip can't be used (not on stage etc)
+        // Either the GcWeak ref is gone, or the clip can't be used (not on stage etc.)
         // Here we manually parse the path, in order to find the target display object
         // This is different to how paths resolve in activation in two ways:
         // 1: We only handle slash-paths to display objects, other path type and paths to variables are *not* valid here
@@ -159,10 +163,10 @@ impl<'gc> MovieClipReference<'gc> {
 
         // Keep traversing to find the target DisplayObject
         for part in self.0.path.path_segments.iter() {
-            if let Some(s) = start {
-                if let Some(con) = s.as_container() {
-                    start = con.child_by_name(part, activation.is_case_sensitive());
-                }
+            if let Some(s) = start
+                && let Some(con) = s.as_container()
+            {
+                start = con.child_by_name(part, activation.is_case_sensitive());
             }
         }
 
@@ -171,7 +175,7 @@ impl<'gc> MovieClipReference<'gc> {
 
             Some((
                 false,
-                display_object.object().coerce_to_object(activation),
+                display_object.object1_or_bare(activation.gc()),
                 display_object,
             ))
         } else {

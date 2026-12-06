@@ -1,3 +1,6 @@
 language-name = Bahasa Indonesia
 start = Mulai
-browse = Telusur
+save = Simpan
+cancel = Batalkan
+remove = Hapus
+enable = Aktifkan

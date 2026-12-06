@@ -1,10 +1,9 @@
+use crate::avm2::Error;
+use crate::avm2::QName;
 use crate::avm2::activation::Activation;
 use crate::avm2::error::{make_error_1032, make_error_1080, make_error_1107};
 use crate::avm2::namespace::Namespace;
 use crate::avm2::script::TranslationUnit;
-use crate::avm2::Error;
-use crate::avm2::QName;
-use crate::avm2::{Object, Value};
 use crate::string::{AvmString, StringContext, WStr, WString};
 use bitflags::bitflags;
 use gc_arena::Gc;
@@ -75,6 +74,10 @@ bitflags! {
         /// TODO: There are places (getQName()) where FP sets this where we don't have a direct equivalent,
         /// these should probably be audited eventually
         const IS_QNAME = 1 << 3;
+
+        /// Whether this multiname was initially a Multiname, MultinameA,
+        /// MultinameL, or MultinameLA.
+        const HAS_MULTIPLE_NS = 1 << 4;
     }
 }
 
@@ -138,6 +141,11 @@ impl<'gc> Multiname<'gc> {
         self.flags.set(MultinameFlags::IS_QNAME, is_qname);
     }
 
+    #[inline(always)]
+    pub fn has_multiple_ns(&self) -> bool {
+        self.flags.contains(MultinameFlags::HAS_MULTIPLE_NS)
+    }
+
     /// Read a namespace set from the ABC constant pool, and return a list of
     /// copied namespaces.
     pub fn abc_namespace_set(
@@ -145,20 +153,16 @@ impl<'gc> Multiname<'gc> {
         translation_unit: TranslationUnit<'gc>,
         namespace_set_index: Index<AbcNamespaceSet>,
     ) -> Result<NamespaceSet<'gc>, Error<'gc>> {
+        let ns_sets = &translation_unit.abc().constant_pool.namespace_sets;
+
         if namespace_set_index.0 == 0 {
-            return Err(make_error_1032(activation, 0));
+            return Err(make_error_1032(activation, 0, ns_sets.len()));
         }
 
-        let actual_index = namespace_set_index.0 as usize - 1;
-        let abc = translation_unit.abc();
-        let ns_set: Result<_, Error<'gc>> = abc
-            .constant_pool
-            .namespace_sets
-            .get(actual_index)
-            .ok_or_else(|| {
-                format!("Unknown namespace set constant {}", namespace_set_index.0).into()
-            });
-        let ns_set = ns_set?;
+        let idx = namespace_set_index.0 as usize;
+        let ns_set = ns_sets
+            .get(idx - 1)
+            .ok_or_else(|| make_error_1032(activation, idx, ns_sets.len()))?;
 
         if ns_set.len() == 1 {
             let namespace = translation_unit.pool_namespace(activation, ns_set[0])?;
@@ -192,17 +196,16 @@ impl<'gc> Multiname<'gc> {
     ) -> Result<Self, Error<'gc>> {
         let mc = activation.gc();
 
+        let multinames = &translation_unit.abc().constant_pool.multinames;
+
         if multiname_index.0 == 0 {
-            return Err(make_error_1032(activation, 0));
+            return Err(make_error_1032(activation, 0, multinames.len()));
         }
 
-        let abc = translation_unit.abc();
-
-        let abc_multiname = abc
-            .constant_pool
-            .multinames
-            .get(multiname_index.0 as usize - 1)
-            .ok_or_else(|| format!("Unknown multiname constant {}", multiname_index.0))?;
+        let idx = multiname_index.0 as usize;
+        let abc_multiname = multinames
+            .get(idx - 1)
+            .ok_or_else(|| make_error_1032(activation, idx, multinames.len()))?;
 
         let mut multiname = match abc_multiname {
             AbcMultiname::QName { namespace, name } | AbcMultiname::QNameA { namespace, name } => {
@@ -211,7 +214,7 @@ impl<'gc> Multiname<'gc> {
                         translation_unit.pool_namespace(activation, *namespace)?,
                     ),
                     name: translation_unit
-                        .pool_string_option(name.0, activation.strings())?
+                        .pool_string_option(*name, activation)?
                         .map(|v| v.into()),
                     param: None,
                     flags: MultinameFlags::IS_QNAME,
@@ -220,7 +223,7 @@ impl<'gc> Multiname<'gc> {
             AbcMultiname::RTQName { name } | AbcMultiname::RTQNameA { name } => Self {
                 ns: NamespaceSet::multiple(vec![], mc),
                 name: translation_unit
-                    .pool_string_option(name.0, activation.strings())?
+                    .pool_string_option(*name, activation)?
                     .map(|v| v.into()),
                 param: None,
                 flags: MultinameFlags::HAS_LAZY_NS | MultinameFlags::IS_QNAME,
@@ -243,17 +246,17 @@ impl<'gc> Multiname<'gc> {
             } => Self {
                 ns: Self::abc_namespace_set(activation, translation_unit, *namespace_set)?,
                 name: translation_unit
-                    .pool_string_option(name.0, activation.strings())?
+                    .pool_string_option(*name, activation)?
                     .map(|v| v.into()),
                 param: None,
-                flags: Default::default(),
+                flags: MultinameFlags::HAS_MULTIPLE_NS,
             },
             AbcMultiname::MultinameL { namespace_set }
             | AbcMultiname::MultinameLA { namespace_set } => Self {
                 ns: Self::abc_namespace_set(activation, translation_unit, *namespace_set)?,
                 name: None,
                 param: None,
-                flags: MultinameFlags::HAS_LAZY_NAME,
+                flags: MultinameFlags::HAS_LAZY_NAME | MultinameFlags::HAS_MULTIPLE_NS,
             },
             AbcMultiname::TypeName {
                 base_type,
@@ -295,7 +298,7 @@ impl<'gc> Multiname<'gc> {
         let name = if self.has_lazy_name() {
             let name_value = activation.pop_stack();
 
-            if let Value::Object(Object::QNameObject(qname_object)) = name_value {
+            if let Some(qname_object) = name_value.as_object().and_then(|o| o.as_qname_object()) {
                 if self.has_lazy_ns() {
                     let _ = activation.pop_stack(); // ignore the ns component
                 }
@@ -315,7 +318,11 @@ impl<'gc> Multiname<'gc> {
 
         let ns = if self.has_lazy_ns() {
             let ns_value = activation.pop_stack();
-            let ns = ns_value.as_namespace()?;
+            let ns = ns_value
+                .as_object()
+                .and_then(|o| o.as_namespace())
+                .expect("Guaranteed by verifier");
+
             NamespaceSet::single(ns)
         } else {
             self.ns
@@ -325,7 +332,7 @@ impl<'gc> Multiname<'gc> {
             ns,
             name,
             param: self.param,
-            flags: self.flags & (MultinameFlags::ATTRIBUTE | MultinameFlags::IS_QNAME),
+            flags: self.flags & !(MultinameFlags::HAS_LAZY_NS | MultinameFlags::HAS_LAZY_NAME),
         })
     }
 
@@ -379,30 +386,32 @@ impl<'gc> Multiname<'gc> {
         self.name
     }
 
-    pub fn contains_public_namespace(&self) -> bool {
+    pub fn contains_public_unnamed_namespace(&self) -> bool {
         match self.ns {
-            NamespaceSet::Single(ns) => ns.is_public(),
-            NamespaceSet::Multiple(ns) => ns.iter().any(|ns| ns.is_public()),
+            NamespaceSet::Single(ns) => ns.is_public_unnamed(),
+            NamespaceSet::Multiple(ns) => ns.iter().any(|ns| ns.is_public_unnamed()),
         }
     }
 
     pub fn has_explicit_namespace(&self) -> bool {
         match self.ns {
-            NamespaceSet::Single(ns) => ns.is_namespace() && !ns.is_public(),
+            NamespaceSet::Single(ns) => ns.is_public() && !ns.is_public_unnamed(),
             NamespaceSet::Multiple(_) => false,
         }
     }
 
     pub fn has_nonempty_namespace(&self) -> bool {
         match self.ns {
-            NamespaceSet::Single(ns) => !ns.is_public(),
+            NamespaceSet::Single(ns) => !ns.is_public_unnamed(),
             NamespaceSet::Multiple(_) => true,
         }
     }
 
     pub fn explicit_namespace(&self) -> Option<AvmString<'gc>> {
         match self.ns {
-            NamespaceSet::Single(ns) if ns.is_namespace() && !ns.is_public() => ns.as_uri_opt(),
+            NamespaceSet::Single(ns) if ns.is_public() && !ns.is_public_unnamed() => {
+                ns.as_uri_opt()
+            }
             _ => None,
         }
     }
@@ -431,6 +440,11 @@ impl<'gc> Multiname<'gc> {
         let name_match = self.name.map(|n| n == name.local_name()).unwrap_or(true);
 
         ns_match && name_match
+    }
+
+    /// Whether this multiname is valid for dynamic lookups, such as `array[3]`.
+    pub fn valid_dynamic_name(&self) -> bool {
+        self.contains_public_unnamed_namespace() && !self.is_attribute()
     }
 
     /// List the parameters that the selected class must match.

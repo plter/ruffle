@@ -7,7 +7,8 @@ use crate::surface::target::CommandTarget;
 use crate::utils::SampleCountMap;
 use bytemuck::{Pod, Zeroable};
 use ruffle_render::filters::{
-    DisplacementMapFilter as DisplacementMapFilterArgs, DisplacementMapFilterMode,
+    DisplacementMapFilter as DisplacementMapFilterArgs, DisplacementMapFilterComponent,
+    DisplacementMapFilterMode,
 };
 use std::sync::OnceLock;
 use wgpu::util::StagingBelt;
@@ -101,8 +102,8 @@ impl DisplacementMapFilter {
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
         });
 
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -158,7 +159,7 @@ impl DisplacementMapFilter {
                         targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
                         compilation_options: Default::default(),
                     }),
-                    multiview: None,
+                    multiview_mask: None,
                     cache: None,
                 })
         })
@@ -194,14 +195,12 @@ impl DisplacementMapFilter {
         let map_handle = filter.map_bitmap.clone()?;
         let map_texture = as_texture(&map_handle);
         let map_view = map_texture.texture.create_view(&Default::default());
+
+        let shader_component =
+            |value| DisplacementMapFilterComponent::from_value(value).map_or(0, |c| c as u32);
+
         staging_belt
-            .write_buffer(
-                draw_encoder,
-                &self.uniform_buffer,
-                0,
-                self.uniform_size,
-                &descriptors.device,
-            )
+            .write_buffer(draw_encoder, &self.uniform_buffer, 0, self.uniform_size)
             .copy_from_slice(bytemuck::cast_slice(&[DisplacementMapUniform {
                 color: [
                     f32::from(filter.color.r) / 255.0,
@@ -209,7 +208,8 @@ impl DisplacementMapFilter {
                     f32::from(filter.color.b) / 255.0,
                     f32::from(filter.color.a) / 255.0,
                 ],
-                components: ((filter.component_x as u32) << 8) | (filter.component_y as u32),
+                components: (shader_component(filter.component_x) << 8)
+                    | shader_component(filter.component_y),
                 mode: match filter.mode {
                     DisplacementMapFilterMode::Wrap => 0,
                     DisplacementMapFilterMode::Clamp => 1,
@@ -228,13 +228,7 @@ impl DisplacementMapFilter {
                 viewscale_y: filter.viewscale_y,
             }]));
         staging_belt
-            .write_buffer(
-                draw_encoder,
-                &self.vertex_buffer,
-                0,
-                self.vertices_size,
-                &descriptors.device,
-            )
+            .write_buffer(draw_encoder, &self.vertex_buffer, 0, self.vertices_size)
             .copy_from_slice(bytemuck::cast_slice(&[source.vertices()]));
         let filter_group = descriptors
             .device
@@ -279,11 +273,10 @@ impl DisplacementMapFilter {
 
         render_pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         render_pass.set_index_buffer(
-            descriptors.quad.indices.slice(..),
+            descriptors.quad.index_buffer.slice(..),
             wgpu::IndexFormat::Uint32,
         );
-        render_pass.draw_indexed(0..6, 0, 0..1);
-        drop(render_pass);
+        render_pass.draw_indexed(descriptors.quad.indices_quad.clone(), 0, 0..1);
         Some(target)
     }
 }

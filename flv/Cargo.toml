@@ -2,8 +2,12 @@
 name = "flv-rs"
 version.workspace = true
 authors = ["David Wendt <dcrkid@gmail.com>"]
-edition = "2021"
+edition.workspace = true
+rust-version.workspace = true
 license = "MIT OR Apache-2.0"
+
+[lints]
+workspace = true
 
 [dependencies]
 bitflags = { workspace = true }

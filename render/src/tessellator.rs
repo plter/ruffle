@@ -3,9 +3,8 @@ use crate::shape_utils::{DistilledShape, DrawCommand, DrawPath, GradientType};
 use indexmap::IndexSet;
 use lyon::path::Path;
 use lyon::tessellation::{
-    self,
+    self, FillTessellator, FillVertex, StrokeTessellator, StrokeVertex, StrokeVertexConstructor,
     geometry_builder::{BuffersBuilder, FillVertexConstructor, VertexBuffers},
-    FillTessellator, FillVertex, StrokeTessellator, StrokeVertex, StrokeVertexConstructor,
 };
 use lyon::tessellation::{FillOptions, StrokeOptions};
 use swf::GradientRecord;
@@ -20,6 +19,8 @@ pub struct ShapeTessellator {
     mask_index_count: Option<u32>,
     is_stroke: bool,
 }
+
+const TESSELLATION_EPSILON: f32 = 0.0000001;
 
 impl ShapeTessellator {
     pub fn new() -> Self {
@@ -39,6 +40,16 @@ impl ShapeTessellator {
         &mut self,
         shape: DistilledShape,
         bitmap_source: &dyn BitmapSource,
+    ) -> Mesh {
+        self.tessellate_shape_with_scale(shape, bitmap_source, 1.0)
+    }
+
+    #[instrument(level = "debug", skip_all)]
+    pub fn tessellate_shape_with_scale(
+        &mut self,
+        shape: DistilledShape,
+        bitmap_source: &dyn BitmapSource,
+        scale: f32,
     ) -> Mesh {
         self.mesh = Vec::new();
         self.gradients = IndexSet::new();
@@ -118,8 +129,8 @@ impl ShapeTessellator {
                             DrawType::Bitmap(Bitmap {
                                 matrix: swf_bitmap_to_gl_matrix(
                                     (*matrix).into(),
-                                    bitmap.width.into(),
-                                    bitmap.height.into(),
+                                    bitmap.width,
+                                    bitmap.height,
                                 ),
                                 bitmap_id: *id,
                                 is_smoothed: *is_smoothed,
@@ -152,16 +163,33 @@ impl ShapeTessellator {
             let mut buffers_builder =
                 BuffersBuilder::new(&mut self.lyon_mesh, RuffleVertexCtor { color });
             let result = match path {
-                DrawPath::Fill { winding_rule, .. } => self.fill_tess.tessellate_path(
-                    &lyon_path,
-                    &FillOptions::default().with_fill_rule(winding_rule.into()),
-                    &mut buffers_builder,
-                ),
+                DrawPath::Fill { winding_rule, .. } => {
+                    // Larger scales require more precise tessellation to avoid artifacts
+                    let tolerance = FillOptions::DEFAULT_TOLERANCE / scale;
+                    self.fill_tess.tessellate_path(
+                        &lyon_path,
+                        &FillOptions::default()
+                            .with_fill_rule(winding_rule.into())
+                            .with_tolerance(tolerance),
+                        &mut buffers_builder,
+                    )
+                }
                 DrawPath::Stroke { style, .. } => {
-                    // TODO(Herschel): 0 width indicates "hairline".
-                    let width = (style.width().to_pixels() as f32).max(1.0);
+                    // This calculation ensures that hairline strokes are rendered with
+                    // a minimum width of 1 pixel, while still allowing for proper scaling
+                    let width = style.width().to_pixels() as f32;
+                    let min_screen_width = if f32::abs(scale) > TESSELLATION_EPSILON {
+                        1.0 / scale
+                    } else {
+                        1.0
+                    };
+                    let width = width.max(min_screen_width);
+
+                    // Larger scales require more precise tessellation to avoid artifacts
+                    let tolerance = StrokeOptions::DEFAULT_TOLERANCE / scale;
                     let mut stroke_options = StrokeOptions::default()
                         .with_line_width(width)
+                        .with_tolerance(tolerance)
                         .with_start_cap(match style.start_cap() {
                             swf::LineCapStyle::None => tessellation::LineCap::Butt,
                             swf::LineCapStyle::Round => tessellation::LineCap::Round,
@@ -300,7 +328,7 @@ pub struct Bitmap {
     pub is_repeating: bool,
 }
 
-#[allow(clippy::many_single_char_names)]
+#[expect(clippy::many_single_char_names)]
 fn swf_to_gl_matrix(m: crate::matrix::Matrix) -> [[f32; 3]; 3] {
     let tx = m.tx.get() as f32;
     let ty = m.ty.get() as f32;
@@ -324,7 +352,7 @@ fn swf_to_gl_matrix(m: crate::matrix::Matrix) -> [[f32; 3]; 3] {
     [[a, d, 0.0], [b, e, 0.0], [c, f, 1.0]]
 }
 
-#[allow(clippy::many_single_char_names)]
+#[expect(clippy::many_single_char_names)]
 fn swf_bitmap_to_gl_matrix(
     m: crate::matrix::Matrix,
     bitmap_width: u32,

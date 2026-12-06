@@ -1,9 +1,10 @@
 use crate::avm2::object::StyleSheetObject;
 use crate::avm2::property::Property;
 use crate::avm2::{
-    Activation, ArrayStorage, ClassObject, Error, Namespace, Object, TObject, Value,
+    Activation, ArrayStorage, ClassObject, Error, Namespace, Object, TObject as _, Value,
 };
 use crate::context::UpdateContext;
+use crate::debug_ui::avm2_class::{class_name, show_avm2_class};
 use crate::debug_ui::display_object::open_display_object_button;
 use crate::debug_ui::handle::{AVM2ObjectHandle, DisplayObjectHandle};
 use crate::debug_ui::{ItemToSave, Message};
@@ -14,7 +15,6 @@ use gc_arena::Mutation;
 use std::borrow::Cow;
 
 use super::common::show_style_sheet;
-use super::movie::open_movie_button;
 
 #[derive(Debug, Eq, PartialEq, Hash, Default, Copy, Clone)]
 enum Panel {
@@ -85,7 +85,7 @@ impl Avm2ObjectWindow {
                     }
                     Panel::Class => {
                         if let Some(class) = object.as_class_object() {
-                            self.show_class(class, messages, &mut activation, ui)
+                            self.show_class(class, messages, activation.context, ui)
                         }
                     }
                     Panel::StyleSheet => {
@@ -109,11 +109,9 @@ impl Avm2ObjectWindow {
             .num_columns(2)
             .striped(true)
             .show(ui, |ui| {
-                if let Some(class) = object.instance_class().class_object() {
-                    ui.label("Instance Of");
-                    show_avm2_value(ui, activation.context, class.into(), messages);
-                    ui.end_row();
-                }
+                ui.label("Instance Of");
+                show_avm2_class(ui, activation.context, object.instance_class(), messages);
+                ui.end_row();
 
                 if let Some(object) = object.as_display_object() {
                     ui.label("Display Object");
@@ -147,7 +145,9 @@ impl Avm2ObjectWindow {
                                 encoder.set_depth(png::BitDepth::Eight);
                                 if let Err(e) = encoder.write_header().and_then(|mut w| {
                                     w.write_image_data(
-                                        &bmd.sync(activation.context.renderer).read().pixels_rgba(),
+                                        bmd.sync(activation.context.renderer)
+                                            .borrow()
+                                            .pixels_rgba(),
                                     )
                                 }) {
                                     tracing::error!("Couldn't create png: {e}");
@@ -196,7 +196,7 @@ impl Avm2ObjectWindow {
 
     fn show_elements<'gc>(
         &mut self,
-        array: std::cell::Ref<ArrayStorage<'gc>>,
+        array: std::cell::Ref<'_, ArrayStorage<'gc>>,
         messages: &mut Vec<Message>,
         context: &mut UpdateContext<'gc>,
         ui: &mut Ui,
@@ -239,7 +239,7 @@ impl Avm2ObjectWindow {
         &mut self,
         class: ClassObject<'gc>,
         messages: &mut Vec<Message>,
-        activation: &mut Activation<'_, 'gc>,
+        context: &mut UpdateContext<'gc>,
         ui: &mut Ui,
     ) {
         Grid::new(ui.id().with("class"))
@@ -247,47 +247,8 @@ impl Avm2ObjectWindow {
             .striped(true)
             .spacing([8.0, 8.0])
             .show(ui, |ui| {
-                let definition = class.inner_class_definition();
-                let name = definition.name();
-
-                ui.label("Namespace");
-                let namespace = name.namespace().as_uri(activation.strings());
-                ui.text_edit_singleline(&mut namespace.to_string().as_str());
-                ui.end_row();
-
-                ui.label("Name");
-                ui.text_edit_singleline(&mut name.local_name().to_string().as_str());
-                ui.end_row();
-
-                if let Some(tuint) = class.translation_unit() {
-                    ui.label("Movie");
-                    open_movie_button(ui, &tuint.movie(), messages);
-                    ui.end_row();
-                }
-
-                ui.label("Super Chain");
-                ui.vertical(|ui| {
-                    let mut superclass = Some(class);
-                    while let Some(class) = superclass {
-                        show_avm2_value(ui, activation.context, class.into(), messages);
-                        superclass = class.superclass_object();
-                    }
-                });
-                ui.end_row();
-
-                ui.label("Interfaces");
-                ui.vertical(|ui| {
-                    for interface in &*class.inner_class_definition().all_interfaces() {
-                        ui.text_edit_singleline(
-                            &mut interface
-                                .name()
-                                .to_qualified_name_err_message(activation.gc())
-                                .to_string()
-                                .as_str(),
-                        );
-                    }
-                });
-                ui.end_row();
+                ui.label("Represents Class");
+                show_avm2_class(ui, context, class.inner_class_definition(), messages);
             });
     }
 
@@ -302,13 +263,12 @@ impl Avm2ObjectWindow {
         activation: &mut Activation<'_, 'gc>,
         ui: &mut Ui,
     ) {
-        let mut entries = Vec::<(String, Namespace<'gc>, Property)>::new();
-        // We can't access things whilst we iterate the vtable, so clone and sort it all here
-        let vtable = object.vtable();
-
-        for (name, ns, prop) in vtable.resolved_traits().iter() {
-            entries.push((name.to_string(), ns, *prop));
-        }
+        let mut entries: Vec<(Cow<'gc, str>, Namespace<'gc>, Property)> = object
+            .vtable()
+            .resolved_traits()
+            .iter()
+            .map(|(name, ns, prop)| (name.as_wstr().to_utf8_lossy(), ns, *prop))
+            .collect();
         entries.sort_by(|a, b| a.0.cmp(&b.0));
 
         ui.horizontal(|ui| {
@@ -345,7 +305,7 @@ impl Avm2ObjectWindow {
             })
             .body(|mut body| {
                 for (name, ns, prop) in entries {
-                    if (self.show_private_items || ns.is_public())
+                    if (self.show_private_items || ns.is_public_unnamed())
                         && name.to_ascii_lowercase().contains(&search)
                     {
                         self.show_property(
@@ -356,7 +316,7 @@ impl Avm2ObjectWindow {
             });
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn show_property<'gc>(
         &mut self,
         object: Object<'gc>,
@@ -432,7 +392,7 @@ enum ValueWidget {
 
 impl ValueWidget {
     fn new<'gc>(context: &mut UpdateContext<'gc>, value: Value<'gc>) -> Self {
-        match value {
+        match value.normalize() {
             Value::Undefined => ValueWidget::Other(Cow::Borrowed("Undefined")),
             Value::Null => ValueWidget::Other(Cow::Borrowed("Null")),
             Value::Bool(value) => ValueWidget::Other(Cow::Owned(value.to_string())),
@@ -504,11 +464,7 @@ pub fn show_avm2_value<'gc>(
 
 fn object_name<'gc>(mc: &Mutation<'gc>, object: Object<'gc>) -> String {
     if let Some(class) = object.as_class_object() {
-        class
-            .inner_class_definition()
-            .name()
-            .to_qualified_name_err_message(mc)
-            .to_string()
+        class_name(mc, class.inner_class_definition())
     } else {
         let name = object.instance_class().name().local_name().to_string();
         format!("{} {:p}", name, object.as_ptr())

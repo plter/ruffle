@@ -1,12 +1,12 @@
-use crate::gui::widgets::PathOrUrlField;
-use crate::gui::{text, FilePicker};
+use crate::gui::widgets::path_or_url_field::PathOrUrlField;
+use crate::gui::{FilePicker, LocalizableText, text};
 use crate::preferences::GlobalPreferences;
 use crate::{custom_event::RuffleEvent, player::LaunchOptions};
 use egui::{Align2, Button, Grid, Label, Layout, Sense, Ui, Widget, Window};
 use egui_extras::{Column, TableBuilder};
 use ruffle_frontend_utils::bookmarks::Bookmark;
+use ruffle_frontend_utils::content::ContentDescriptor;
 use unic_langid::LanguageIdentifier;
-use url::Url;
 use winit::event_loop::EventLoopProxy;
 
 pub struct BookmarkAddDialog {
@@ -18,17 +18,22 @@ pub struct BookmarkAddDialog {
 impl BookmarkAddDialog {
     pub fn new(
         preferences: GlobalPreferences,
-        initial_url: Option<Url>,
+        content_descriptor: Option<ContentDescriptor>,
         picker: FilePicker,
     ) -> Self {
         Self {
             preferences,
-            name: initial_url
+            name: content_descriptor
                 .as_ref()
-                .map(|x| ruffle_frontend_utils::url_to_readable_name(x).into_owned())
+                .map(|desc| &desc.url)
+                .map(|url| ruffle_frontend_utils::url_to_readable_name(url).into_owned())
                 .unwrap_or_default(),
-            // TODO: hint.
-            url: PathOrUrlField::new(initial_url, "", picker),
+            // TODO: Hint.
+            url: PathOrUrlField::new(
+                content_descriptor,
+                LocalizableText::NonLocalizedText("".into()),
+                picker,
+            ),
         }
     }
 
@@ -70,10 +75,9 @@ impl BookmarkAddDialog {
                             if let Err(e) = self.preferences.write_bookmarks(|writer| {
                                 writer.add(Bookmark {
                                     name: self.name.clone(),
-                                    url: self
+                                    content_descriptor: self
                                         .url
                                         .result()
-                                        .cloned()
                                         .expect("is_valid() ensured value exists"),
                                 })
                             }) {
@@ -131,10 +135,10 @@ impl BookmarksDialog {
             .default_width(600.0)
             .default_height(400.0)
             .show(egui_ctx, |ui| {
-                egui::TopBottomPanel::top("bookmark-dialog-top-panel")
+                egui::Panel::top("bookmark-dialog-top-panel")
                     .resizable(true)
-                    .min_height(100.0)
-                    .show_inside(ui, |ui| {
+                    .min_size(100.0)
+                    .show(ui, |ui| {
                         if self.preferences.have_bookmarks() {
                             should_close = self.show_bookmark_table(locale, ui);
                         } else {
@@ -158,7 +162,10 @@ impl BookmarksDialog {
 
         enum BookmarkAction {
             Remove(usize),
-            Start(Url),
+            Start {
+                content_descriptor: ContentDescriptor,
+                name: String,
+            },
         }
 
         let mut action = None;
@@ -198,7 +205,7 @@ impl BookmarksDialog {
                             });
                             row.col(|ui| {
                                 ui.add(
-                                    Label::new(bookmark.url.as_str())
+                                    Label::new(bookmark.content_descriptor.url.as_str())
                                         .selectable(false)
                                         .wrap_mode(egui::TextWrapMode::Extend),
                                 );
@@ -207,28 +214,34 @@ impl BookmarksDialog {
                             let response = row.response();
                             response.context_menu(|ui| {
                                 if ui.button(text(locale, "start")).clicked() {
-                                    ui.close_menu();
-                                    action = Some(BookmarkAction::Start(bookmark.url.clone()))
+                                    ui.close();
+                                    action = Some(BookmarkAction::Start {
+                                        content_descriptor: bookmark.content_descriptor.clone(),
+                                        name: bookmark.name.clone(),
+                                    })
                                 }
                                 if ui.button(text(locale, "remove")).clicked() {
-                                    ui.close_menu();
+                                    ui.close();
                                     action = Some(BookmarkAction::Remove(index));
                                 }
                             });
                             if response.clicked() {
                                 self.selected_bookmark = Some(SelectedBookmark {
                                     index,
-                                    // TODO: set hint
+                                    // TODO: Hint.
                                     name: bookmark.name.clone(),
                                     url: PathOrUrlField::new(
-                                        Some(bookmark.url.clone()),
-                                        "",
+                                        Some(bookmark.content_descriptor.clone()),
+                                        LocalizableText::NonLocalizedText("".into()),
                                         self.picker.clone(),
                                     ),
                                 });
                             }
                             if response.double_clicked() {
-                                action = Some(BookmarkAction::Start(bookmark.url.clone()));
+                                action = Some(BookmarkAction::Start {
+                                    content_descriptor: bookmark.content_descriptor.clone(),
+                                    name: bookmark.name.clone(),
+                                });
                             }
                         });
                     }
@@ -246,11 +259,15 @@ impl BookmarksDialog {
                 }
                 false
             }
-            Some(BookmarkAction::Start(url)) => {
-                let _ = self.event_loop.send_event(RuffleEvent::Open(
-                    url,
-                    Box::new(LaunchOptions::from(&self.preferences)),
-                ));
+            Some(BookmarkAction::Start {
+                content_descriptor,
+                name,
+            }) => {
+                let mut options = LaunchOptions::from(&self.preferences);
+                options.custom_title = Some(name);
+                let _ = self
+                    .event_loop
+                    .send_event(RuffleEvent::Open(content_descriptor, Box::new(options)));
                 true
             }
             None => false,
@@ -263,30 +280,31 @@ impl BookmarksDialog {
                 .num_columns(2)
                 .show(ui, |ui| {
                     ui.label(text(locale, "bookmarks-dialog-name"));
-                    if ui.text_edit_singleline(&mut bookmark.name).lost_focus() {
-                        if let Err(e) = self.preferences.write_bookmarks(|writer| {
+                    if ui.text_edit_singleline(&mut bookmark.name).lost_focus()
+                        && let Err(e) = self.preferences.write_bookmarks(|writer| {
                             writer.set_name(bookmark.index, bookmark.name.clone());
-                        }) {
-                            tracing::warn!("Couldn't update bookmarks: {e}");
-                        }
+                        })
+                    {
+                        tracing::warn!("Couldn't update bookmarks: {e}");
                     }
                     ui.end_row();
 
-                    let previous_url = bookmark.url.result().cloned();
+                    // TODO Do not ignore root content directory.
+                    let previous_desc = bookmark.url.result();
 
                     ui.label(text(locale, "bookmarks-dialog-location"));
-                    let current_url = bookmark.url.ui(locale, ui).result();
+                    let current_desc = bookmark.url.ui(locale, ui).result();
 
                     // TODO: Change the UrlOrPathField widget to return a response instead, so we can update when we lose the focus, removes the need to clone every redraw.
-                    if previous_url.as_ref() != current_url {
-                        if let Some(url) = current_url {
-                            if let Err(e) = self.preferences.write_bookmarks(|writer| {
-                                writer.set_url(bookmark.index, url.clone());
-                            }) {
-                                tracing::warn!("Couldn't update bookmarks: {e}");
-                            }
-                        }
+                    if previous_desc != current_desc
+                        && let Some(content_descriptor) = current_desc
+                        && let Err(e) = self.preferences.write_bookmarks(|writer| {
+                            writer.set_content_descriptor(bookmark.index, content_descriptor);
+                        })
+                    {
+                        tracing::warn!("Couldn't update bookmarks: {e}");
                     }
+
                     ui.end_row();
                 });
         } else {

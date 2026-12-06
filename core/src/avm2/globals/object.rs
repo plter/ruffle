@@ -2,6 +2,7 @@
 
 use crate::avm2::activation::Activation;
 use crate::avm2::error;
+use crate::avm2::function::FunctionArgs;
 use crate::avm2::object::{Object, ScriptObject, TObject};
 use crate::avm2::parameters::ParametersExt;
 use crate::avm2::value::Value;
@@ -12,32 +13,23 @@ use crate::string::AvmString;
 /// `new Object(...)` directly.
 pub fn object_constructor<'gc>(
     activation: &mut Activation<'_, 'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    if let Some(arg) = args.get(0) {
-        if !matches!(arg, Value::Undefined | Value::Null) {
-            return Ok(*arg);
-        }
+    if let Some(arg) = args.get_optional(0)
+        && !matches!(arg, Value::Undefined | Value::Null)
+    {
+        return Ok(arg);
     }
 
-    let constructed_object = ScriptObject::new_object(activation);
+    let constructed_object = ScriptObject::new_object(activation.context);
     Ok(constructed_object.into())
-}
-
-pub fn call_handler<'gc>(
-    activation: &mut Activation<'_, 'gc>,
-    _this: Value<'gc>,
-    args: &[Value<'gc>],
-) -> Result<Value<'gc>, Error<'gc>> {
-    // Calling `Object(...)` is equivalent to constructing `new Object(...)`
-    object_constructor(activation, args)
 }
 
 /// Implements `Object.prototype.toString`
 pub fn _to_string<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = args.get_value(0);
 
@@ -54,9 +46,9 @@ pub fn _to_string<'gc>(
 pub fn has_own_property<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    let name = args.get_string(activation, 0)?;
+    let name = args.get_value(0).coerce_to_string(activation)?;
 
     if let Some(this) = this.as_object() {
         Ok(this.has_own_property_string(name, activation)?.into())
@@ -69,19 +61,27 @@ pub fn has_own_property<'gc>(
 
 /// `Object.prototype.isPrototypeOf`
 pub fn is_prototype_of<'gc>(
-    _activation: &mut Activation<'_, 'gc>,
+    activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     if let Some(this) = this.as_object() {
-        let mut target_proto = args.get_value(0);
+        let target_proto = args.get_value(0);
 
-        while let Value::Object(proto) = target_proto {
-            if Object::ptr_eq(this, proto) {
+        // `null` and `undefined` have no prototype
+        if matches!(target_proto, Value::Undefined | Value::Null) {
+            return Ok(false.into());
+        }
+
+        let mut target_proto = Some(target_proto);
+        while let Some(proto) = target_proto {
+            if let Some(proto) = proto.as_object()
+                && Object::ptr_eq(this, proto)
+            {
                 return Ok(true.into());
             }
 
-            target_proto = proto.proto().map(|o| o.into()).unwrap_or(Value::Undefined);
+            target_proto = proto.proto(activation).map(|o| o.into());
         }
     }
 
@@ -92,10 +92,10 @@ pub fn is_prototype_of<'gc>(
 pub fn property_is_enumerable<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     if let Some(this) = this.as_object() {
-        let name = args.get_string(activation, 0)?;
+        let name = args.get_value(0).coerce_to_string(activation)?;
 
         Ok(this.property_is_enumerable(name).into())
     } else {
@@ -107,11 +107,11 @@ pub fn property_is_enumerable<'gc>(
 pub fn _set_property_is_enumerable<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = args.get_value(0);
 
-    let name = args.get_string(activation, 1)?;
+    let name = args.get_string(activation, 1);
 
     if let Some(this) = this.as_object() {
         let is_enum = args.get_bool(2);

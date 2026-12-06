@@ -2,7 +2,7 @@
     "manifest_version": 3,
     "name": "Ruffle - Flash Emulator",
     "short_name": "Ruffle",
-    "version": null, // Filled by Webpack.
+    "version": null, // Filled by build.ts.
     "default_locale": "en",
     "description": "__MSG_description__",
     "homepage_url": "https://ruffle.rs/",
@@ -18,6 +18,11 @@
                 "https://sso.godaddy.com/*", // See https://github.com/ruffle-rs/ruffle/pull/7146
                 "https://authentication.td.com/*", // See https://github.com/ruffle-rs/ruffle/issues/2158
                 "https://*.twitch.tv/*", // See https://github.com/ruffle-rs/ruffle/pull/8150
+                "https://*.twitchcdn.net/*", // See https://github.com/ruffle-rs/ruffle/issues/23929
+                "https://*.ext-twitch.tv/*", // See https://github.com/ruffle-rs/ruffle/issues/23929
+                "https://*.jtvnw.net/*", // See https://github.com/ruffle-rs/ruffle/issues/23929
+                "https://*.ttvnw.net/*", // See https://github.com/ruffle-rs/ruffle/issues/23929
+                "https://*.live-video.net/*", // See https://github.com/ruffle-rs/ruffle/issues/23929
                 "https://www.tuxedocomputers.com/*", // See https://github.com/ruffle-rs/ruffle/issues/11906
                 "https://*.taobao.com/*", // See https://github.com/ruffle-rs/ruffle/pull/12650
                 "https://*.time4learning.com/*", // See https://github.com/ruffle-rs/ruffle/pull/16186
@@ -25,6 +30,22 @@
                 "https://www.chewy.com/*", // See https://github.com/ruffle-rs/ruffle/issues/18265
                 "https://*.duosecurity.com/*", // See https://github.com/ruffle-rs/ruffle/pull/18299
                 "https://*.tiktok.com/*", // See https://github.com/ruffle-rs/ruffle/pull/20250
+                "https://kick.com/*", // See https://github.com/ruffle-rs/ruffle/issues/21708
+                "https://*.dhl.com/*", // See https://github.com/ruffle-rs/ruffle/issues/23325
+                "https://*.dhl.de/*", // See https://github.com/ruffle-rs/ruffle/issues/23325
+                "https://mydhl.express.dhl/*", // See https://github.com/ruffle-rs/ruffle/issues/23325
+                "https://*.costco.com/*", // See https://github.com/ruffle-rs/ruffle/issues/23440
+                "https://*.costco.ca/*", // See https://github.com/ruffle-rs/ruffle/issues/23440
+                "https://*.costco.co.uk/*", // See https://github.com/ruffle-rs/ruffle/issues/23440
+                "https://*.costco.com.mx/*", // See https://github.com/ruffle-rs/ruffle/issues/23440
+                "https://*.costco.co.kr/*", // See https://github.com/ruffle-rs/ruffle/issues/23440
+                "https://*.costco.co.jp/*", // See https://github.com/ruffle-rs/ruffle/issues/23440
+                "https://*.costco.com.tw/*", // See https://github.com/ruffle-rs/ruffle/issues/23440
+                "https://*.costco.com.au/*", // See https://github.com/ruffle-rs/ruffle/issues/23440
+                "https://*.costco.es/*", // See https://github.com/ruffle-rs/ruffle/issues/23440
+                "https://*.costco.fr/*", // See https://github.com/ruffle-rs/ruffle/issues/23440
+                "https://*.costco.is/*", // See https://github.com/ruffle-rs/ruffle/issues/23440
+                "https://*.costco.com.cn/*", // See https://github.com/ruffle-rs/ruffle/issues/23440
             ],
             "js": ["dist/content.js"],
             "all_frames": true,
@@ -33,7 +54,7 @@
     ],
 
     "content_security_policy": {
-        extension_pages: "default-src 'self'; script-src 'wasm-unsafe-eval' 'self'; style-src 'unsafe-inline'; connect-src *; media-src *; img-src data:;"
+        extension_pages: "default-src 'self'; script-src 'wasm-unsafe-eval' 'self'; style-src 'unsafe-inline'; connect-src *; media-src *; img-src data:; frame-ancestors 'none';"
     },
 
     "icons": {
@@ -54,7 +75,8 @@
         "declarativeNetRequestWithHostAccess",
     ],
     "web_accessible_resources": [{
-        "resources": ["*"],
+        // SWF takeover redirects require player.html to be web accessible.
+        "resources": ["dist/ruffle.js", "dist/*.wasm", "player.html"],
         "matches": ["<all_urls>"],
     }],
     "declarative_net_request": {

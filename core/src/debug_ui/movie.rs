@@ -1,9 +1,10 @@
 use crate::character::Character;
 use crate::context::UpdateContext;
+use crate::debug_ui::handle::MovieHandle;
 use crate::debug_ui::{ItemToSave, Message};
 use crate::tag_utils::SwfMovie;
-use egui::{CollapsingHeader, Grid, Id, TextEdit, Ui, Window};
-use std::sync::Arc;
+use egui::{Align, Button, CollapsingHeader, Grid, Id, Layout, TextEdit, Ui, Window};
+use egui_extras::{Column, TableBuilder};
 use swf::CharacterId;
 use url::Url;
 
@@ -15,7 +16,9 @@ enum Panel {
 }
 
 #[derive(Debug, Default)]
-pub struct MovieListWindow {}
+pub struct MovieListWindow {
+    url_search: String,
+}
 
 impl MovieListWindow {
     pub fn show(
@@ -30,33 +33,101 @@ impl MovieListWindow {
             .open(&mut keep_open)
             .scroll([true, true])
             .show(egui_ctx, |ui| {
-                let movies = context.library.known_movies();
+                ui.horizontal(|ui| {
+                    let row_height = ui.spacing().interact_size.y;
+                    let spacing = ui.spacing().item_spacing.x;
 
-                Grid::new("known_movie_list").num_columns(3).show(ui, |ui| {
-                    ui.strong("Name");
-                    ui.strong("URL");
-                    ui.strong("AVM");
-                    ui.strong("Size");
-                    ui.strong("Save");
-                    ui.end_row();
+                    let button_size = row_height;
+                    let input_width = ui.available_width() - button_size - spacing;
 
-                    for movie in movies {
-                        open_movie_button(ui, &movie, messages);
-                        ui.label(movie.url());
-                        if movie.is_action_script_3() {
-                            ui.label("AVM 2");
-                        } else {
-                            ui.label("AVM 1");
-                        }
-                        ui.label(movie.uncompressed_len().to_string());
-                        if movie.data().is_empty() {
-                            ui.weak("(Empty)");
-                        } else if ui.button("Save File...").clicked() {
-                            save_swf(&movie, messages);
-                        }
-                        ui.end_row();
+                    ui.add_sized(
+                        [input_width, row_height],
+                        TextEdit::singleline(&mut self.url_search)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Search"),
+                    );
+
+                    if ui
+                        .add_sized([button_size, row_height], Button::new("✕"))
+                        .clicked()
+                    {
+                        self.url_search.clear();
                     }
                 });
+
+                let search = self.url_search.to_ascii_lowercase();
+
+                TableBuilder::new(ui)
+                    .striped(true)
+                    .resizable(true)
+                    .cell_layout(Layout::left_to_right(Align::Center))
+                    .column(Column::auto())
+                    .column(Column::auto())
+                    .column(Column::remainder())
+                    .column(Column::auto())
+                    .column(Column::remainder())
+                    .header(20.0, |mut header| {
+                        header.col(|ui| {
+                            ui.strong("Name");
+                        });
+
+                        header.col(|ui| {
+                            ui.strong("URL");
+                        });
+
+                        header.col(|ui| {
+                            ui.strong("AVM");
+                        });
+
+                        header.col(|ui| {
+                            ui.strong("Size");
+                        });
+
+                        header.col(|ui| {
+                            ui.strong("Save");
+                        });
+                    })
+                    .body(|mut body| {
+                        let movies = context.library.known_movies();
+
+                        for movie in movies {
+                            let url_lower = movie.url().to_ascii_lowercase();
+
+                            if !search.is_empty() && !url_lower.contains(&search) {
+                                continue;
+                            }
+
+                            body.row(18.0, |mut row| {
+                                row.col(|ui| {
+                                    open_movie_button(ui, context, movie, messages);
+                                });
+
+                                row.col(|ui| {
+                                    ui.label(movie.url());
+                                });
+
+                                row.col(|ui| {
+                                    if movie.is_action_script_3() {
+                                        ui.label("AVM 2");
+                                    } else {
+                                        ui.label("AVM 1");
+                                    }
+                                });
+
+                                row.col(|ui| {
+                                    ui.label(movie.uncompressed_len().to_string());
+                                });
+
+                                row.col(|ui| {
+                                    if movie.data().is_empty() {
+                                        ui.weak("(Empty)");
+                                    } else if ui.button("Save File...").clicked() {
+                                        save_swf(movie, messages);
+                                    }
+                                });
+                            });
+                        }
+                    });
             });
         keep_open
     }
@@ -69,48 +140,49 @@ pub struct MovieWindow {
 }
 
 impl MovieWindow {
-    pub fn show(
+    pub fn show<'gc>(
         &mut self,
         egui_ctx: &egui::Context,
-        context: &mut UpdateContext,
-        movie: Arc<SwfMovie>,
+        context: &mut UpdateContext<'gc>,
+        movie: SwfMovie<'gc>,
         messages: &mut Vec<Message>,
     ) -> bool {
         let mut keep_open = true;
 
-        Window::new(movie_name(&movie))
-            .id(Id::new(Arc::as_ptr(&movie)))
+        Window::new(movie_name(movie))
+            .id(Id::new(movie.as_ptr()))
             .open(&mut keep_open)
             .scroll([true, true])
             .show(egui_ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.open_panel, Panel::Information, "Information");
 
-                    if let Some(library) = context.library.library_for_movie(movie.clone()) {
-                        if !library.characters().is_empty() {
-                            ui.selectable_value(
-                                &mut self.open_panel,
-                                Panel::Characters,
-                                "Characters",
-                            );
-                        }
+                    if let Some(library) = context.library.library_for_movie(movie)
+                        && !library.characters().is_empty()
+                    {
+                        ui.selectable_value(&mut self.open_panel, Panel::Characters, "Characters");
                     }
                 });
                 ui.separator();
 
                 match self.open_panel {
-                    Panel::Information => self.show_information(ui, &movie, messages),
-                    Panel::Characters => self.show_characters(ui, context, &movie),
+                    Panel::Information => self.show_information(ui, movie, messages),
+                    Panel::Characters => self.show_characters(ui, context, movie),
                 }
             });
         keep_open
     }
 
-    fn show_characters(&mut self, ui: &mut Ui, context: &mut UpdateContext, movie: &Arc<SwfMovie>) {
+    fn show_characters<'gc>(
+        &mut self,
+        ui: &mut Ui,
+        context: &mut UpdateContext<'gc>,
+        movie: SwfMovie<'gc>,
+    ) {
         // Cloned up here so we can still use context afterwards
         let (characters, export_characters) = context
             .library
-            .library_for_movie(movie.clone())
+            .library_for_movie(movie)
             .map(|l| (l.characters().clone(), l.export_characters().clone()))
             .unwrap_or_default();
 
@@ -125,7 +197,7 @@ impl MovieWindow {
                 sorted_keys.sort();
 
                 for id in sorted_keys {
-                    let character = characters
+                    let character = *characters
                         .get(&id)
                         .expect("Value must exist as we're iterating known keys");
 
@@ -151,12 +223,7 @@ impl MovieWindow {
             });
     }
 
-    fn show_information(
-        &mut self,
-        ui: &mut Ui,
-        movie: &Arc<SwfMovie>,
-        messages: &mut Vec<Message>,
-    ) {
+    fn show_information(&mut self, ui: &mut Ui, movie: SwfMovie, messages: &mut Vec<Message>) {
         if !movie.data().is_empty() && ui.button("Save File...").clicked() {
             save_swf(movie, messages);
         }
@@ -246,17 +313,22 @@ impl MovieWindow {
     }
 }
 
-pub fn movie_name(movie: &Arc<SwfMovie>) -> String {
-    format!("SWF {:p}", Arc::as_ptr(movie))
+pub fn movie_name(movie: SwfMovie) -> String {
+    format!("SWF {:p}", movie.as_ptr())
 }
 
-pub fn open_movie_button(ui: &mut Ui, movie: &Arc<SwfMovie>, messages: &mut Vec<Message>) {
+pub fn open_movie_button<'gc>(
+    ui: &mut Ui,
+    context: &UpdateContext<'gc>,
+    movie: SwfMovie<'gc>,
+    messages: &mut Vec<Message>,
+) {
     if ui.button(movie_name(movie)).clicked() {
-        messages.push(Message::TrackMovie(movie.clone()));
+        messages.push(Message::TrackMovie(MovieHandle::new(context, movie)));
     }
 }
 
-pub fn open_character_button(ui: &mut Ui, character: &Character) {
+pub fn open_character_button(ui: &mut Ui, character: Character) {
     let name = match character {
         Character::EditText(_) => "EditText",
         Character::Graphic(_) => "Graphic",
@@ -274,7 +346,7 @@ pub fn open_character_button(ui: &mut Ui, character: &Character) {
     ui.label(name);
 }
 
-fn save_swf(movie: &Arc<SwfMovie>, messages: &mut Vec<Message>) {
+fn save_swf(movie: SwfMovie, messages: &mut Vec<Message>) {
     let suggested_name = if let Ok(url) = Url::parse(movie.url()) {
         url.path_segments()
             .and_then(|mut segments| segments.next_back())
@@ -289,8 +361,7 @@ fn save_swf(movie: &Arc<SwfMovie>, messages: &mut Vec<Message>) {
         tracing::error!("Couldn't write swf: {e}");
     } else {
         messages.push(Message::SaveFile(ItemToSave {
-            suggested_name: suggested_name
-                .unwrap_or_else(|| format!("{:p}.swf", Arc::as_ptr(movie))),
+            suggested_name: suggested_name.unwrap_or_else(|| format!("{:p}.swf", movie.as_ptr())),
             data,
         }));
     }

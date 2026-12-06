@@ -4,20 +4,25 @@
 <p align="center">
   <a href="https://github.com/ruffle-rs/ruffle/actions"><img alt="Rust Build Status" src="https://img.shields.io/github/actions/workflow/status/ruffle-rs/ruffle/test_rust.yml?label=Rust%20Build&logo=github&branch=master" /></a>
   <a href="https://github.com/ruffle-rs/ruffle/actions/workflows/test_web.yml"><img alt="Web Build Status" src="https://img.shields.io/github/actions/workflow/status/ruffle-rs/ruffle/test_web.yml?label=Web%20Build&logo=github&branch=master" /></a>
+  <a href="https://discord.gg/ruffle"><img alt="Ruffle Discord" src="https://img.shields.io/discord/610531541889581066?label=&color=7389d8&labelColor=6a7ec2&logoColor=ffffff&logo=discord" /></a>
+  <a href="https://crowdin.com/project/ruffle"><img alt="Ruffle translations" src="https://badges.crowdin.net/ruffle/localized.svg" /></a>
+  <br />
+  <a href="https://addons.mozilla.org/en-US/firefox/addon/ruffle_rs/"><img alt="Firefox Extension" src="https://img.shields.io/amo/v/ruffle_rs?logo=firefoxbrowser&logoColor=white&label=firefox" /></a>
+  <a href="https://chromewebstore.google.com/detail/ruffle-flash-emulator/donbcfbmhbcapadipfkeojnmajbakjdc"><img alt="Chrome Extension" src="https://img.shields.io/chrome-web-store/v/donbcfbmhbcapadipfkeojnmajbakjdc?logo=googlechrome&logoColor=white&label=chrome" /></a>
   <a href="https://flathub.org/apps/rs.ruffle.Ruffle"><img alt="Ruffle Flathub" src="https://img.shields.io/flathub/v/rs.ruffle.Ruffle?color=007acc&logo=flathub" /></a>
   <a href="https://www.npmjs.com/package/@ruffle-rs/ruffle"><img alt="Ruffle npm" src="https://img.shields.io/npm/v/@ruffle-rs/ruffle?color=007acc&logo=npm" /></a>
   <a href="https://aur.archlinux.org/packages/ruffle-nightly-bin"><img alt="Ruffle AUR" src="https://img.shields.io/aur/version/ruffle-nightly-bin?logo=archlinux" /></a>
-  <a href="https://discord.gg/ruffle"><img alt="Ruffle Discord" src="https://img.shields.io/discord/610531541889581066?label=&color=7389d8&labelColor=6a7ec2&logoColor=ffffff&logo=discord" /></a>
-  <a href="https://crowdin.com/project/ruffle"><img alt="Ruffle translations" src="https://badges.crowdin.net/ruffle/localized.svg" /></a>
   <br />
   <strong><a href="https://ruffle.rs">website</a> | <a href="https://ruffle.rs/demo">demo</a> | <a href="https://github.com/ruffle-rs/ruffle/releases">nightly builds</a> | <a href="https://github.com/ruffle-rs/ruffle/wiki">wiki</a></strong>
 </p>
 
 # Ruffle
 
-Ruffle is an Adobe Flash Player emulator written in the Rust programming language. Ruffle targets both the desktop and the web using WebAssembly.
+Ruffle is an Adobe Flash Player emulator written in the Rust programming language.
+Ruffle targets both the desktop and the web using WebAssembly.
 
 ## Table of Contents
+
 * [Project status](#project-status)
 * [Using Ruffle](#using-ruffle)
 * [Building from source](#building-from-source)
@@ -35,10 +40,10 @@ Ruffle is an Adobe Flash Player emulator written in the Rust programming languag
 * [License](#license)
 * [Contributing](#contributing)
 
-
 ## Project status
 
-Ruffle supports ActionScript 1, 2 and 3 pretty well, but it's still not finished by any means. Please report any issues in the [Issue Tracker](https://github.com/ruffle-rs/ruffle/issues).
+Ruffle supports ActionScript 1, 2 and 3 pretty well, but it's still not finished by any means.
+Please report any issues in the [Issue Tracker](https://github.com/ruffle-rs/ruffle/issues).
 
 ## Using Ruffle
 
@@ -59,17 +64,15 @@ For more detailed instructions, see our [wiki page](https://github.com/ruffle-rs
 
 The following are typical dependencies for Linux:
 
-* libasound2-dev
-* libxcb-shape0-dev
-* libxcb-xfixes0-dev
-* libgtk-3-dev
-* libudev-dev
-* libxcb-xinput-dev
-* libxcb-xkb-dev
-* libxcb-cursor-dev
-* default-jre-headless
-* cmake
-* g++
+* Ubuntu/Debian:
+  ```shell
+  sudo apt install pkg-config libasound2-dev libudev-dev libfontconfig-dev libfreetype6-dev libssl-dev default-jre-headless g++
+  ```
+
+* Fedora/RHEL:
+  ```shell
+  sudo dnf install pkgconf-pkg-config alsa-lib-devel systemd-devel fontconfig-devel freetype-devel openssl-devel java-latest-openjdk-headless gcc-c++
+  ```
 
 ### Desktop
 
@@ -85,13 +88,23 @@ To run a specific SWF file, pass the SWF path as an argument:
 
 To build in debug mode, simply omit `--release` from the command.
 
+Desktop has a few optional features which you can specify via `--features`, comma separated:
+
+* `tracy`: Enables profiling to [Tracy](https://github.com/wolfpld/tracy).
+  You may need to expand the log filter to see everything, e.g. `RUST_LOG="warn,ruffle=debug"`
+* `tracy_images`: Enables Tracy frame captures.
+  Implies `tracy`.
+* `tracy_avm`: Enables profiling AVM execution with Tracy.
+  Implies `tracy`.
+* `render_debug_labels`: Enables debug labels during rendering, useful for debugging graphics with [renderdoc](https://renderdoc.org/) or similar.
+
 #### macOS
 
 Ruffle desktop can be built from our [Homebrew Tap](https://github.com/ruffle-rs/homebrew-ruffle/):
 
 `brew install --HEAD ruffle-rs/ruffle/ruffle`
 
-_Note: because it is HEAD-only, you'll need to run `brew upgrade --fetch-HEAD ruffle` each time you want to update._
+*Note: because it is HEAD-only, you'll need to run `brew upgrade --fetch-HEAD ruffle` each time you want to update.*
 
 ### Web or Extension
 
@@ -107,8 +120,9 @@ Follow the [instructions](https://github.com/ruffle-rs/ruffle-android/blob/main/
 ### Scanner
 
 If you have a collection of "real world" SWFs to test against, the scanner may be used to benchmark
-ruffle's parsing capabilities. Provided with a folder and an output filename, it will attempt to read
-all of the Flash files and report on the success of such a task.
+ruffle's parsing capabilities.
+Provided with a folder and an output filename, it will attempt to read all of the Flash files and
+report on the success of such a task.
 
 `cargo run --release --package=ruffle_scanner -- scan folder/with/swfs/ results.csv`
 
@@ -135,7 +149,9 @@ This currently requires hardware acceleration, but can be run headless (with no 
 
 ## Sponsors
 
-You can support the development of Ruffle via [GitHub Sponsors](https://github.com/sponsors/ruffle-rs). Your sponsorship will help to ensure the accessibility of Flash content for the future. Thank you!
+You can support the development of Ruffle via [GitHub Sponsors](https://github.com/sponsors/ruffle-rs).
+Your sponsorship will help to ensure the accessibility of Flash content for the future.
+Thank you!
 
 Sincere thanks to the diamond level sponsors of Ruffle:
 
@@ -167,11 +183,13 @@ Ruffle is licensed under either of
 
 at your option.
 
-Ruffle depends on third-party libraries under compatible licenses. See [LICENSE.md](LICENSE.md) for full information.
+Ruffle depends on third-party libraries under compatible licenses.
+See [LICENSE.md](LICENSE.md) for full information.
 
 ### Contributing
 
-Ruffle welcomes contribution from everyone. See [CONTRIBUTING.md](CONTRIBUTING.md) for help getting started.
+Ruffle welcomes contribution from everyone.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for help getting started.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted
 for inclusion in the work by you shall be dual licensed as above, without any

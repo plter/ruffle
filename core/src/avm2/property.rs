@@ -1,9 +1,9 @@
 //! Property data structures
 
 use crate::avm2::Activation;
+use crate::avm2::Domain;
 use crate::avm2::Error;
 use crate::avm2::Multiname;
-use crate::avm2::TranslationUnit;
 use crate::avm2::Value;
 use crate::string::{AvmString, StringContext};
 use gc_arena::{Collect, Gc};
@@ -14,10 +14,19 @@ use super::class::Class;
 #[derive(Debug, Collect, Clone, Copy)]
 #[collect(no_drop)]
 pub enum Property {
-    Virtual { get: Option<u32>, set: Option<u32> },
-    Method { disp_id: u32 },
-    Slot { slot_id: u32 },
-    ConstSlot { slot_id: u32 },
+    Virtual {
+        get: Option<usize>,
+        set: Option<usize>,
+    },
+    Method {
+        disp_id: usize,
+    },
+    Slot {
+        slot_id: usize,
+    },
+    ConstSlot {
+        slot_id: usize,
+    },
 }
 
 /// The type of a `Slot`/`ConstSlot` property, represented
@@ -40,13 +49,13 @@ pub enum PropertyClass<'gc> {
     /// be distinguished from the `Object` class
     Any,
     Class(Class<'gc>),
-    Name(Gc<'gc, Multiname<'gc>>, Option<TranslationUnit<'gc>>),
+    Name(Gc<'gc, Multiname<'gc>>, Domain<'gc>),
 }
 
 impl<'gc> PropertyClass<'gc> {
-    pub fn name(name: Option<Gc<'gc, Multiname<'gc>>>, unit: Option<TranslationUnit<'gc>>) -> Self {
+    pub fn name(name: Option<Gc<'gc, Multiname<'gc>>>, domain: Domain<'gc>) -> Self {
         if let Some(name) = name {
-            PropertyClass::Name(name, unit)
+            PropertyClass::Name(name, domain)
         } else {
             PropertyClass::Any
         }
@@ -62,14 +71,10 @@ impl<'gc> PropertyClass<'gc> {
     ) -> Result<(Value<'gc>, bool), Error<'gc>> {
         let (class, changed) = match self {
             PropertyClass::Class(class) => (Some(*class), false),
-            PropertyClass::Name(name, unit) => {
+            PropertyClass::Name(name, domain) => {
                 // Note - we look up the class in the domain by name, which allows us to look up private classes.
                 // This also has the advantage of letting us coerce to a class while the `ClassObject`
                 // is still being constructed (since the `Class` will already exist in the domain).
-
-                // We should only be missing a translation unit when performing a lookup from playerglobals,
-                // so use that domain if we don't have a translation unit.
-                let domain = unit.map_or(activation.avm2().playerglobals_domain, |u| u.domain());
                 if let Some(class) = domain.get_class(activation.context, name) {
                     *self = PropertyClass::Class(class);
                     (Some(class), true)
@@ -97,8 +102,7 @@ impl<'gc> PropertyClass<'gc> {
     ) -> Result<Option<Class<'gc>>, Error<'gc>> {
         match self {
             PropertyClass::Class(class) => Ok(Some(*class)),
-            PropertyClass::Name(name, unit) => {
-                let domain = unit.map_or(activation.avm2().playerglobals_domain, |u| u.domain());
+            PropertyClass::Name(name, domain) => {
                 if let Some(class) = domain.get_class(activation.context, name) {
                     *self = PropertyClass::Class(class);
                     Ok(Some(class))
@@ -120,32 +124,40 @@ impl<'gc> PropertyClass<'gc> {
             PropertyClass::Any => istr!(context, "*"),
         }
     }
+
+    pub fn get_local_name(&self) -> Option<AvmString<'gc>> {
+        match self {
+            PropertyClass::Class(class) => Some(class.name().local_name()),
+            PropertyClass::Name(name, _) => name.local_name(),
+            PropertyClass::Any => None,
+        }
+    }
 }
 
 impl Property {
-    pub fn new_method(disp_id: u32) -> Self {
+    pub fn new_method(disp_id: usize) -> Self {
         Property::Method { disp_id }
     }
 
-    pub fn new_getter(disp_id: u32) -> Self {
+    pub fn new_getter(disp_id: usize) -> Self {
         Property::Virtual {
             get: Some(disp_id),
             set: None,
         }
     }
 
-    pub fn new_setter(disp_id: u32) -> Self {
+    pub fn new_setter(disp_id: usize) -> Self {
         Property::Virtual {
             get: None,
             set: Some(disp_id),
         }
     }
 
-    pub fn new_slot(slot_id: u32) -> Self {
+    pub fn new_slot(slot_id: usize) -> Self {
         Property::Slot { slot_id }
     }
 
-    pub fn new_const_slot(slot_id: u32) -> Self {
+    pub fn new_const_slot(slot_id: usize) -> Self {
         Property::ConstSlot { slot_id }
     }
 }

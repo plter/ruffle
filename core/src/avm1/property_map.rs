@@ -4,9 +4,8 @@
 //! the insertion order of properties, which is necessary for accurate
 //! enumeration order.
 
-use crate::string::{utils as string_utils, AvmString, WStr};
+use crate::string::{AvmString, WStr, utils as string_utils};
 use fnv::FnvBuildHasher;
-use gc_arena::collect::Trace;
 use gc_arena::Collect;
 use indexmap::{Equivalent, IndexMap};
 use std::hash::{Hash, Hasher};
@@ -14,12 +13,18 @@ use std::hash::{Hash, Hasher};
 type FnvIndexMap<K, V> = IndexMap<K, V, FnvBuildHasher>;
 
 /// A map from property names to values.
-#[derive(Default, Clone, Debug)]
+#[derive(Default, Clone, Debug, Collect)]
+#[collect(no_drop)]
 pub struct PropertyMap<'gc, V>(FnvIndexMap<PropertyName<'gc>, V>);
 
 impl<'gc, V> PropertyMap<'gc, V> {
     pub fn new() -> Self {
         Self(FnvIndexMap::default())
+    }
+
+    /// Returns the number of stored properties.
+    pub fn len(&self) -> usize {
+        self.0.len()
     }
 
     pub fn contains_key<T: AsRef<WStr>>(&self, key: T, case_sensitive: bool) -> bool {
@@ -109,15 +114,6 @@ impl<'gc, V> PropertyMap<'gc, V> {
     }
 }
 
-unsafe impl<'gc, V: Collect<'gc>> Collect<'gc> for PropertyMap<'gc, V> {
-    fn trace<C: Trace<'gc>>(&self, cc: &mut C) {
-        for (key, value) in &self.0 {
-            cc.trace(key);
-            cc.trace(value);
-        }
-    }
-}
-
 pub enum Entry<'gc, 'a, V> {
     Occupied(OccupiedEntry<'gc, 'a, V>),
     Vacant(VacantEntry<'gc, 'a, V>),
@@ -198,7 +194,6 @@ impl<'gc> Equivalent<PropertyName<'gc>> for CaseSensitive<&WStr> {
 #[collect(no_drop)]
 struct PropertyName<'gc>(AvmString<'gc>);
 
-#[allow(clippy::derive_hash_xor_eq)]
 impl Hash for PropertyName<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         swf_hash_string_ignore_case(self.0.as_ref(), state);

@@ -7,7 +7,7 @@ mod glow;
 mod shader;
 
 use std::collections::HashSet;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 
 use crate::buffer_pool::TexturePool;
 use crate::descriptors::Descriptors;
@@ -277,7 +277,9 @@ impl Filters {
                 &filter,
             ),
             filter => {
-                static WARNED_FILTERS: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+                static WARNED_FILTERS: LazyLock<Mutex<HashSet<&'static str>>> =
+                    LazyLock::new(Default::default);
+
                 let name = match filter {
                     Filter::GradientGlowFilter(_) => "GradientGlowFilter",
                     Filter::GradientBevelFilter(_) => "GradientBevelFilter",
@@ -291,12 +293,7 @@ impl Filters {
                     | Filter::ShaderFilter(_) => unreachable!(),
                 };
                 // Only warn once per filter type
-                if WARNED_FILTERS
-                    .get_or_init(Default::default)
-                    .lock()
-                    .unwrap()
-                    .insert(name)
-                {
+                if WARNED_FILTERS.lock().unwrap().insert(name) {
                     tracing::warn!("Unsupported filter {filter:?}");
                 }
                 None
@@ -331,15 +328,15 @@ pub struct FilterVertex {
     pub uv: [f32; 2],
 }
 
-pub const VERTEX_BUFFERS_DESCRIPTION_FILTERS: [wgpu::VertexBufferLayout; 1] =
-    [wgpu::VertexBufferLayout {
+pub const VERTEX_BUFFERS_DESCRIPTION_FILTERS: [Option<wgpu::VertexBufferLayout>; 1] =
+    [Some(wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<FilterVertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &vertex_attr_array![
             0 => Float32x2,
             1 => Float32x2,
         ],
-    }];
+    })];
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
@@ -349,8 +346,8 @@ pub struct FilterVertexWithBlur {
     pub blur_uv: [f32; 2],
 }
 
-pub const VERTEX_BUFFERS_DESCRIPTION_FILTERS_WITH_BLUR: [wgpu::VertexBufferLayout; 1] =
-    [wgpu::VertexBufferLayout {
+pub const VERTEX_BUFFERS_DESCRIPTION_FILTERS_WITH_BLUR: [Option<wgpu::VertexBufferLayout>; 1] =
+    [Some(wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<FilterVertexWithBlur>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &vertex_attr_array![
@@ -358,7 +355,7 @@ pub const VERTEX_BUFFERS_DESCRIPTION_FILTERS_WITH_BLUR: [wgpu::VertexBufferLayou
             1 => Float32x2,
             2 => Float32x2,
         ],
-    }];
+    })];
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
@@ -369,14 +366,14 @@ pub struct FilterVertexWithDoubleBlur {
     pub blur_uv_right: [f32; 2],
 }
 
-pub const VERTEX_BUFFERS_DESCRIPTION_FILTERS_WITH_DOUBLE_BLUR: [wgpu::VertexBufferLayout; 1] =
-    [wgpu::VertexBufferLayout {
-        array_stride: std::mem::size_of::<FilterVertexWithDoubleBlur>() as u64,
-        step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &vertex_attr_array![
-            0 => Float32x2,
-            1 => Float32x2,
-            2 => Float32x2,
-            3 => Float32x2,
-        ],
-    }];
+pub const VERTEX_BUFFERS_DESCRIPTION_FILTERS_WITH_DOUBLE_BLUR: [Option<wgpu::VertexBufferLayout>;
+    1] = [Some(wgpu::VertexBufferLayout {
+    array_stride: std::mem::size_of::<FilterVertexWithDoubleBlur>() as u64,
+    step_mode: wgpu::VertexStepMode::Vertex,
+    attributes: &vertex_attr_array![
+        0 => Float32x2,
+        1 => Float32x2,
+        2 => Float32x2,
+        3 => Float32x2,
+    ],
+})];

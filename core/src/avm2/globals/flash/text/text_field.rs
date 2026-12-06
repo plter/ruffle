@@ -1,13 +1,14 @@
 //! `flash.text.TextField` builtin/prototype
 
 use crate::avm2::activation::Activation;
-use crate::avm2::error::{make_error_2006, make_error_2008};
+use crate::avm2::error::{Error2006Type, make_error_2006, make_error_2008};
+use crate::avm2::function::FunctionArgs;
 use crate::avm2::globals::flash::display::display_object::initialize_for_allocator;
-use crate::avm2::object::{ClassObject, Object, TObject, TextFormatObject};
+use crate::avm2::object::{ClassObject, Object, TextFormatObject};
 use crate::avm2::parameters::ParametersExt;
 use crate::avm2::value::Value;
 use crate::avm2::{ArrayObject, ArrayStorage, Error};
-use crate::display_object::{AutoSizeMode, EditText, TDisplayObject, TextSelection};
+use crate::display_object::{AutoSizeMode, EditText, TextSelection};
 use crate::html::TextFormat;
 use crate::string::AvmString;
 use crate::{avm2_stub_getter, avm2_stub_setter};
@@ -22,13 +23,13 @@ pub fn text_field_allocator<'gc>(
     let movie = activation.caller_movie_or_root();
     let display_object = EditText::new(activation.context, movie, 0.0, 0.0, 100.0, 100.0).into();
 
-    initialize_for_allocator(activation, display_object, class)
+    Ok(initialize_for_allocator(activation.context, display_object, class).into())
 }
 
 pub fn get_always_show_selection<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -45,7 +46,7 @@ pub fn get_always_show_selection<'gc>(
 pub fn set_always_show_selection<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -65,7 +66,7 @@ pub fn set_always_show_selection<'gc>(
 pub fn get_auto_size<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -89,7 +90,7 @@ pub fn get_auto_size<'gc>(
 pub fn set_auto_size<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -120,7 +121,7 @@ pub fn set_auto_size<'gc>(
 pub fn get_background<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -135,9 +136,9 @@ pub fn get_background<'gc>(
 }
 
 pub fn set_background<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -146,7 +147,7 @@ pub fn set_background<'gc>(
         .and_then(|this| this.as_edit_text())
     {
         let has_background = args.get_bool(0);
-        this.set_has_background(activation.gc(), has_background);
+        this.set_has_background(has_background);
     }
 
     Ok(Value::Undefined)
@@ -155,7 +156,7 @@ pub fn set_background<'gc>(
 pub fn get_background_color<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -170,9 +171,9 @@ pub fn get_background_color<'gc>(
 }
 
 pub fn set_background_color<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -180,9 +181,9 @@ pub fn set_background_color<'gc>(
         .as_display_object()
         .and_then(|this| this.as_edit_text())
     {
-        let rgb = args.get_u32(activation, 0)?;
+        let rgb = args.get_u32(0);
         let color = Color::from_rgb(rgb, 255);
-        this.set_background_color(activation.gc(), color);
+        this.set_background_color(color);
     }
 
     Ok(Value::Undefined)
@@ -191,7 +192,7 @@ pub fn set_background_color<'gc>(
 pub fn get_border<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -206,9 +207,9 @@ pub fn get_border<'gc>(
 }
 
 pub fn set_border<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -217,7 +218,7 @@ pub fn set_border<'gc>(
         .and_then(|this| this.as_edit_text())
     {
         let border = args.get_bool(0);
-        this.set_has_border(activation.gc(), border);
+        this.set_has_border(border);
     }
 
     Ok(Value::Undefined)
@@ -226,7 +227,7 @@ pub fn set_border<'gc>(
 pub fn get_border_color<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -241,9 +242,9 @@ pub fn get_border_color<'gc>(
 }
 
 pub fn set_border_color<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -251,9 +252,9 @@ pub fn set_border_color<'gc>(
         .as_display_object()
         .and_then(|this| this.as_edit_text())
     {
-        let rgb = args.get_u32(activation, 0)?;
+        let rgb = args.get_u32(0);
         let color = Color::from_rgb(rgb, 255);
-        this.set_border_color(activation.gc(), color);
+        this.set_border_color(color);
     }
 
     Ok(Value::Undefined)
@@ -262,7 +263,7 @@ pub fn set_border_color<'gc>(
 pub fn get_condense_white<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -279,7 +280,7 @@ pub fn get_condense_white<'gc>(
 pub fn set_condense_white<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -297,7 +298,7 @@ pub fn set_condense_white<'gc>(
 pub fn get_default_text_format<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -314,7 +315,7 @@ pub fn get_default_text_format<'gc>(
 pub fn set_default_text_format<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -322,13 +323,11 @@ pub fn set_default_text_format<'gc>(
         .as_display_object()
         .and_then(|this| this.as_edit_text())
     {
-        let new_text_format = args.get(0).unwrap_or(&Value::Undefined).as_object();
-
-        if let Some(new_text_format) = new_text_format {
-            if let Some(new_text_format) = new_text_format.as_text_format() {
-                this.set_new_text_format(new_text_format.clone(), activation.context);
-            }
-        }
+        let new_text_format = args.get_object(activation, 0, "format")?;
+        let new_text_format = new_text_format.as_text_format().unwrap();
+        this.set_new_text_format(new_text_format.clone());
+        // The next text or HTML text assignment applies even when the text doesn't change.
+        this.force_next_text_update();
     }
 
     Ok(Value::Undefined)
@@ -337,7 +336,7 @@ pub fn set_default_text_format<'gc>(
 pub fn get_display_as_password<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -354,7 +353,7 @@ pub fn get_display_as_password<'gc>(
 pub fn set_display_as_password<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -373,7 +372,7 @@ pub fn set_display_as_password<'gc>(
 pub fn get_embed_fonts<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -390,7 +389,7 @@ pub fn get_embed_fonts<'gc>(
 pub fn set_embed_fonts<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -409,7 +408,7 @@ pub fn set_embed_fonts<'gc>(
 pub fn get_html_text<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -426,7 +425,7 @@ pub fn get_html_text<'gc>(
 pub fn set_html_text<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -434,7 +433,7 @@ pub fn set_html_text<'gc>(
         .as_display_object()
         .and_then(|this| this.as_edit_text())
     {
-        let html_text = args.get_string(activation, 0)?;
+        let html_text = args.get_string(activation, 0);
 
         this.set_is_html(true);
         this.set_html_text(&html_text, activation.context);
@@ -446,7 +445,7 @@ pub fn set_html_text<'gc>(
 pub fn get_length<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -454,7 +453,7 @@ pub fn get_length<'gc>(
         .as_display_object()
         .and_then(|this| this.as_edit_text())
     {
-        return Ok(this.text_length().into());
+        return Ok(Value::from_usize_lossy(this.text_length()));
     }
 
     Ok(Value::Undefined)
@@ -463,7 +462,7 @@ pub fn get_length<'gc>(
 pub fn get_multiline<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -480,7 +479,7 @@ pub fn get_multiline<'gc>(
 pub fn set_multiline<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -499,7 +498,7 @@ pub fn set_multiline<'gc>(
 pub fn get_selectable<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -516,7 +515,7 @@ pub fn get_selectable<'gc>(
 pub fn set_selectable<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -535,7 +534,7 @@ pub fn set_selectable<'gc>(
 pub fn get_text<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -552,7 +551,7 @@ pub fn get_text<'gc>(
 pub fn set_text<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -571,7 +570,7 @@ pub fn set_text<'gc>(
 pub fn get_text_color<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -592,7 +591,7 @@ pub fn get_text_color<'gc>(
 pub fn set_text_color<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -600,13 +599,9 @@ pub fn set_text_color<'gc>(
         .as_display_object()
         .and_then(|this| this.as_edit_text())
     {
-        let text_color = args
-            .get(0)
-            .cloned()
-            .unwrap_or(Value::Undefined)
-            .coerce_to_u32(activation)?;
+        let text_color = args.get_u32(0);
         let desired_format = TextFormat {
-            color: Some(swf::Color::from_rgb(text_color, 0xFF)),
+            color: Some(swf::Color::from_rgb(text_color, 0)),
             ..TextFormat::default()
         };
 
@@ -616,7 +611,7 @@ pub fn set_text_color<'gc>(
             desired_format.clone(),
             activation.context,
         );
-        this.set_new_text_format(desired_format, activation.context);
+        this.set_new_text_format(desired_format);
     }
 
     Ok(Value::Undefined)
@@ -625,7 +620,7 @@ pub fn set_text_color<'gc>(
 pub fn get_text_height<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -643,7 +638,7 @@ pub fn get_text_height<'gc>(
 pub fn get_text_width<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -661,7 +656,7 @@ pub fn get_text_width<'gc>(
 pub fn get_type<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -683,7 +678,7 @@ pub fn get_type<'gc>(
 pub fn set_type<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -708,7 +703,7 @@ pub fn set_type<'gc>(
 pub fn get_word_wrap<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -725,7 +720,7 @@ pub fn get_word_wrap<'gc>(
 pub fn set_word_wrap<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -744,7 +739,7 @@ pub fn set_word_wrap<'gc>(
 pub fn append_text<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -769,7 +764,7 @@ pub fn append_text<'gc>(
 pub fn get_text_format<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -777,26 +772,39 @@ pub fn get_text_format<'gc>(
         .as_display_object()
         .and_then(|this| this.as_edit_text())
     {
-        let mut begin_index = args
-            .get(0)
-            .cloned()
-            .unwrap_or(Value::Integer(-1))
-            .coerce_to_i32(activation)?;
-        let mut end_index = args
-            .get(1)
-            .cloned()
-            .unwrap_or(Value::Integer(-1))
-            .coerce_to_i32(activation)?;
+        let mut begin_index = args.get_i32(0);
+        let mut end_index = args.get_i32(1);
+        let text_length = this.text_length() as i32;
 
-        if begin_index < 0 {
+        if begin_index == -1 && end_index == -1 {
+            // Get the format of the whole text, even when it's empty.
             begin_index = 0;
+            end_index = text_length;
+        } else {
+            if begin_index == -1 {
+                begin_index = 0;
+            }
+
+            if begin_index < 0 || begin_index >= text_length {
+                return Err(make_error_2006(activation, Error2006Type::RangeError));
+            }
+
+            if end_index == -1 {
+                end_index = begin_index + 1;
+            }
+
+            if end_index <= 0 || end_index > text_length {
+                return Err(make_error_2006(activation, Error2006Type::RangeError));
+            }
         }
 
-        if end_index < 0 {
-            end_index = this.text_length() as i32;
-        }
-
-        let tf = this.text_format(begin_index as usize, end_index as usize);
+        // Empty ranges have no format.
+        // TODO: Move this check to `EditText::text_format`.
+        let tf = if begin_index < end_index {
+            this.text_format(begin_index as usize, end_index as usize)
+        } else {
+            TextFormat::default()
+        };
         return Ok(TextFormatObject::from_text_format(activation, tf)?.into());
     }
 
@@ -806,7 +814,7 @@ pub fn get_text_format<'gc>(
 pub fn replace_selected_text<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -833,7 +841,7 @@ pub fn replace_selected_text<'gc>(
 pub fn replace_text<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -841,16 +849,9 @@ pub fn replace_text<'gc>(
         .as_display_object()
         .and_then(|this| this.as_edit_text())
     {
-        let begin_index = args
-            .get(0)
-            .cloned()
-            .unwrap_or(Value::Undefined)
-            .coerce_to_u32(activation)?;
-        let end_index = args
-            .get(1)
-            .cloned()
-            .unwrap_or(Value::Undefined)
-            .coerce_to_u32(activation)?;
+        // FIXME what is the behavior for negative beginIndex and endIndex?
+        let begin_index = args.get_i32(0);
+        let end_index = args.get_i32(1);
         let value = args.get_string_non_null(activation, 2, "text")?;
 
         this.replace_text(
@@ -867,7 +868,7 @@ pub fn replace_text<'gc>(
 pub fn get_caret_index<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -876,7 +877,7 @@ pub fn get_caret_index<'gc>(
         .and_then(|this| this.as_edit_text())
     {
         return if let Some(selection) = this.selection() {
-            Ok(selection.to().into())
+            Ok(Value::from_usize_lossy(selection.to()))
         } else {
             Ok(0.into())
         };
@@ -888,7 +889,7 @@ pub fn get_caret_index<'gc>(
 pub fn get_selection_begin_index<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -897,7 +898,7 @@ pub fn get_selection_begin_index<'gc>(
         .and_then(|this| this.as_edit_text())
     {
         return if let Some(selection) = this.selection() {
-            Ok(selection.start().into())
+            Ok(Value::from_usize_lossy(selection.start()))
         } else {
             Ok(0.into())
         };
@@ -909,7 +910,7 @@ pub fn get_selection_begin_index<'gc>(
 pub fn get_selection_end_index<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -918,7 +919,7 @@ pub fn get_selection_end_index<'gc>(
         .and_then(|this| this.as_edit_text())
     {
         return if let Some(selection) = this.selection() {
-            Ok(selection.end().into())
+            Ok(Value::from_usize_lossy(selection.end()))
         } else {
             Ok(0.into())
         };
@@ -928,9 +929,9 @@ pub fn get_selection_end_index<'gc>(
 }
 
 pub fn set_selection<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -938,24 +939,14 @@ pub fn set_selection<'gc>(
         .as_display_object()
         .and_then(|this| this.as_edit_text())
     {
-        let begin_index = args
-            .get(0)
-            .cloned()
-            .unwrap_or(Value::Undefined)
-            .coerce_to_u32(activation)?;
-        let end_index = args
-            .get(1)
-            .cloned()
-            .unwrap_or(Value::Undefined)
-            .coerce_to_u32(activation)?;
+        // FIXME what is the behavior for negative beginIndex and endIndex?
+        let begin_index = args.get_i32(0);
+        let end_index = args.get_i32(1);
 
-        this.set_selection(
-            Some(TextSelection::for_range(
-                begin_index as usize,
-                end_index as usize,
-            )),
-            activation.gc(),
-        );
+        this.set_selection(Some(TextSelection::for_range(
+            begin_index as usize,
+            end_index as usize,
+        )));
     }
 
     Ok(Value::Undefined)
@@ -964,7 +955,7 @@ pub fn set_selection<'gc>(
 pub fn set_text_format<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -972,42 +963,41 @@ pub fn set_text_format<'gc>(
         .as_display_object()
         .and_then(|this| this.as_edit_text())
     {
-        let tf = args.get(0).unwrap_or(&Value::Undefined).as_object();
-        if let Some(tf) = tf {
-            if let Some(tf) = tf.as_text_format() {
-                let mut begin_index = args
-                    .get(1)
-                    .unwrap_or(&(-1).into())
-                    .coerce_to_i32(activation)?;
-                let mut end_index = args
-                    .get(2)
-                    .unwrap_or(&(-1).into())
-                    .coerce_to_i32(activation)?;
+        let tf = args.get_object(activation, 0, "format")?;
+        let tf = tf.as_text_format().unwrap();
 
-                if begin_index < 0 {
-                    begin_index = 0;
-                }
+        let mut begin_index = args.get_i32(1);
+        let mut end_index = args.get_i32(2);
+        let text_length = this.text_length() as i32;
 
-                if begin_index as usize > this.text_length() {
-                    return Err(make_error_2006(activation));
-                }
+        if begin_index == -1 && end_index == -1 {
+            // Format the whole text, even when it's empty.
+            begin_index = 0;
+            end_index = text_length;
+        } else {
+            if begin_index == -1 {
+                begin_index = 0;
+            }
 
-                if end_index < 0 {
-                    end_index = this.text_length() as i32;
-                }
+            if begin_index < 0 || begin_index >= text_length {
+                return Err(make_error_2006(activation, Error2006Type::RangeError));
+            }
 
-                if end_index as usize > this.text_length() {
-                    return Err(make_error_2006(activation));
-                }
+            if end_index == -1 {
+                end_index = begin_index + 1;
+            }
 
-                this.set_text_format(
-                    begin_index as usize,
-                    end_index as usize,
-                    tf.clone(),
-                    activation.context,
-                );
+            if end_index <= 0 || end_index > text_length {
+                return Err(make_error_2006(activation, Error2006Type::RangeError));
             }
         }
+
+        this.set_text_format(
+            begin_index as usize,
+            end_index as usize,
+            tf.clone(),
+            activation.context,
+        );
     }
 
     Ok(Value::Undefined)
@@ -1016,7 +1006,7 @@ pub fn set_text_format<'gc>(
 pub fn get_anti_alias_type<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1039,7 +1029,7 @@ pub fn get_anti_alias_type<'gc>(
 pub fn set_anti_alias_type<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1062,7 +1052,7 @@ pub fn set_anti_alias_type<'gc>(
 pub fn get_grid_fit_type<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1085,7 +1075,7 @@ pub fn get_grid_fit_type<'gc>(
 pub fn set_grid_fit_type<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1111,7 +1101,7 @@ pub fn set_grid_fit_type<'gc>(
 pub fn get_thickness<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1126,9 +1116,9 @@ pub fn get_thickness<'gc>(
 }
 
 pub fn set_thickness<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1137,11 +1127,7 @@ pub fn set_thickness<'gc>(
         .and_then(|this| this.as_edit_text())
     {
         let old_settings = this.render_settings();
-        let mut new_thickness = args
-            .get(0)
-            .cloned()
-            .unwrap_or(Value::Undefined)
-            .coerce_to_number(activation)?;
+        let mut new_thickness = args.get_f64(0);
 
         // NOTE: The thickness clamp is ONLY enforced on AS3.
         new_thickness = new_thickness.clamp(-200.0, 200.0);
@@ -1155,7 +1141,7 @@ pub fn set_thickness<'gc>(
 pub fn get_sharpness<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1170,9 +1156,9 @@ pub fn get_sharpness<'gc>(
 }
 
 pub fn set_sharpness<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1181,11 +1167,7 @@ pub fn set_sharpness<'gc>(
         .and_then(|this| this.as_edit_text())
     {
         let old_settings = this.render_settings();
-        let mut new_sharpness = args
-            .get(0)
-            .cloned()
-            .unwrap_or(Value::Undefined)
-            .coerce_to_number(activation)?;
+        let mut new_sharpness = args.get_f64(0);
 
         // NOTE: The sharpness clamp is only enforced on AS3.
         new_sharpness = new_sharpness.clamp(-400.0, 400.0);
@@ -1199,7 +1181,7 @@ pub fn set_sharpness<'gc>(
 pub fn get_num_lines<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1207,7 +1189,7 @@ pub fn get_num_lines<'gc>(
         .as_display_object()
         .and_then(|this| this.as_edit_text())
     {
-        return Ok(this.layout_lines().into());
+        return Ok(Value::from_usize_lossy(this.layout_lines()));
     }
 
     Ok(Value::Undefined)
@@ -1216,7 +1198,7 @@ pub fn get_num_lines<'gc>(
 pub fn get_line_metrics<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1227,15 +1209,15 @@ pub fn get_line_metrics<'gc>(
         return Ok(Value::Undefined);
     };
 
-    let line_num = args.get_i32(activation, 0)?;
+    let line_num = args.get_i32(0);
     if line_num < 0 {
-        return Err(make_error_2006(activation));
+        return Err(make_error_2006(activation, Error2006Type::RangeError));
     }
 
     let metrics = this.line_metrics(line_num as usize);
 
     let Some(metrics) = metrics else {
-        return Err(make_error_2006(activation));
+        return Err(make_error_2006(activation, Error2006Type::RangeError));
     };
 
     let metrics_class = activation.avm2().classes().textlinemetrics;
@@ -1255,7 +1237,7 @@ pub fn get_line_metrics<'gc>(
 pub fn get_line_length<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1266,22 +1248,22 @@ pub fn get_line_length<'gc>(
         return Ok(Value::Undefined);
     };
 
-    let line_num = args.get_i32(activation, 0)?;
+    let line_num = args.get_i32(0);
     if line_num < 0 {
-        return Err(make_error_2006(activation));
+        return Err(make_error_2006(activation, Error2006Type::RangeError));
     }
 
     if let Some(length) = this.line_length(line_num as usize) {
-        Ok(length.into())
+        Ok(Value::from_usize_lossy(length))
     } else {
-        Err(make_error_2006(activation))
+        Err(make_error_2006(activation, Error2006Type::RangeError))
     }
 }
 
 pub fn get_line_text<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1289,11 +1271,11 @@ pub fn get_line_text<'gc>(
         .as_display_object()
         .and_then(|this| this.as_edit_text())
     {
-        let line_num = args.get_i32(activation, 0)?;
+        let line_num = args.get_i32(0);
         return if let Some(text) = this.line_text(line_num as usize) {
             Ok(AvmString::new(activation.gc(), text).into())
         } else {
-            Err(make_error_2006(activation))
+            Err(make_error_2006(activation, Error2006Type::RangeError))
         };
     }
 
@@ -1303,7 +1285,7 @@ pub fn get_line_text<'gc>(
 pub fn get_line_offset<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1314,22 +1296,22 @@ pub fn get_line_offset<'gc>(
         return Ok(Value::Undefined);
     };
 
-    let line_num = args.get_i32(activation, 0)?;
+    let line_num = args.get_i32(0);
     if line_num < 0 {
-        return Err(make_error_2006(activation));
+        return Err(make_error_2006(activation, Error2006Type::RangeError));
     }
 
     if let Some(offset) = this.line_offset(line_num as usize) {
-        Ok(offset.into())
+        Ok(Value::from_usize_lossy(offset))
     } else {
-        Err(make_error_2006(activation))
+        Err(make_error_2006(activation, Error2006Type::RangeError))
     }
 }
 
 pub fn get_bottom_scroll_v<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1337,7 +1319,7 @@ pub fn get_bottom_scroll_v<'gc>(
         .as_display_object()
         .and_then(|this| this.as_edit_text())
     {
-        return Ok(this.bottom_scroll().into());
+        return Ok(Value::from_usize_lossy(this.bottom_scroll()));
     }
 
     Ok(Value::Undefined)
@@ -1346,7 +1328,7 @@ pub fn get_bottom_scroll_v<'gc>(
 pub fn get_max_scroll_v<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1354,7 +1336,7 @@ pub fn get_max_scroll_v<'gc>(
         .as_display_object()
         .and_then(|this| this.as_edit_text())
     {
-        return Ok(this.maxscroll().into());
+        return Ok(Value::from_usize_lossy(this.maxscroll()));
     }
 
     Ok(Value::Undefined)
@@ -1363,7 +1345,7 @@ pub fn get_max_scroll_v<'gc>(
 pub fn get_max_scroll_h<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1380,7 +1362,7 @@ pub fn get_max_scroll_h<'gc>(
 pub fn get_scroll_v<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1388,7 +1370,7 @@ pub fn get_scroll_v<'gc>(
         .as_display_object()
         .and_then(|this| this.as_edit_text())
     {
-        return Ok(this.scroll().into());
+        return Ok(Value::from_usize_lossy(this.scroll()));
     }
 
     Ok(Value::Undefined)
@@ -1397,7 +1379,7 @@ pub fn get_scroll_v<'gc>(
 pub fn set_scroll_v<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1405,12 +1387,8 @@ pub fn set_scroll_v<'gc>(
         .as_display_object()
         .and_then(|this| this.as_edit_text())
     {
-        let input = args
-            .get(0)
-            .cloned()
-            .unwrap_or(Value::Undefined)
-            .coerce_to_i32(activation)?;
-        this.set_scroll(input as f64, activation.context);
+        let input = args.get_i32(0);
+        this.set_scroll(input as f64, true, activation.context);
     }
 
     Ok(Value::Undefined)
@@ -1419,7 +1397,7 @@ pub fn set_scroll_v<'gc>(
 pub fn get_scroll_h<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1434,9 +1412,9 @@ pub fn get_scroll_h<'gc>(
 }
 
 pub fn set_scroll_h<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1447,13 +1425,9 @@ pub fn set_scroll_h<'gc>(
         // NOTE: The clamping behavior here is identical to AVM1.
         // This is incorrect, SWFv9 uses more complex behavior and AS3 can only
         // be present in v9 SWFs.
-        let input = args
-            .get(0)
-            .cloned()
-            .unwrap_or(Value::Undefined)
-            .coerce_to_i32(activation)?;
+        let input = args.get_i32(0);
         let clamped = input.abs().min(this.maxhscroll() as i32);
-        this.set_hscroll(clamped as f64, activation.context);
+        this.set_hscroll(clamped as f64);
     }
 
     Ok(Value::Undefined)
@@ -1462,7 +1436,7 @@ pub fn set_scroll_h<'gc>(
 pub fn get_max_chars<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1477,9 +1451,9 @@ pub fn get_max_chars<'gc>(
 }
 
 pub fn set_max_chars<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1487,11 +1461,7 @@ pub fn set_max_chars<'gc>(
         .as_display_object()
         .and_then(|this| this.as_edit_text())
     {
-        let input = args
-            .get(0)
-            .cloned()
-            .unwrap_or(Value::Undefined)
-            .coerce_to_i32(activation)?;
+        let input = args.get_i32(0);
         this.set_max_chars(input);
     }
 
@@ -1501,7 +1471,7 @@ pub fn set_max_chars<'gc>(
 pub fn get_mouse_wheel_enabled<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     avm2_stub_getter!(activation, "flash.text.TextField", "mouseWheelEnabled");
     Ok(true.into())
@@ -1510,7 +1480,7 @@ pub fn get_mouse_wheel_enabled<'gc>(
 pub fn set_mouse_wheel_enabled<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     avm2_stub_setter!(activation, "flash.text.TextField", "mouseWheelEnabled");
     Ok(Value::Undefined)
@@ -1519,7 +1489,7 @@ pub fn set_mouse_wheel_enabled<'gc>(
 pub fn get_restrict<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1537,9 +1507,9 @@ pub fn get_restrict<'gc>(
 }
 
 pub fn set_restrict<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1547,10 +1517,7 @@ pub fn set_restrict<'gc>(
         .as_display_object()
         .and_then(|this| this.as_edit_text())
     {
-        this.set_restrict(
-            args.try_get_string(activation, 0)?.as_deref(),
-            activation.context,
-        );
+        this.set_restrict(args.try_get_string(0).as_deref());
     }
     Ok(Value::Undefined)
 }
@@ -1558,7 +1525,7 @@ pub fn set_restrict<'gc>(
 pub fn get_selected_text<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1583,7 +1550,7 @@ pub fn get_selected_text<'gc>(
 pub fn get_text_runs<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1606,16 +1573,23 @@ pub fn get_text_runs<'gc>(
         })
         .map(|(start, end, _, format)| {
             let tf = TextFormatObject::from_text_format(activation, format.get_text_format())?;
-            textrun_class.construct(activation, &[start.into(), end.into(), tf.into()])
+            textrun_class.construct(
+                activation,
+                &[
+                    Value::from_usize_lossy(start),
+                    Value::from_usize_lossy(end),
+                    tf.into(),
+                ],
+            )
         })
         .collect::<Result<ArrayStorage<'gc>, Error<'gc>>>()?;
-    Ok(ArrayObject::from_storage(activation, array).into())
+    Ok(ArrayObject::from_storage(activation.context, array).into())
 }
 
 pub fn get_line_index_of_char<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1626,23 +1600,23 @@ pub fn get_line_index_of_char<'gc>(
         return Ok(Value::Undefined);
     };
 
-    let index = args.get_i32(activation, 0)?;
+    let index = args.get_i32(0);
     if index < 0 {
         // Docs say "throw RangeError", reality says "return -1".
         return Ok(Value::Number(-1f64));
     }
 
     if let Some(line) = this.line_index_of_char(index as usize) {
-        Ok(line.into())
+        Ok(Value::from_usize_lossy(line))
     } else {
         Ok(Value::Number(-1f64))
     }
 }
 
 pub fn get_char_index_at_point<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1654,20 +1628,20 @@ pub fn get_char_index_at_point<'gc>(
     };
 
     // No idea why FP does this weird 1px translation...
-    let x = args.get_f64(activation, 0)? + 1.0;
-    let y = args.get_f64(activation, 1)?;
+    let x = args.get_f64(0) + 1.0;
+    let y = args.get_f64(1);
 
     if let Some(index) = this.char_index_at_point(Point::from_pixels(x, y)) {
-        Ok(index.into())
+        Ok(Value::from_usize_lossy(index))
     } else {
         Ok(Value::Number(-1f64))
     }
 }
 
 pub fn get_line_index_at_point<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1679,20 +1653,20 @@ pub fn get_line_index_at_point<'gc>(
     };
 
     // No idea why FP does this weird 1px translation...
-    let x = args.get_f64(activation, 0)? + 1.0;
-    let y = args.get_f64(activation, 1)?;
+    let x = args.get_f64(0) + 1.0;
+    let y = args.get_f64(1);
 
     if let Some(index) = this.line_index_at_point(Point::from_pixels(x, y)) {
-        Ok(index.into())
+        Ok(Value::from_usize_lossy(index))
     } else {
         Ok(Value::Number(-1f64))
     }
 }
 
 pub fn get_first_char_in_paragraph<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1703,7 +1677,7 @@ pub fn get_first_char_in_paragraph<'gc>(
         return Ok(Value::Undefined);
     };
 
-    let char_index = args.get_i32(activation, 0)?;
+    let char_index = args.get_i32(0);
     if char_index < 0 {
         return Ok((-1).into());
     }
@@ -1716,9 +1690,9 @@ pub fn get_first_char_in_paragraph<'gc>(
 }
 
 pub fn get_paragraph_length<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1729,7 +1703,7 @@ pub fn get_paragraph_length<'gc>(
         return Ok(Value::Undefined);
     };
 
-    let char_index = args.get_i32(activation, 0)?;
+    let char_index = args.get_i32(0);
     if char_index < 0 {
         return Ok((-1).into());
     }
@@ -1744,7 +1718,7 @@ pub fn get_paragraph_length<'gc>(
 pub fn get_char_boundaries<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1755,7 +1729,7 @@ pub fn get_char_boundaries<'gc>(
         return Ok(Value::Undefined);
     };
 
-    let char_index = args.get_i32(activation, 0)?;
+    let char_index = args.get_i32(0);
     if char_index < 0 {
         return Ok(Value::Null);
     }
@@ -1784,7 +1758,7 @@ pub fn get_char_boundaries<'gc>(
 pub fn get_style_sheet<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1796,7 +1770,7 @@ pub fn get_style_sheet<'gc>(
     };
 
     Ok(match this.style_sheet_avm2() {
-        Some(style_sheet) => Value::Object(Object::StyleSheetObject(style_sheet)),
+        Some(style_sheet) => Value::Object(style_sheet.into()),
         None => Value::Null,
     })
 }
@@ -1804,7 +1778,7 @@ pub fn get_style_sheet<'gc>(
 pub fn set_style_sheet<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -1815,9 +1789,7 @@ pub fn set_style_sheet<'gc>(
         return Ok(Value::Undefined);
     };
 
-    let style_sheet = args
-        .try_get_object(activation, 0)
-        .and_then(|o| o.as_style_sheet());
+    let style_sheet = args.try_get_object(0).and_then(|o| o.as_style_sheet());
 
     this.set_style_sheet_avm2(activation.context, style_sheet);
 

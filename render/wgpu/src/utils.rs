@@ -1,6 +1,5 @@
 use crate::buffer_pool::BufferDescription;
 use crate::descriptors::Descriptors;
-use crate::globals::Globals;
 use std::borrow::Cow;
 use wgpu::util::DeviceExt;
 use wgpu::{CommandEncoder, TextureFormat};
@@ -96,7 +95,6 @@ pub struct BufferDimensions {
 }
 
 impl BufferDimensions {
-    #[allow(dead_code)]
     pub fn new(width: usize, height: usize, format: TextureFormat) -> Self {
         let bytes_per_pixel = format.block_copy_size(None).unwrap() as usize;
         let unpadded_bytes_per_row = width * bytes_per_pixel;
@@ -141,13 +139,16 @@ pub fn capture_image<R, F: FnOnce(&[u8], u32) -> R>(
     buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
         sender.send(result).unwrap();
     });
-    device.poll(
-        index
-            .map(wgpu::Maintain::WaitForSubmissionIndex)
-            .unwrap_or(wgpu::Maintain::Wait),
-    );
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: index,
+            timeout: None,
+        })
+        .expect("Device must not fail to poll");
     let _ = receiver.recv().expect("MPSC channel must not fail");
-    let map = buffer_slice.get_mapped_range();
+    let map = buffer_slice
+        .get_mapped_range()
+        .expect("Buffer slice must be mappable");
     let result = with_rgba(&map, dimensions.padded_bytes_per_row);
     drop(map);
     buffer.unmap();
@@ -194,15 +195,11 @@ pub fn supported_sample_count(
     sample_count
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn run_copy_pipeline(
     descriptors: &Descriptors,
     format: wgpu::TextureFormat,
-    actual_surface_format: wgpu::TextureFormat,
     frame_view: &wgpu::TextureView,
     input: &wgpu::TextureView,
-    whole_frame_bind_group: &wgpu::BindGroup,
-    globals: &Globals,
     sample_count: u32,
     encoder: &mut CommandEncoder,
 ) {
@@ -213,27 +210,19 @@ pub fn run_copy_pipeline(
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: descriptors.quad.texture_transforms.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
                     resource: wgpu::BindingResource::TextureView(input),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 2,
+                    binding: 1,
                     resource: wgpu::BindingResource::Sampler(
                         descriptors.bitmap_samplers.get_sampler(false, false),
                     ),
                 },
             ],
-            label: create_debug_label!("Copy sRGB bind group").as_deref(),
+            label: create_debug_label!("Copy bind group").as_deref(),
         });
 
-    let pipeline = if actual_surface_format == format {
-        descriptors.copy_pipeline(format, sample_count)
-    } else {
-        descriptors.copy_srgb_pipeline(actual_surface_format, sample_count)
-    };
+    let pipeline = descriptors.copy_pipeline(format, sample_count);
 
     // We overwrite the pixels in the target texture (no blending at all),
     // so this doesn't matter.
@@ -248,23 +237,15 @@ pub fn run_copy_pipeline(
                 store: wgpu::StoreOp::Store,
             },
             resolve_target: None,
+            depth_slice: None,
         })],
         ..Default::default()
     });
 
     render_pass.set_pipeline(&pipeline);
-    render_pass.set_bind_group(0, globals.bind_group(), &[]);
-
-    render_pass.set_bind_group(1, whole_frame_bind_group, &[0]);
     render_pass.set_bind_group(2, &copy_bind_group, &[]);
 
-    render_pass.set_vertex_buffer(0, descriptors.quad.vertices_pos.slice(..));
-    render_pass.set_index_buffer(
-        descriptors.quad.indices.slice(..),
-        wgpu::IndexFormat::Uint32,
-    );
-
-    render_pass.draw_indexed(0..6, 0, 0..1);
+    render_pass.draw(0..3, 0..1);
     drop(render_pass);
 }
 

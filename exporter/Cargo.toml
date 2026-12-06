@@ -5,6 +5,7 @@ edition.workspace = true
 homepage.workspace = true
 license.workspace = true
 repository.workspace = true
+rust-version.workspace = true
 version.workspace = true
 
 [lints]
@@ -13,15 +14,15 @@ workspace = true
 [dependencies]
 clap = { workspace = true }
 futures = { workspace = true }
-ruffle_core = { path = "../core", features = ["deterministic", "default_font"] }
+ruffle_core = { path = "../core", features = ["default_font"] }
 ruffle_render_wgpu = { path = "../render/wgpu", features = ["clap"] }
 image = { workspace = true, features = ["png"] }
 walkdir = { workspace = true }
-indicatif = "0.17"
-rayon = "1.10.0"
+indicatif = { workspace = true }
+rayon = { workspace = true }
 anyhow = { workspace = true }
 
 [features]
-avm_debug = ["ruffle_core/avm_debug"]
+avm2_debug = ["ruffle_core/avm2_debug"]
 render_debug_labels = ["ruffle_render_wgpu/render_debug_labels"]
 lzma = ["ruffle_core/lzma"]

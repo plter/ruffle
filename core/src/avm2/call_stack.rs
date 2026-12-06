@@ -1,25 +1,17 @@
-use crate::avm2::class::Class;
 use crate::avm2::function::display_function;
 use crate::avm2::method::Method;
 use crate::string::WString;
 use gc_arena::Collect;
 
-use super::script::Script;
-
-#[derive(Collect, Clone)]
-#[collect(no_drop)]
-pub enum CallNode<'gc> {
-    GlobalInit(Script<'gc>),
-    Method {
-        method: Method<'gc>,
-        class: Option<Class<'gc>>,
-    },
-}
+/// The maximum number of frames kept in a captured stack trace.
+///
+/// Flash Player keeps only the innermost frames.
+const MAX_CAPTURED_FRAMES: usize = 64;
 
 #[derive(Collect, Clone)]
 #[collect(no_drop)]
 pub struct CallStack<'gc> {
-    stack: Vec<CallNode<'gc>>,
+    stack: Vec<Method<'gc>>,
 }
 
 impl<'gc> CallStack<'gc> {
@@ -27,36 +19,39 @@ impl<'gc> CallStack<'gc> {
         Self { stack: Vec::new() }
     }
 
-    pub fn push(&mut self, method: Method<'gc>, class: Option<Class<'gc>>) {
-        self.stack.push(CallNode::Method { method, class })
+    pub fn push(&mut self, method: Method<'gc>) {
+        self.stack.push(method)
     }
 
-    pub fn push_global_init(&mut self, script: Script<'gc>) {
-        self.stack.push(CallNode::GlobalInit(script))
+    pub fn pop(&mut self) {
+        self.stack.pop();
     }
 
-    pub fn pop(&mut self) -> Option<CallNode<'gc>> {
-        self.stack.pop()
+    /// Returns a copy of this call stack, limited to its innermost frames.
+    pub fn capture(&self) -> Self {
+        let start = self.stack.len().saturating_sub(MAX_CAPTURED_FRAMES);
+        Self {
+            stack: self.stack[start..].to_vec(),
+        }
     }
 
     pub fn display(&self, output: &mut WString) {
-        for call in self.stack.iter().rev() {
+        for method in self.stack.iter().rev() {
             output.push_utf8("\n\tat ");
-            match call {
-                CallNode::GlobalInit(script) => {
-                    let tunit = script.translation_unit();
-                    let name = if let Some(name) = tunit.name() {
-                        name.to_utf8_lossy().to_string()
-                    } else {
-                        "<No name>".to_string()
-                    };
 
-                    // NOTE: We intentionally diverge from Flash Player's output
-                    // here - everything with the [] brackets is extra information
-                    // added by Ruffle
-                    output.push_utf8(&format!("global$init() [TU={}]", name));
-                }
-                CallNode::Method { method, class } => display_function(output, *method, *class),
+            let bound_class = method.bound_class();
+
+            let is_global_init = bound_class.is_some_and(|c| {
+                // If the class is a script `global` class and its instance
+                // initializer is this method, then this is a script initializer
+                c.is_script_traits() && c.instance_init() == Some(*method)
+            });
+
+            // Special-case the printed message for script initializers
+            if is_global_init {
+                output.push_utf8("global$init()");
+            } else {
+                display_function(output, *method);
             }
         }
     }

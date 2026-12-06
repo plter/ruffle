@@ -1,9 +1,10 @@
+use crate::avm2::Error;
 use crate::avm2::activation::Activation;
-use crate::avm2::error::make_error_2008;
-use crate::avm2::object::{ArrayObject, TObject};
+use crate::avm2::error::{make_error_2007, make_error_2008};
+use crate::avm2::function::FunctionArgs;
+use crate::avm2::object::ArrayObject;
 use crate::avm2::parameters::ParametersExt;
 use crate::avm2::value::Value;
-use crate::avm2::Error;
 use crate::ecma_conversions::round_to_even;
 use crate::html::TextDisplay;
 use crate::string::{AvmString, WStr};
@@ -15,7 +16,7 @@ use ruffle_macros::istr;
 pub fn get_align<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -37,18 +38,18 @@ pub fn get_align<'gc>(
 pub fn set_align<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(mut text_format) = this.as_text_format_mut() {
-        let value = args.get(0).unwrap_or(&Value::Undefined);
+        let value = args.try_get_string(0);
         let value = match value {
-            Value::Undefined | Value::Null => {
+            Some(value) => value,
+            None => {
                 text_format.align = None;
                 return Ok(Value::Undefined);
             }
-            value => value.coerce_to_string(activation)?,
         };
 
         text_format.align = if value == WStr::from_units(b"left") {
@@ -70,7 +71,7 @@ pub fn set_align<'gc>(
 pub fn get_block_indent<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -87,14 +88,15 @@ pub fn get_block_indent<'gc>(
 pub fn set_block_indent<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(mut text_format) = this.as_text_format_mut() {
-        let value = args.get(0).unwrap_or(&Value::Undefined);
+        let value = args.get_value(0);
         text_format.block_indent = match value {
-            Value::Undefined | Value::Null => None,
+            Value::Undefined => unreachable!("Object parameter is never Undefined"),
+            Value::Null => None,
             value => Some(round_to_even(value.coerce_to_number(activation)?).into()),
         };
     }
@@ -105,7 +107,7 @@ pub fn set_block_indent<'gc>(
 pub fn get_bold<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -122,14 +124,15 @@ pub fn get_bold<'gc>(
 pub fn set_bold<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(mut text_format) = this.as_text_format_mut() {
-        let value = args.get(0).unwrap_or(&Value::Undefined);
+        let value = args.get_value(0);
         text_format.bold = match value {
-            Value::Undefined | Value::Null => None,
+            Value::Undefined => unreachable!("Object parameter is never Undefined"),
+            Value::Null => None,
             value => Some(value.coerce_to_boolean()),
         };
     }
@@ -140,7 +143,7 @@ pub fn set_bold<'gc>(
 pub fn get_bullet<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -157,14 +160,15 @@ pub fn get_bullet<'gc>(
 pub fn set_bullet<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(mut text_format) = this.as_text_format_mut() {
-        let value = args.get(0).unwrap_or(&Value::Undefined);
+        let value = args.get_value(0);
         text_format.bullet = match value {
-            Value::Undefined | Value::Null => None,
+            Value::Undefined => unreachable!("Object parameter is never Undefined"),
+            Value::Null => None,
             value => Some(value.coerce_to_boolean()),
         };
     }
@@ -175,7 +179,7 @@ pub fn set_bullet<'gc>(
 pub fn get_color<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -192,14 +196,15 @@ pub fn get_color<'gc>(
 pub fn set_color<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(mut text_format) = this.as_text_format_mut() {
-        let value = args.get(0).unwrap_or(&Value::Undefined);
+        let value = args.get_value(0);
         text_format.color = match value {
-            Value::Undefined | Value::Null => None,
+            Value::Undefined => unreachable!("Object parameter is never Undefined"),
+            Value::Null => None,
             value => Some(swf::Color::from_rgba(value.coerce_to_u32(activation)?)),
         };
     }
@@ -210,7 +215,7 @@ pub fn set_color<'gc>(
 pub fn get_display<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -231,17 +236,15 @@ pub fn get_display<'gc>(
 pub fn set_display<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(mut text_format) = this.as_text_format_mut() {
-        let value = args.get(0).unwrap_or(&Value::Undefined);
+        let value = args.get_value(0);
         let value = match value {
-            Value::Undefined | Value::Null => {
-                text_format.display = None;
-                return Ok(Value::Undefined);
-            }
+            Value::Undefined => unreachable!("Object parameter is never Undefined"),
+            Value::Null => return Err(make_error_2007(activation, "display")),
             value => value.coerce_to_string(activation)?,
         };
 
@@ -263,7 +266,7 @@ pub fn set_display<'gc>(
 pub fn get_font<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -279,14 +282,15 @@ pub fn get_font<'gc>(
 pub fn set_font<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(mut text_format) = this.as_text_format_mut() {
-        let value = args.get(0).unwrap_or(&Value::Undefined);
+        let value = args.get_value(0);
         text_format.font = match value {
-            Value::Undefined | Value::Null => None,
+            Value::Undefined => unreachable!("Object parameter is never Undefined"),
+            Value::Null => None,
             value => {
                 let font = value.coerce_to_string(activation)?;
                 Some(font.slice(0..64).unwrap_or(&font).to_owned())
@@ -300,7 +304,7 @@ pub fn set_font<'gc>(
 pub fn get_indent<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -317,14 +321,15 @@ pub fn get_indent<'gc>(
 pub fn set_indent<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(mut text_format) = this.as_text_format_mut() {
-        let value = args.get(0).unwrap_or(&Value::Undefined);
+        let value = args.get_value(0);
         text_format.indent = match value {
-            Value::Undefined | Value::Null => None,
+            Value::Undefined => unreachable!("Object parameter is never Undefined"),
+            Value::Null => None,
             value => Some(round_to_even(value.coerce_to_number(activation)?).into()),
         };
     }
@@ -335,7 +340,7 @@ pub fn set_indent<'gc>(
 pub fn get_italic<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -352,14 +357,15 @@ pub fn get_italic<'gc>(
 pub fn set_italic<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(mut text_format) = this.as_text_format_mut() {
-        let value = args.get(0).unwrap_or(&Value::Undefined);
+        let value = args.get_value(0);
         text_format.italic = match value {
-            Value::Undefined | Value::Null => None,
+            Value::Undefined => unreachable!("Object parameter is never Undefined"),
+            Value::Null => None,
             value => Some(value.coerce_to_boolean()),
         };
     }
@@ -370,7 +376,7 @@ pub fn set_italic<'gc>(
 pub fn get_kerning<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -387,14 +393,15 @@ pub fn get_kerning<'gc>(
 pub fn set_kerning<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(mut text_format) = this.as_text_format_mut() {
-        let value = args.get(0).unwrap_or(&Value::Undefined);
+        let value = args.get_value(0);
         text_format.kerning = match value {
-            Value::Undefined | Value::Null => None,
+            Value::Undefined => unreachable!("Object parameter is never Undefined"),
+            Value::Null => None,
             value => Some(value.coerce_to_boolean()),
         };
     }
@@ -405,7 +412,7 @@ pub fn set_kerning<'gc>(
 pub fn get_leading<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -422,14 +429,15 @@ pub fn get_leading<'gc>(
 pub fn set_leading<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(mut text_format) = this.as_text_format_mut() {
-        let value = args.get(0).unwrap_or(&Value::Undefined);
+        let value = args.get_value(0);
         text_format.leading = match value {
-            Value::Undefined | Value::Null => None,
+            Value::Undefined => unreachable!("Object parameter is never Undefined"),
+            Value::Null => None,
             value => Some(round_to_even(value.coerce_to_number(activation)?).into()),
         };
     }
@@ -440,7 +448,7 @@ pub fn set_leading<'gc>(
 pub fn get_left_margin<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -457,14 +465,15 @@ pub fn get_left_margin<'gc>(
 pub fn set_left_margin<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(mut text_format) = this.as_text_format_mut() {
-        let value = args.get(0).unwrap_or(&Value::Undefined);
+        let value = args.get_value(0);
         text_format.left_margin = match value {
-            Value::Undefined | Value::Null => None,
+            Value::Undefined => unreachable!("Object parameter is never Undefined"),
+            Value::Null => None,
             value => Some(round_to_even(value.coerce_to_number(activation)?).into()),
         };
     }
@@ -475,7 +484,7 @@ pub fn set_left_margin<'gc>(
 pub fn get_letter_spacing<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -492,14 +501,15 @@ pub fn get_letter_spacing<'gc>(
 pub fn set_letter_spacing<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(mut text_format) = this.as_text_format_mut() {
-        let value = args.get(0).unwrap_or(&Value::Undefined);
+        let value = args.get_value(0);
         text_format.letter_spacing = match value {
-            Value::Undefined | Value::Null => None,
+            Value::Undefined => unreachable!("Object parameter is never Undefined"),
+            Value::Null => None,
             value => Some(value.coerce_to_number(activation)?),
         };
     }
@@ -510,7 +520,7 @@ pub fn set_letter_spacing<'gc>(
 pub fn get_right_margin<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -527,14 +537,15 @@ pub fn get_right_margin<'gc>(
 pub fn set_right_margin<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(mut text_format) = this.as_text_format_mut() {
-        let value = args.get(0).unwrap_or(&Value::Undefined);
+        let value = args.get_value(0);
         text_format.right_margin = match value {
-            Value::Undefined | Value::Null => None,
+            Value::Undefined => unreachable!("Object parameter is never Undefined"),
+            Value::Null => None,
             value => Some(round_to_even(value.coerce_to_number(activation)?).into()),
         };
     }
@@ -545,7 +556,7 @@ pub fn set_right_margin<'gc>(
 pub fn get_size<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -562,14 +573,15 @@ pub fn get_size<'gc>(
 pub fn set_size<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(mut text_format) = this.as_text_format_mut() {
-        let value = args.get(0).unwrap_or(&Value::Undefined);
+        let value = args.get_value(0);
         text_format.size = match value {
-            Value::Undefined | Value::Null => None,
+            Value::Undefined => unreachable!("Object parameter is never Undefined"),
+            Value::Null => None,
             value => Some(round_to_even(value.coerce_to_number(activation)?).into()),
         };
     }
@@ -580,7 +592,7 @@ pub fn set_size<'gc>(
 pub fn get_tab_stops<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -590,7 +602,7 @@ pub fn get_tab_stops<'gc>(
             .as_ref()
             .map_or(Ok(Value::Null), |tab_stops| {
                 let tab_stop_storage = tab_stops.iter().copied().collect();
-                Ok(ArrayObject::from_storage(activation, tab_stop_storage).into())
+                Ok(ArrayObject::from_storage(activation.context, tab_stop_storage).into())
             });
     }
 
@@ -600,12 +612,12 @@ pub fn get_tab_stops<'gc>(
 pub fn set_tab_stops<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(mut text_format) = this.as_text_format_mut() {
-        let value = args.try_get_object(activation, 0);
+        let value = args.try_get_object(0);
         text_format.tab_stops = match value {
             Some(obj) => {
                 let array_storage = obj.as_array_storage().unwrap();
@@ -630,7 +642,7 @@ pub fn set_tab_stops<'gc>(
 pub fn get_target<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -644,18 +656,15 @@ pub fn get_target<'gc>(
 }
 
 pub fn set_target<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(mut text_format) = this.as_text_format_mut() {
-        let value = args.get(0).unwrap_or(&Value::Undefined);
-        text_format.target = match value {
-            Value::Undefined | Value::Null => None,
-            value => Some(value.coerce_to_string(activation)?.as_wstr().into()),
-        };
+        let target = args.try_get_string(0);
+        text_format.target = target.map(|t| t.as_wstr().into());
     }
 
     Ok(Value::Undefined)
@@ -664,7 +673,7 @@ pub fn set_target<'gc>(
 pub fn get_underline<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -681,14 +690,15 @@ pub fn get_underline<'gc>(
 pub fn set_underline<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(mut text_format) = this.as_text_format_mut() {
-        let value = args.get(0).unwrap_or(&Value::Undefined);
+        let value = args.get_value(0);
         text_format.underline = match value {
-            Value::Undefined | Value::Null => None,
+            Value::Undefined => unreachable!("Object parameter is never Undefined"),
+            Value::Null => None,
             value => Some(value.coerce_to_boolean()),
         };
     }
@@ -699,7 +709,7 @@ pub fn set_underline<'gc>(
 pub fn get_url<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -713,18 +723,15 @@ pub fn get_url<'gc>(
 }
 
 pub fn set_url<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(mut text_format) = this.as_text_format_mut() {
-        let value = args.get(0).unwrap_or(&Value::Undefined);
-        text_format.url = match value {
-            Value::Undefined | Value::Null => None,
-            value => Some(value.coerce_to_string(activation)?.as_wstr().into()),
-        };
+        let url = args.try_get_string(0);
+        text_format.url = url.map(|u| u.as_wstr().into());
     }
 
     Ok(Value::Undefined)

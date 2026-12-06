@@ -1,6 +1,11 @@
+pub mod atlas;
+
 use h263_rs_yuv::bt601::yuv420_to_rgba;
+use ruffle_wstr::{FromWStr, WStr};
 use std::any::Any;
+use std::borrow::Cow;
 use std::fmt::Debug;
+use std::num::{NonZero, NonZeroUsize};
 use std::sync::Arc;
 
 use swf::{Rectangle, Twips};
@@ -23,14 +28,20 @@ pub trait BitmapHandleImpl: Any + Debug {}
 #[derive(Clone, Debug)]
 pub struct BitmapInfo {
     pub handle: BitmapHandle,
-    pub width: u16,
-    pub height: u16,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl BitmapInfo {
+    pub fn full_region(&self) -> PixelRegion {
+        PixelRegion::for_whole_size(self.width, self.height)
+    }
 }
 
 #[derive(Copy, Clone, Debug)]
 pub struct BitmapSize {
-    pub width: u16,
-    pub height: u16,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// An object that returns a bitmap given an ID.
@@ -65,6 +76,22 @@ pub enum PixelSnapping {
     Never,
 }
 
+impl FromWStr for PixelSnapping {
+    type Err = ();
+
+    fn from_wstr(s: &WStr) -> Result<Self, Self::Err> {
+        if s == b"always" {
+            Ok(PixelSnapping::Always)
+        } else if s == b"auto" {
+            Ok(PixelSnapping::Auto)
+        } else if s == b"never" {
+            Ok(PixelSnapping::Never)
+        } else {
+            Err(())
+        }
+    }
+}
+
 impl PixelSnapping {
     pub fn apply(&self, matrix: &mut Matrix) {
         match self {
@@ -91,33 +118,91 @@ impl PixelSnapping {
 
 /// Decoded bitmap data from an SWF tag.
 #[derive(Clone, Debug)]
-pub struct Bitmap {
+pub struct Bitmap<'a> {
     width: u32,
     height: u32,
     format: BitmapFormat,
-    data: Vec<u8>,
+    data: Cow<'a, [u8]>,
 }
 
-impl Bitmap {
+impl<'a> Bitmap<'a> {
+    // Produces an zero-sized image with the given format.
+    #[inline]
+    pub fn empty(format: BitmapFormat) -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            format,
+            data: Cow::Borrowed(&[]),
+        }
+    }
+
     /// Ensures that `data` is the correct size for the given `width` and `height`.
-    pub fn new(width: u32, height: u32, format: BitmapFormat, mut data: Vec<u8>) -> Self {
+    #[inline]
+    pub fn new<D>(width: u32, height: u32, format: BitmapFormat, data: D) -> Self
+    where
+        D: Into<Cow<'a, [u8]>>,
+    {
+        let mut data = data.into();
+
         // If the size is incorrect, either we screwed up or the decoder screwed up.
         let expected_len = format.length_for_size(width as usize, height as usize);
         if data.len() != expected_len {
-            tracing::warn!(
-                "Incorrect bitmap data size, expected {} bytes, got {}",
-                expected_len,
-                data.len(),
-            );
-            // Truncate or zero pad to the expected size.
-            data.resize(expected_len, 0);
+            Self::resize_data(&mut data, expected_len);
         }
+
         Self {
             width,
             height,
             format,
             data,
         }
+    }
+
+    #[inline(never)]
+    #[cold]
+    fn resize_data(data: &mut Cow<'_, [u8]>, expected_len: usize) {
+        let len = data.len();
+        assert_ne!(len, expected_len);
+        tracing::warn!("Incorrect bitmap data size, expected {expected_len} bytes, got {len}");
+
+        match (&mut *data, expected_len.checked_sub(len)) {
+            // Not enough data: ensure we have an owned buffer with enough space to hold
+            // the extra padding.
+            (Cow::Borrowed(slice), Some(_)) => {
+                // Allocate the owned buffer ourselves instead of using `Cow::to_mut`, to avoid
+                // a reallocation if the buffer needs to be padded.
+                let mut vec = Vec::with_capacity(expected_len);
+                vec.extend_from_slice(slice);
+                *data = Cow::Owned(vec);
+            }
+            (Cow::Owned(buf), Some(extra)) => buf.reserve_exact(extra),
+
+            // Too much data: truncate the excess.
+            (Cow::Borrowed(slice), None) => *slice = &slice[..expected_len],
+            // The `resize` call just after this will take care of the truncation.
+            (Cow::Owned(_), None) => (),
+        }
+
+        // Thanks to the previous `match`, this will never have to reallocate.
+        if let Cow::Owned(buf) = data {
+            buf.resize(expected_len, 0);
+        }
+    }
+
+    #[inline]
+    pub fn reborrow(&self) -> Bitmap<'_> {
+        Bitmap {
+            width: self.width,
+            height: self.height,
+            format: self.format,
+            data: Cow::Borrowed(&self.data),
+        }
+    }
+
+    #[inline]
+    pub fn into_buf(self) -> Cow<'a, [u8]> {
+        self.data
     }
 
     pub fn to_rgb(mut self) -> Self {
@@ -134,7 +219,9 @@ impl Bitmap {
                 let v = &self.data[luma_len + chroma_len..luma_len + 2 * chroma_len];
 
                 self.data = yuv420_to_rgba(y, u, v, self.width as usize)
-                    .chunks_exact(4)
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
                     .flat_map(|rgba| [rgba[0], rgba[1], rgba[2]])
                     .collect();
             }
@@ -152,7 +239,9 @@ impl Bitmap {
             BitmapFormat::Rgb => {
                 self.data = self
                     .data
-                    .chunks_exact(3)
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
                     .flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 255])
                     .collect();
             }
@@ -165,7 +254,7 @@ impl Bitmap {
                 let u = &self.data[luma_len..luma_len + chroma_len];
                 let v = &self.data[luma_len + chroma_len..luma_len + 2 * chroma_len];
 
-                self.data = yuv420_to_rgba(y, u, v, self.width as usize);
+                self.data = Cow::Owned(yuv420_to_rgba(y, u, v, self.width as usize));
             }
             BitmapFormat::Yuva420p => {
                 let luma_len = (self.width * self.height) as usize;
@@ -180,7 +269,9 @@ impl Bitmap {
 
                 // RGB components need to be clamped to alpha to avoid invalid premultiplied colors
                 self.data = rgba
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .zip(a)
                     .flat_map(|(rgba, a)| [rgba[0].min(*a), rgba[1].min(*a), rgba[2].min(*a), *a])
                     .collect()
@@ -226,9 +317,51 @@ impl Bitmap {
         &self.data
     }
 
-    #[inline]
-    pub fn data_mut(&mut self) -> &mut [u8] {
-        &mut self.data
+    /// Copies the pixel data from `source` into this bitmap, placing its
+    /// top-left corner at `(x, y)`. Both bitmaps must share the same format.
+    pub fn set_region(&mut self, source: &Bitmap<'_>, x: u32, y: u32) {
+        assert_eq!(
+            self.format, source.format,
+            "Can't copy a region between bitmaps of different formats"
+        );
+        let bytes_per_pixel = self
+            .format
+            .bytes_per_pixel()
+            .expect("Unsupported bitmap for region operations")
+            .get();
+        assert!(x + source.width <= self.width);
+        assert!(y + source.height <= self.height);
+
+        let dest_stride = self.width as usize * bytes_per_pixel;
+        let src_stride = source.width as usize * bytes_per_pixel;
+        let dest_data = self.data.to_mut();
+
+        for row in 0..source.height as usize {
+            let dest_offset = (y as usize + row) * dest_stride + x as usize * bytes_per_pixel;
+            let src_offset = row * src_stride;
+            dest_data[dest_offset..dest_offset + src_stride]
+                .copy_from_slice(&source.data[src_offset..src_offset + src_stride]);
+        }
+    }
+
+    /// Zeroes out the pixel data within the given region.
+    pub fn clear_region(&mut self, x: u32, y: u32, width: u32, height: u32) {
+        let bytes_per_pixel = self
+            .format
+            .bytes_per_pixel()
+            .expect("Unsupported bitmap for region operations")
+            .get();
+        assert!(x + width <= self.width);
+        assert!(y + height <= self.height);
+
+        let dest_stride = self.width as usize * bytes_per_pixel;
+        let row_len = width as usize * bytes_per_pixel;
+        let dest_data = self.data.to_mut();
+
+        for row in 0..height as usize {
+            let dest_offset = (y as usize + row) * dest_stride + x as usize * bytes_per_pixel;
+            dest_data[dest_offset..dest_offset + row_len].fill(0);
+        }
     }
 
     pub fn as_colors(&self) -> impl Iterator<Item = u32> + '_ {
@@ -275,6 +408,26 @@ impl BitmapFormat {
             BitmapFormat::Yuva420p => {
                 width * height * 2 + width.div_ceil(2) * height.div_ceil(2) * 2
             }
+        }
+    }
+
+    pub fn supports_transparency(self) -> bool {
+        match self {
+            BitmapFormat::Rgb => false,
+            BitmapFormat::Rgba => true,
+            BitmapFormat::Yuv420p => false,
+            BitmapFormat::Yuva420p => true,
+        }
+    }
+
+    pub fn bytes_per_pixel(self) -> Option<NonZeroUsize> {
+        match self {
+            #[allow(clippy::unwrap_used)]
+            BitmapFormat::Rgb => Some(NonZero::new(3).unwrap()),
+            #[allow(clippy::unwrap_used)]
+            BitmapFormat::Rgba => Some(NonZero::new(4).unwrap()),
+            BitmapFormat::Yuv420p => None,
+            BitmapFormat::Yuva420p => None,
         }
     }
 }
@@ -355,15 +508,11 @@ impl PixelRegion {
     }
 
     pub fn for_region(x: u32, y: u32, width: u32, height: u32) -> Self {
-        let a = (x, y);
-        let b = (x.saturating_add(width), y.saturating_add(height));
-        let (min, max) = ((a.0.min(b.0), a.1.min(b.1)), (a.0.max(b.0), a.1.max(b.1)));
-
         Self {
-            x_min: min.0,
-            y_min: min.1,
-            x_max: max.0,
-            y_max: max.1,
+            x_min: x,
+            y_min: y,
+            x_max: x.saturating_add(width),
+            y_max: y.saturating_add(height),
         }
     }
 
@@ -429,10 +578,20 @@ impl PixelRegion {
     }
 
     pub fn intersects(&self, other: PixelRegion) -> bool {
-        self.x_min <= other.x_max
-            && self.x_max >= other.x_min
-            && self.y_min <= other.y_max
-            && self.y_max >= other.y_min
+        // An empty region contains no pixels, and so never intersects anything,
+        // even another region it's positioned inside of.
+        if self.is_empty() || other.is_empty() {
+            return false;
+        }
+
+        self.x_min < other.x_max
+            && self.x_max > other.x_min
+            && self.y_min < other.y_max
+            && self.y_max > other.y_min
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.x_min >= self.x_max || self.y_min >= self.y_max
     }
 
     pub fn width(&self) -> u32 {
@@ -503,15 +662,15 @@ impl PixelRegion {
 
         // Mutate.
 
-        self.x_min = r1_result.0 as u32;
-        self.y_min = r1_result.1 as u32;
-        self.x_max = r1_result.2 as u32;
-        self.y_max = r1_result.3 as u32;
+        self.x_min = u32::try_from(r1_result.0).unwrap_or(0);
+        self.y_min = u32::try_from(r1_result.1).unwrap_or(0);
+        self.x_max = u32::try_from(r1_result.2).unwrap_or(0);
+        self.y_max = u32::try_from(r1_result.3).unwrap_or(0);
 
-        other.x_min = r2_result.0 as u32;
-        other.y_min = r2_result.1 as u32;
-        other.x_max = r2_result.2 as u32;
-        other.y_max = r2_result.3 as u32;
+        other.x_min = u32::try_from(r2_result.0).unwrap_or(0);
+        other.y_min = u32::try_from(r2_result.1).unwrap_or(0);
+        other.x_max = u32::try_from(r2_result.2).unwrap_or(0);
+        other.y_max = u32::try_from(r2_result.3).unwrap_or(0);
     }
 }
 
@@ -528,7 +687,232 @@ impl From<Rectangle<Twips>> for PixelRegion {
 
 #[cfg(test)]
 mod test {
-    use super::PixelRegion;
+    use super::{Bitmap, BitmapFormat, PixelRegion};
+
+    fn filled_bitmap(width: u32, height: u32, fill: u8) -> Bitmap<'static> {
+        let len = BitmapFormat::Rgba.length_for_size(width as usize, height as usize);
+        Bitmap::new(width, height, BitmapFormat::Rgba, vec![fill; len])
+    }
+
+    #[test]
+    fn set_region() {
+        let mut dest = filled_bitmap(4, 4, 0x11);
+        let source = filled_bitmap(2, 3, 0x22);
+
+        dest.set_region(&source, 1, 1);
+
+        let expected: Vec<u8> = [
+            [0x11; 4], [0x11; 4], [0x11; 4], [0x11; 4], //
+            [0x11; 4], [0x22; 4], [0x22; 4], [0x11; 4], //
+            [0x11; 4], [0x22; 4], [0x22; 4], [0x11; 4], //
+            [0x11; 4], [0x22; 4], [0x22; 4], [0x11; 4],
+        ]
+        .concat();
+
+        assert_eq!(expected, dest.data());
+    }
+
+    #[test]
+    fn clear_region() {
+        let mut bitmap = filled_bitmap(4, 4, 0xFF);
+
+        bitmap.clear_region(1, 1, 2, 2);
+
+        let expected: Vec<u8> = [
+            [0xFF; 4], [0xFF; 4], [0xFF; 4], [0xFF; 4], //
+            [0xFF; 4], [0x00; 4], [0x00; 4], [0xFF; 4], //
+            [0xFF; 4], [0x00; 4], [0x00; 4], [0xFF; 4], //
+            [0xFF; 4], [0xFF; 4], [0xFF; 4], [0xFF; 4],
+        ]
+        .concat();
+
+        assert_eq!(expected, bitmap.data());
+    }
+
+    #[test]
+    fn set_region_full_size() {
+        let mut dest = filled_bitmap(3, 2, 0x11);
+        let source = filled_bitmap(3, 2, 0x22);
+
+        dest.set_region(&source, 0, 0);
+
+        assert_eq!(vec![0x22; 3 * 2 * 4], dest.data());
+    }
+
+    #[test]
+    fn set_region_zero_sized_source() {
+        let mut dest = filled_bitmap(3, 2, 0x11);
+        let source = filled_bitmap(0, 0, 0x22);
+
+        dest.set_region(&source, 1, 1);
+
+        assert_eq!(vec![0x11; 3 * 2 * 4], dest.data());
+    }
+
+    #[test]
+    fn set_region_flush_with_bottom_right_edge() {
+        let mut dest = filled_bitmap(4, 4, 0x11);
+        let source = filled_bitmap(2, 2, 0x22);
+
+        // Bottom-right corner of the source lands exactly on the dest's edge.
+        dest.set_region(&source, 2, 2);
+
+        let expected: Vec<u8> = [
+            [0x11; 4], [0x11; 4], [0x11; 4], [0x11; 4], //
+            [0x11; 4], [0x11; 4], [0x11; 4], [0x11; 4], //
+            [0x11; 4], [0x11; 4], [0x22; 4], [0x22; 4], //
+            [0x11; 4], [0x11; 4], [0x22; 4], [0x22; 4],
+        ]
+        .concat();
+
+        assert_eq!(expected, dest.data());
+    }
+
+    #[test]
+    #[should_panic]
+    fn set_region_out_of_bounds_x() {
+        let mut dest = filled_bitmap(4, 4, 0x11);
+        let source = filled_bitmap(2, 2, 0x22);
+        dest.set_region(&source, 3, 0);
+    }
+
+    #[test]
+    #[should_panic]
+    fn set_region_out_of_bounds_y() {
+        let mut dest = filled_bitmap(4, 4, 0x11);
+        let source = filled_bitmap(2, 2, 0x22);
+        dest.set_region(&source, 0, 3);
+    }
+
+    #[test]
+    #[should_panic]
+    fn set_region_different_formats() {
+        let mut dest = filled_bitmap(4, 4, 0x11);
+        let source = Bitmap::new(2, 2, BitmapFormat::Rgb, vec![0x22; 2 * 2 * 3]);
+        dest.set_region(&source, 0, 0);
+    }
+
+    #[test]
+    fn clear_region_zero_sized() {
+        let mut bitmap = filled_bitmap(3, 2, 0xFF);
+        bitmap.clear_region(1, 1, 0, 0);
+        assert_eq!(vec![0xFF; 3 * 2 * 4], bitmap.data());
+    }
+
+    #[test]
+    fn clear_region_full_size() {
+        let mut bitmap = filled_bitmap(3, 2, 0xFF);
+        bitmap.clear_region(0, 0, 3, 2);
+        assert_eq!(vec![0x00; 3 * 2 * 4], bitmap.data());
+    }
+
+    #[test]
+    fn clear_region_flush_with_bottom_right_edge() {
+        let mut bitmap = filled_bitmap(4, 4, 0xFF);
+
+        bitmap.clear_region(2, 2, 2, 2);
+
+        let expected: Vec<u8> = [
+            [0xFF; 4], [0xFF; 4], [0xFF; 4], [0xFF; 4], //
+            [0xFF; 4], [0xFF; 4], [0xFF; 4], [0xFF; 4], //
+            [0xFF; 4], [0xFF; 4], [0x00; 4], [0x00; 4], //
+            [0xFF; 4], [0xFF; 4], [0x00; 4], [0x00; 4],
+        ]
+        .concat();
+
+        assert_eq!(expected, bitmap.data());
+    }
+
+    #[test]
+    #[should_panic]
+    fn clear_region_out_of_bounds_x() {
+        let mut bitmap = filled_bitmap(4, 4, 0xFF);
+        bitmap.clear_region(3, 0, 2, 2);
+    }
+
+    #[test]
+    #[should_panic]
+    fn clear_region_out_of_bounds_y() {
+        let mut bitmap = filled_bitmap(4, 4, 0xFF);
+        bitmap.clear_region(0, 3, 2, 2);
+    }
+
+    #[test]
+    fn intersects() {
+        fn region(x: u32, y: u32, width: u32, height: u32) -> PixelRegion {
+            PixelRegion::for_region(x, y, width, height)
+        }
+
+        fn test(a: PixelRegion, b: PixelRegion, expected: bool) {
+            assert_eq!(
+                expected,
+                a.intersects(b),
+                "a.intersects(b) should be {expected} for a={a:?}, b={b:?}"
+            );
+            assert_eq!(
+                expected,
+                b.intersects(a),
+                "intersects should be symmetric for a={a:?}, b={b:?}"
+            );
+        }
+
+        // Identical regions overlap.
+        test(region(0, 0, 10, 10), region(0, 0, 10, 10), true);
+
+        // A region always intersects itself.
+        test(region(3, 4, 5, 6), region(3, 4, 5, 6), true);
+
+        // Partial overlap on both axes.
+        test(region(0, 0, 10, 10), region(5, 5, 10, 10), true);
+
+        // One region fully contains the other.
+        test(region(0, 0, 10, 10), region(2, 2, 2, 2), true);
+
+        // Overlapping on the x axis, but not the y axis.
+        test(region(0, 0, 10, 10), region(5, 20, 10, 10), false);
+
+        // Overlapping on the y axis, but not the x axis.
+        test(region(0, 0, 10, 10), region(20, 5, 10, 10), false);
+
+        // Completely separate on both axes.
+        test(region(0, 0, 10, 10), region(20, 20, 10, 10), false);
+
+        // Touching edges (exclusive max bound) do not count as intersecting.
+        test(region(0, 0, 10, 10), region(10, 0, 10, 10), false);
+        test(region(0, 0, 10, 10), region(0, 10, 10, 10), false);
+        test(region(0, 0, 10, 10), region(10, 10, 10, 10), false);
+
+        // A single pixel gap between regions.
+        test(region(0, 0, 10, 10), region(11, 0, 10, 10), false);
+
+        // A single row/column of overlap counts as intersecting.
+        test(region(0, 0, 10, 10), region(9, 0, 10, 10), true);
+        test(region(0, 0, 10, 10), region(0, 9, 10, 10), true);
+
+        // Single-pixel regions.
+        test(
+            PixelRegion::for_pixel(5, 5),
+            PixelRegion::for_pixel(5, 5),
+            true,
+        );
+        test(
+            PixelRegion::for_pixel(5, 5),
+            PixelRegion::for_pixel(6, 5),
+            false,
+        );
+        test(
+            PixelRegion::for_pixel(5, 5),
+            PixelRegion::for_pixel(4, 5),
+            false,
+        );
+
+        // Zero-sized (empty) regions never intersect anything, even themselves
+        // or regions they're placed inside of.
+        test(region(0, 0, 0, 0), region(0, 0, 0, 0), false);
+        test(region(5, 5, 0, 0), region(0, 0, 10, 10), false);
+        test(region(0, 0, 10, 0), region(0, 0, 10, 10), false);
+        test(region(0, 0, 0, 10), region(0, 0, 10, 10), false);
+    }
 
     #[test]
     fn clamp_with_intersection() {

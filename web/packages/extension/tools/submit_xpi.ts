@@ -36,39 +36,6 @@ async function submit(
         baseURL: "https://addons.mozilla.org/api/v5/addons/",
     });
 
-    console.log("Checking the status of the last submitted add-on version...");
-    const versionsResponse = await client.get(
-        `addon/${extensionId}/versions/`,
-        {
-            headers: {
-                Authorization: `JWT ${getJwtToken(apiKey, apiSecret)}`,
-            },
-            params: {
-                filter: "all_with_unlisted",
-            },
-        },
-    );
-
-    const lastVersion = versionsResponse.data.results[0];
-    switch (lastVersion.file.status) {
-        case "public":
-            console.log("Looks like we're good to go!");
-            break;
-        case "unreviewed":
-            console.log(
-                "Last version still awaiting review, skipping submission.",
-            );
-            return;
-        case "disabled":
-            throw new Error(
-                "Last version was either rejected, disabled, or not reviewed - skipping submission.",
-            );
-        default:
-            throw new Error(
-                "Last version has an unknown status: " + lastVersion.status,
-            );
-    }
-
     console.log("Uploading unsigned add-on...");
     const addonFormData = new FormData();
     addonFormData.append("channel", "listed");
@@ -145,7 +112,7 @@ These commands are run at the root of the project. The compiled XPI will be in w
 \n\
 Note that the wasm files may not match, but we have been informed previously by Mozilla that this is allowed. The JavaScript and all other files should match.
 \n\
-The compiled version of this extension was built on Ubuntu 22.04 by our CI runner.\n\
+The compiled version of this extension was built on Ubuntu 24.04 by our CI runner.\n\
 \n\
 As this is indeed a complicated build process, please let me know if there is anything I can do to assist.`,
         },

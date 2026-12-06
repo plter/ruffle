@@ -5,13 +5,14 @@ use crate::html::iterators::TextSpanIter;
 use crate::string::{Integer, SwfStrExt as _, Units, WStr, WString};
 use crate::tag_utils::SwfMovie;
 use gc_arena::Collect;
-use quick_xml::{escape::escape, events::Event, Reader};
-use ruffle_wstr::utils::swf_is_newline;
+use quick_xml::{Reader, escape::escape, events::Event};
+use ruffle_common::xml::{CoalescedEvent, TextCoalescer};
+use ruffle_wstr::utils::{swf_is_ascii_hexdigit, swf_is_newline, swf_is_whitespace};
 use std::borrow::Cow;
-use std::cmp::{min, Ordering};
-use std::collections::VecDeque;
+use std::cmp::{Ordering, min};
+use std::collections::{HashSet, VecDeque};
 use std::fmt::Write;
-use std::sync::Arc;
+use std::num::Wrapping;
 
 use super::StyleSheet;
 
@@ -52,17 +53,28 @@ fn process_html_entity(src: &WStr) -> Option<WString> {
                     result_str.push_byte(b'\xA0');
                 } else if s.len() >= 2 && s.at(0) == b'#' as u16 {
                     // Number entity: &#nnnn; or &#xhhhh;
-                    let (digits, radix) = if src.at(1) == b'x' as u16 {
-                        // Only trailing 4 hex digits are used.
-                        let start = usize::max(s.len(), 6) - 4;
-                        (&s[start..], 16)
+                    let (radix, start_index) = if s.at(1) == b'x' as u16 {
+                        (16, 2)
                     } else {
-                        // Only trailing 16 digits are used.
-                        let start = usize::max(s.len(), 17) - 16;
-                        (&s[start..], 10)
+                        (10, 1)
                     };
-                    if let Ok(n) = u32::from_wstr_radix(digits, radix) {
-                        if let Some(c) = std::char::from_u32(n) {
+                    let numeric_parse_start = s[start_index..].trim();
+                    let numeral_start_index = match s.get(start_index).map(u8::try_from) {
+                        Some(Ok(b'-')) | Some(Ok(b'+')) => 1,
+                        _ => 0,
+                    };
+                    let numeral_segment = &numeric_parse_start[numeral_start_index..];
+                    let end = numeral_segment
+                        .find(if radix == 16 {
+                            |c| !swf_is_ascii_hexdigit(c)
+                        } else {
+                            |c| c < b'0' as u16 || c > b'9' as u16
+                        })
+                        .unwrap_or(numeral_segment.len())
+                        + numeral_start_index;
+                    let digits = &numeric_parse_start[..end]; // using numeric_parse_start to include any potential sign
+                    if let Ok(n) = Wrapping::<u16>::from_wstr_radix(digits, radix) {
+                        if let Some(c) = std::char::from_u32(n.0 as u32) {
                             result_str.push_char(c);
                         }
                     } else {
@@ -119,7 +131,7 @@ pub enum TextDisplay {
 /// means that multiple regions of text apply. When setting the format of a
 /// particular region of text, `None` means that the existing setting for that
 /// property will be retained.
-#[derive(Clone, Debug, Collect, Default)]
+#[derive(Clone, Debug, Collect)]
 #[collect(require_static)]
 pub struct TextFormat {
     pub font: Option<WString>,
@@ -143,17 +155,51 @@ pub struct TextFormat {
     pub display: Option<TextDisplay>,
 }
 
+impl Default for TextFormat {
+    fn default() -> Self {
+        Self {
+            display: Some(TextDisplay::Block),
+            ..Self::empty()
+        }
+    }
+}
+
 impl TextFormat {
+    pub fn empty() -> Self {
+        Self {
+            font: None,
+            size: None,
+            color: None,
+            align: None,
+            bold: None,
+            italic: None,
+            underline: None,
+            left_margin: None,
+            right_margin: None,
+            indent: None,
+            block_indent: None,
+            kerning: None,
+            leading: None,
+            letter_spacing: None,
+            tab_stops: None,
+            bullet: None,
+            url: None,
+            target: None,
+            display: None,
+        }
+    }
+
     /// Construct a `TextFormat` from an `EditText`'s SWF tag.
     ///
     /// This requires an `UpdateContext` as we will need to retrieve some font
     /// information from the actually-referenced font.
-    pub fn from_swf_tag(
+    pub fn from_swf_tag<'gc>(
         et: swf::EditText<'_>,
-        swf_movie: Arc<SwfMovie>,
-        context: &mut UpdateContext<'_>,
+        swf_movie: SwfMovie<'gc>,
+        context: &mut UpdateContext<'gc>,
     ) -> Self {
         let encoding = swf_movie.encoding();
+        let swf_version = swf_movie.version();
         let movie_library = context.library.library_for_movie_mut(swf_movie);
         let font = et.font_id().and_then(|fid| movie_library.get_font(fid));
         let font_class = et
@@ -161,22 +207,40 @@ impl TextFormat {
             .map(|s| s.decode(encoding).into_owned())
             .or_else(|| font.map(|font| WString::from_utf8(font.descriptor().name())))
             .unwrap_or_else(|| WString::from_utf8("Times New Roman"));
-        let align = et.layout().map(|l| l.align);
-        let left_margin = et.layout().map(|l| l.left_margin.to_pixels());
-        let right_margin = et.layout().map(|l| l.right_margin.to_pixels());
-        let indent = et.layout().map(|l| l.indent.to_pixels().round_ties_even());
-        let leading = et.layout().map(|l| l.leading.to_pixels());
+        let align = if et.is_html() && (swf_version < 8 || et.initial_text().is_none()) {
+            // For some reason, when HTML is enabled in the SWF tag, align is
+            // always left, unless there's initial text and the SWF version is 8+.
+            // This does not apply to enabling HTML dynamically.
+            swf::TextAlign::Left
+        } else {
+            et.layout().map(|l| l.align).unwrap_or_default()
+        };
+        let left_margin = et
+            .layout()
+            .map(|l| l.left_margin.to_pixels())
+            .unwrap_or_default();
+        let right_margin = et
+            .layout()
+            .map(|l| l.right_margin.to_pixels())
+            .unwrap_or_default();
+        let indent = et
+            .layout()
+            .map(|l| l.indent.to_pixels().round_ties_even())
+            .unwrap_or_default();
+        let leading = et
+            .layout()
+            .map(|l| l.leading.to_pixels())
+            .unwrap_or_default();
 
-        // TODO: Text fields that don't specify a font are assumed to be 12px
-        // Times New Roman non-bold, non-italic. This will need to be revised
-        // when we start supporting device fonts.
         Self {
             font: Some(font_class),
-            size: et.height().map(|h| h.to_pixels()),
-            color: et
-                .color()
-                .map(|color| swf::Color::from_rgb(color.to_rgb(), 0)),
-            align,
+            size: Some(et.height().map(|h| h.to_pixels()).unwrap_or(12.0)),
+            color: Some(
+                et.color()
+                    .map(|color| swf::Color::from_rgb(color.to_rgb(), 0))
+                    .unwrap_or_else(|| swf::Color::TRANSPARENT),
+            ),
+            align: Some(align),
             bold: if et.is_html() {
                 Some(false)
             } else {
@@ -189,17 +253,15 @@ impl TextFormat {
             },
             underline: Some(false),
             display: Some(TextDisplay::Block),
-            left_margin,
-            right_margin,
-            indent,
-            block_indent: Some(0.0), // TODO: This isn't specified by the tag itself
+            left_margin: Some(left_margin),
+            right_margin: Some(right_margin),
+            indent: Some(indent),
+            block_indent: Some(0.0),
             kerning: Some(false),
-            leading,
-            letter_spacing: Some(0.0), // TODO: This isn't specified by the tag itself
-            tab_stops: Some(vec![]),   // TODO: Are there default tab stops?
-            bullet: Some(false),       // TODO: Default tab stops?
-
-            // TODO: These are probably empty strings by default
+            leading: Some(leading),
+            letter_spacing: Some(0.0),
+            tab_stops: Some(vec![]),
+            bullet: Some(false),
             url: Some(WString::new()),
             target: Some(WString::new()),
         }
@@ -362,6 +424,7 @@ pub struct TextSpan {
     pub url: WString,
     pub target: WString,
     pub display: TextDisplay,
+    pub image: Option<Box<TextSpanImage>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -384,6 +447,7 @@ impl Default for TextSpan {
     fn default() -> Self {
         Self {
             span_length: 0,
+            image: None,
             font: TextSpanFont::default(),
             style: TextSpanStyle::default(),
             align: swf::TextAlign::Left,
@@ -457,6 +521,11 @@ impl TextSpan {
 
         data.set_text_format(tf);
 
+        // [KJ] Looks like you cannot get any value other than display:block
+        // when parsing HTML.  This property is being applied during parsing
+        // and not styling, so that kinda makes sense... I guess?
+        data.display = TextDisplay::Block;
+
         data
     }
 
@@ -478,6 +547,9 @@ impl TextSpan {
             && self.url == rhs.url
             && self.target == rhs.target
             && self.display == rhs.display
+            // Flash Player merges two identical images into one.
+            // Yes, this is stupid, yes, that's how it works.
+            && self.image == rhs.image
     }
 
     /// Apply a text format to this text span.
@@ -571,6 +643,24 @@ impl TextSpan {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextSpanImageAlign {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextSpanImage {
+    pub src: WString,
+    pub id: Option<WString>,
+    pub width: Option<f64>,
+    pub height: Option<f64>,
+    pub align: Option<TextSpanImageAlign>,
+    pub hspace: Option<f64>,
+    pub vspace: Option<f64>,
+    pub check_policy_file: bool,
+}
+
 /// Struct which contains text formatted by `TextSpan`s.
 #[derive(Clone, Debug)]
 pub struct FormatSpans {
@@ -597,7 +687,6 @@ impl FormatSpans {
     }
 
     /// Construct a format span from its raw parts.
-    #[allow(dead_code)]
     pub fn from_str_and_spans(text: &WStr, spans: &[TextSpan]) -> Self {
         Self {
             text: text.into(),
@@ -625,7 +714,7 @@ impl FormatSpans {
     /// presentational markup and CSS stylesheets.
     pub fn from_html(
         html: &WStr,
-        default_format: TextFormat,
+        mut default_format: TextFormat,
         style_sheet: Option<StyleSheet<'_>>,
         is_multiline: bool,
         condense_white: bool,
@@ -634,6 +723,12 @@ impl FormatSpans {
         // For SWF version 6, the multiline property exists and may be changed,
         // but its value is ignored and fields always behave as multiline.
         let is_multiline = is_multiline || swf_version <= 6;
+
+        if swf_version < 8 {
+            // For SWF<8, Flash Player always assumes left align for HTML, even
+            // if HTML is set dynamically.
+            default_format.align = Some(swf::TextAlign::Left);
+        }
 
         let mut format_stack = vec![default_format.clone()];
         let mut text = WString::new();
@@ -673,11 +768,15 @@ impl FormatSpans {
         let mut p_open = false;
         let mut last_closed_font: Option<TextSpanFont> = None;
 
+        // For applying display: block at the end of the tag
+        let mut display_block = false;
+
         let mut reader = Reader::from_reader(&raw_bytes[..]);
         let reader_config = reader.config_mut();
         reader_config.expand_empty_elements = true;
         reader_config.check_end_names = false;
         reader_config.allow_unmatched_ends = true;
+        reader_config.allow_dangling_amp = true;
 
         fn class_name_to_selector(class: &WStr) -> WString {
             let mut selector = WString::from_utf8(".");
@@ -695,14 +794,49 @@ impl FormatSpans {
             };
 
             if let Some(style) = style_sheet.get_style(selector) {
-                style.clone().mix_with(format)
+                style.mix_with(format)
             } else {
                 format
             }
         }
 
+        let mut text_coalescer = TextCoalescer::default();
+
         loop {
-            match reader.read_event() {
+            let event = match text_coalescer.read_event(|| reader.read_event()) {
+                Ok(CoalescedEvent::Text(raw_text)) => {
+                    let e = decode_to_wstr(&raw_text);
+                    let e = process_html_entity(&e).unwrap_or(e);
+
+                    let format = format_stack.last().unwrap().clone();
+
+                    if let Some(TextDisplay::None) = format.display {
+                        continue;
+                    }
+
+                    if swf_version <= 7 && e.trim().is_empty() {
+                        // SWFs version 6,7 ignore whitespace-only text.
+                        // But whitespace is preserved when there
+                        // is any non-whitespace character.
+                        continue;
+                    }
+
+                    let e = if condense_white {
+                        Self::condense_white_in_text(e)
+                    } else {
+                        e.replace(swf_is_newline, WStr::from_units(&[HTML_NEWLINE]))
+                    };
+
+                    text.push_str(&e);
+                    spans.push(TextSpan::with_length_and_format(e.len(), &format));
+
+                    continue;
+                }
+                Ok(CoalescedEvent::Event(event)) => Ok(event),
+                Err(e) => Err(e),
+            };
+
+            match event {
                 Ok(Event::Start(ref e)) => {
                     let tag_name = &e.name().into_inner().to_ascii_lowercase()[..];
                     let attributes: Result<Vec<_>, _> = e.attributes().with_checks(false).collect();
@@ -710,11 +844,14 @@ impl FormatSpans {
                         Ok(attributes) => attributes,
                         Err(e) => {
                             tracing::warn!("Error while parsing HTML: {}", e);
-                            return Default::default();
+                            return Self {
+                                default_format,
+                                ..Default::default()
+                            };
                         }
                     };
                     let attribute = move |name| {
-                        attributes.iter().find_map(|attribute| {
+                        attributes.iter().rev().find_map(|attribute| {
                             attribute
                                 .key
                                 .into_inner()
@@ -789,7 +926,7 @@ impl FormatSpans {
 
                             if let Some(size) = attribute(b"size") {
                                 // if the number starts with + or -, the size is relative
-                                let (prefix, size) = if size.starts_with(&[b'+', b'-'][..]) {
+                                let (prefix, size) = if size.starts_with([b'+', b'-']) {
                                     (Some(size.at(0) as u8), &size[1..])
                                 } else {
                                     (None, &size[..])
@@ -824,22 +961,15 @@ impl FormatSpans {
                                 }
                             }
 
-                            if let Some(color) = attribute(b"color") {
-                                // FIXME - handle alpha
-                                if color.starts_with(b'#') {
-                                    let rval = color
-                                        .slice(1..3)
-                                        .and_then(|v| u8::from_wstr_radix(v, 16).ok());
-                                    let gval = color
-                                        .slice(3..5)
-                                        .and_then(|v| u8::from_wstr_radix(v, 16).ok());
-                                    let bval = color
-                                        .slice(5..7)
-                                        .and_then(|v| u8::from_wstr_radix(v, 16).ok());
-
-                                    if let (Some(r), Some(g), Some(b)) = (rval, gval, bval) {
-                                        format.color = Some(swf::Color { r, g, b, a: 0 });
-                                    }
+                            if let Some(color) = attribute(b"color")
+                                && let Some(hex) = color.strip_prefix(b'#')
+                            {
+                                let hex = hex.trim_start();
+                                let end =
+                                    hex.iter().take_while(|c| swf_is_ascii_hexdigit(*c)).count();
+                                let start = end.saturating_sub(6);
+                                if let Ok(rgb) = u32::from_wstr_radix(&hex[start..end], 16) {
+                                    format.color = Some(swf::Color::from_rgb(rgb, 0));
                                 }
                             }
 
@@ -913,6 +1043,57 @@ impl FormatSpans {
                                 );
                             }
                         }
+                        b"img" => {
+                            if swf_version < 7 {
+                                continue;
+                            }
+
+                            let image_attribute = |name| {
+                                attribute(name)
+                                    .map(|value| process_html_entity(&value).unwrap_or(value))
+                            };
+
+                            if let Some(src) = image_attribute(b"src") {
+                                // TODO: Flash accepts numeric prefixes such as "40.9px".
+                                // Determine whether Flash truncates fractional image values during
+                                // parsing or serialization, and use the appropriate ActionScript-style
+                                // numeric conversion here.
+                                let image = TextSpanImage {
+                                    src,
+                                    id: image_attribute(b"id"),
+                                    width: image_attribute(b"width")
+                                        .and_then(|value| value.parse().ok()),
+                                    height: image_attribute(b"height")
+                                        .and_then(|value| value.parse().ok()),
+                                    align: image_attribute(b"align").map(|value| {
+                                        if &value == b"right" {
+                                            TextSpanImageAlign::Right
+                                        } else {
+                                            TextSpanImageAlign::Left
+                                        }
+                                    }),
+                                    hspace: image_attribute(b"hspace")
+                                        .and_then(|value| value.parse().ok()),
+                                    vspace: image_attribute(b"vspace")
+                                        .and_then(|value| value.parse().ok()),
+                                    check_policy_file: image_attribute(b"checkpolicyfile")
+                                        .is_some_and(|value| {
+                                            &value.to_ascii_lowercase() == b"true"
+                                        }),
+                                };
+
+                                let mut image_format = format;
+                                image_format.size = Some(2.0);
+
+                                text.push_byte(b' ');
+                                let mut span = TextSpan::with_length_and_format(1, &image_format);
+                                span.image = Some(Box::new(image));
+                                spans.push(span);
+                            }
+
+                            // IMG does not alter the text formatting stack.
+                            continue;
+                        }
                         b"span" => {
                             if let Some(class) = attribute(b"class") {
                                 let selector = &class_name_to_selector(&class);
@@ -920,31 +1101,21 @@ impl FormatSpans {
                             }
                         }
                         tag => {
-                            // TODO Add 'display' style support, Flash adds a newline on 'display: block'
+                            // Flash Player applies "display" only when the style is defined.
+                            // For unstyled tags, display: inline is assumed.
+                            format.display = None;
+
                             format = apply_style(style_sheet, format, WStr::from_units(tag));
+
+                            if let Some(TextDisplay::Block | TextDisplay::None) = format.display {
+                                display_block = true;
+                            }
                         }
                     }
+
                     opened_starts.push(opened_buffer.len());
                     opened_buffer.extend(tag_name);
                     format_stack.push(format);
-                }
-                Ok(Event::Text(e)) if !e.is_empty() => 'text: {
-                    let e = decode_to_wstr(&e.into_inner());
-                    let e = process_html_entity(&e).unwrap_or(e);
-                    let format = format_stack.last().unwrap().clone();
-                    if swf_version <= 7 && e.trim().is_empty() {
-                        // SWFs version 6,7 ignore whitespace-only text.
-                        // But whitespace is preserved when there
-                        // is any non-whitespace character.
-                        break 'text;
-                    }
-                    let e = if condense_white {
-                        Self::condense_white_in_text(e)
-                    } else {
-                        e.replace(swf_is_newline, WStr::from_units(&[HTML_NEWLINE]))
-                    };
-                    text.push_str(&e);
-                    spans.push(TextSpan::with_length_and_format(e.len(), &format));
                 }
                 Ok(Event::End(e)) => {
                     let tag_name = &e.name().into_inner().to_ascii_lowercase()[..];
@@ -959,6 +1130,13 @@ impl FormatSpans {
                             }
                         }
                         None => continue,
+                    }
+
+                    if display_block {
+                        display_block = false;
+                        let format = format_stack.last().unwrap().clone();
+                        text.push_str(WStr::from_units(b"\r"));
+                        spans.push(TextSpan::with_length_and_format(1, &format));
                     }
 
                     match tag_name {
@@ -1034,7 +1212,7 @@ impl FormatSpans {
         let mut result = WString::with_capacity(string.len(), string.is_wide());
         let mut last_white = false;
         for ch in string.iter() {
-            if ruffle_wstr::utils::swf_is_whitespace(ch) {
+            if swf_is_whitespace(ch) {
                 if !last_white {
                     result.push(HTML_SPACE);
                     last_white = true;
@@ -1185,11 +1363,25 @@ impl FormatSpans {
     /// SWF8+ condenses whitespace not only in text, but across HTML elements too.
     /// This method assumes that whitespace in text has already been condensed.
     fn condense_white_swf8(&mut self) {
+        let image_positions: HashSet<_> = self
+            .iter_spans()
+            .filter_map(|(start, _, _, span)| span.image.as_ref().map(|_| start))
+            .collect();
+
         let mut removal_start = Some(0);
         let mut to_remove = Vec::new();
+
         for (i, ch) in self.text().iter().enumerate() {
             let is_newline = ch == HTML_NEWLINE;
             let is_space = ch == HTML_SPACE;
+            let is_image = is_space && image_positions.contains(&i);
+
+            // The placeholder character for an image is a space, but it
+            // must never itself be removed. It still participates in whitespace
+            // condensation, so whitespace following the image is collapsed.
+            if is_image && let Some(space_start) = removal_start.take() {
+                to_remove.push((space_start, i));
+            }
 
             // We have to preserve newlines here, as newlines inputted in text
             // are already condensed into space.
@@ -1205,9 +1397,11 @@ impl FormatSpans {
                 removal_start = Some(i + 1);
             }
         }
+
         if let Some(space_start) = removal_start {
             to_remove.push((space_start, self.text().len()));
         }
+
         for &(from, to) in to_remove.iter().rev() {
             if from != to {
                 self.replace_text(from, to, WStr::empty());
@@ -1331,7 +1525,14 @@ impl FormatSpans {
 
     /// Change some portion of the text to have a particular set of text
     /// attributes.
+    ///
+    /// The range is clamped to the end of the text. Empty ranges are ignored.
     pub fn set_text_format(&mut self, from: usize, to: usize, fmt: &TextFormat) {
+        let to = min(to, self.text.len());
+        if from >= to {
+            return;
+        }
+
         self.ensure_span_break_at(from);
         self.ensure_span_break_at(to);
 
@@ -1415,11 +1616,11 @@ impl FormatSpans {
     ///    character covered by the span, plus one)
     /// 3. The string contents of the text span
     /// 4. The formatting applied to the text span.
-    pub fn iter_spans(&self) -> TextSpanIter {
+    pub fn iter_spans(&self) -> TextSpanIter<'_> {
         TextSpanIter::for_format_spans(self)
     }
 
-    pub fn to_html(&self) -> WString {
+    pub fn to_html(&self, swf_version: u8) -> WString {
         if self.text.is_empty() {
             return WString::new();
         }
@@ -1429,6 +1630,7 @@ impl FormatSpans {
             font_stack: VecDeque::new(),
             current_span: &TextSpan::default(),
             open_tags: Vec::new(),
+            swf_version,
         };
 
         let spans = self.iter_spans();
@@ -1456,11 +1658,12 @@ enum HtmlTag {
 
     Br,
     Sbr,
+    Img,
 }
 
 impl HtmlTag {
-    fn closeable(&self) -> bool {
-        self != &Self::Br && self != &Self::Sbr
+    fn closeable(self) -> bool {
+        self != Self::Br && self != Self::Sbr && self != Self::Img
     }
 }
 
@@ -1470,6 +1673,7 @@ struct FormatState<'a> {
     font_stack: VecDeque<&'a TextSpanFont>,
     current_span: &'a TextSpan,
     open_tags: Vec<HtmlTag>,
+    swf_version: u8,
 }
 
 impl<'a> FormatState<'a> {
@@ -1509,8 +1713,16 @@ impl<'a> FormatState<'a> {
 
         self.set_font(&self.current_span.font);
 
+        if self.swf_version < 8 && span.image.is_some() {
+            self.open_tag(HtmlTag::Img);
+        }
+
         if !self.current_span.url.is_empty() {
             self.open_tag(HtmlTag::A);
+        }
+
+        if self.swf_version >= 8 && span.image.is_some() {
+            self.open_tag(HtmlTag::Img);
         }
 
         if self.current_span.style.bold {
@@ -1621,6 +1833,14 @@ impl<'a> FormatState<'a> {
                     self.current_span.url, self.current_span.target
                 );
             }
+            HtmlTag::Img => {
+                let current_span = self.current_span;
+                let image = current_span
+                    .image
+                    .as_deref()
+                    .expect("Img tag requires image data");
+                self.push_image(image);
+            }
             HtmlTag::Br => {
                 self.result.push_str(WStr::from_units(b"<BR>"));
             }
@@ -1729,6 +1949,61 @@ impl<'a> FormatState<'a> {
         });
     }
 
+    fn push_image(&mut self, image: &TextSpanImage) {
+        self.result.push_str(WStr::from_units(b"<IMG SRC=\""));
+
+        self.result.push_str(&image.src);
+
+        self.result.push_byte(b'"');
+
+        if let Some(width) = image.width
+            && width.is_finite()
+        {
+            let _ = write!(self.result, " WIDTH=\"{}\"", width.trunc() as i64);
+        }
+
+        if let Some(height) = image.height
+            && height.is_finite()
+        {
+            let _ = write!(self.result, " HEIGHT=\"{}\"", height.trunc() as i64);
+        }
+
+        if let Some(id) = &image.id {
+            self.result.push_str(WStr::from_units(b" ID=\""));
+            self.result.push_str(id);
+            self.result.push_byte(b'"');
+        }
+
+        if let Some(align) = image.align {
+            let _ = write!(
+                self.result,
+                " ALIGN=\"{}\"",
+                match align {
+                    TextSpanImageAlign::Left => "left",
+                    TextSpanImageAlign::Right => "right",
+                }
+            );
+        }
+
+        if let Some(vspace) = image.vspace
+            && vspace.is_finite()
+        {
+            let _ = write!(self.result, " VSPACE=\"{}\"", vspace.trunc() as i64);
+        }
+
+        if let Some(hspace) = image.hspace
+            && hspace.is_finite()
+        {
+            let _ = write!(self.result, " HSPACE=\"{}\"", hspace.trunc() as i64);
+        }
+
+        if image.check_policy_file {
+            let _ = write!(self.result, " CHECKPOLICYFILE=\"true\"");
+        }
+
+        self.result.push_byte(b'>');
+    }
+
     fn push_text(&mut self, text: &WStr) {
         let (text, ends_with_nl) = if text.ends_with(swf_is_newline) {
             (&text[0..text.len() - 1], true)
@@ -1767,10 +2042,7 @@ impl<'a> FormatState<'a> {
             // simply append the bytes directly without converting from UTF8.
             self.result.push_str(WStr::from_units(escaped.as_bytes()));
         } else {
-            // TODO: updating our quick_xml fork to upstream will allow removing this UTF8 check.
-            let escaped =
-                std::str::from_utf8(escaped.as_bytes()).expect("escaped text should be utf8");
-            self.result.push_utf8(escaped);
+            self.result.push_utf8(&escaped);
         }
     }
 }

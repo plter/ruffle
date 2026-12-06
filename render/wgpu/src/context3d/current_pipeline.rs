@@ -1,26 +1,66 @@
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 use naga_agal::{Filter, SamplerConfig, Wrapping};
 use ruffle_render::backend::{
-    Context3DTextureFilter, Context3DTriangleFace, Context3DVertexBufferFormat, Context3DWrapMode,
-    Texture,
+    Context3DCompareMode, Context3DStencilAction, Context3DTextureFilter, Context3DTriangleFace,
+    Context3DVertexBufferFormat, Context3DWrapMode, Texture,
 };
 
 use wgpu::{
     BindGroupEntry, BindingResource, BufferDescriptor, BufferUsages, FrontFace, TextureView,
 };
-use wgpu::{Buffer, DepthStencilState, StencilFaceState};
+use wgpu::{Buffer, DepthStencilState};
 use wgpu::{ColorTargetState, RenderPipelineDescriptor, TextureFormat, VertexState};
+
+pub(super) trait IntoWgpu {
+    type WgpuType;
+
+    fn into_wgpu(self) -> Self::WgpuType;
+}
+
+impl IntoWgpu for Context3DCompareMode {
+    type WgpuType = wgpu::CompareFunction;
+
+    fn into_wgpu(self) -> wgpu::CompareFunction {
+        match self {
+            Context3DCompareMode::Always => wgpu::CompareFunction::Always,
+            Context3DCompareMode::Equal => wgpu::CompareFunction::Equal,
+            Context3DCompareMode::Greater => wgpu::CompareFunction::Greater,
+            Context3DCompareMode::GreaterEqual => wgpu::CompareFunction::GreaterEqual,
+            Context3DCompareMode::Less => wgpu::CompareFunction::Less,
+            Context3DCompareMode::LessEqual => wgpu::CompareFunction::LessEqual,
+            Context3DCompareMode::Never => wgpu::CompareFunction::Never,
+            Context3DCompareMode::NotEqual => wgpu::CompareFunction::NotEqual,
+        }
+    }
+}
+
+impl IntoWgpu for Context3DStencilAction {
+    type WgpuType = wgpu::StencilOperation;
+
+    fn into_wgpu(self) -> wgpu::StencilOperation {
+        match self {
+            Context3DStencilAction::DecrementSaturate => wgpu::StencilOperation::DecrementClamp,
+            Context3DStencilAction::DecrementWrap => wgpu::StencilOperation::DecrementWrap,
+            Context3DStencilAction::IncrementSaturate => wgpu::StencilOperation::IncrementClamp,
+            Context3DStencilAction::IncrementWrap => wgpu::StencilOperation::IncrementWrap,
+            Context3DStencilAction::Invert => wgpu::StencilOperation::Invert,
+            Context3DStencilAction::Keep => wgpu::StencilOperation::Keep,
+            Context3DStencilAction::Set => wgpu::StencilOperation::Replace,
+            Context3DStencilAction::Zero => wgpu::StencilOperation::Zero,
+        }
+    }
+}
 
 use std::cell::Cell;
 use std::num::NonZeroU64;
 use std::rc::Rc;
 
 use crate::bitmaps::WgpuSamplerConfig;
-use crate::context3d::shader_pair::{ShaderCompileData, ShaderTextureInfo};
 use crate::context3d::VertexBufferWrapper;
+use crate::context3d::shader_pair::{ShaderCompileData, ShaderTextureInfo};
 use crate::descriptors::Descriptors;
 
-use super::{ShaderPairAgal, VertexAttributeInfo, MAX_VERTEX_ATTRIBUTES};
+use super::{MAX_VERTEX_ATTRIBUTES, ShaderPairAgal, VertexAttributeInfo};
 
 const AGAL_NUM_VERTEX_CONSTANTS: u64 = 128;
 const AGAL_NUM_FRAGMENT_CONSTANTS: u64 = 28;
@@ -63,6 +103,11 @@ pub struct CurrentPipeline {
 
     depth_mask: bool,
     pass_compare_mode: wgpu::CompareFunction,
+
+    /// Stencil test configuration (face operations, compare functions, masks), set via `setStencilActions`.
+    stencil: wgpu::StencilState,
+    /// Reference value used for stencil comparison and operations, set via `setStencilReferenceValue`.
+    stencil_ref_value: u32,
 
     color_component: wgpu::BlendComponent,
     alpha_component: wgpu::BlendComponent,
@@ -122,6 +167,15 @@ impl CurrentPipeline {
 
             depth_mask: true,
             pass_compare_mode: wgpu::CompareFunction::LessEqual,
+
+            stencil: wgpu::StencilState {
+                front: wgpu::StencilFaceState::IGNORE,
+                back: wgpu::StencilFaceState::IGNORE,
+                read_mask: u32::MAX,
+                write_mask: u32::MAX,
+            },
+            stencil_ref_value: 0,
+
             color_component: wgpu::BlendComponent::REPLACE,
             alpha_component: wgpu::BlendComponent::REPLACE,
             sample_count: 1,
@@ -131,6 +185,11 @@ impl CurrentPipeline {
             sampler_configs: [SamplerConfig::default(); 8],
         }
     }
+
+    pub fn stencil_ref_value(&self) -> u32 {
+        self.stencil_ref_value
+    }
+
     pub fn set_shaders(&mut self, shaders: Option<Rc<ShaderPairAgal>>) {
         self.dirty.set(true);
         self.shaders = shaders;
@@ -142,6 +201,17 @@ impl CurrentPipeline {
                 self.sampler_configs[i] = sampler_config.unwrap_or(self.sampler_configs[i]);
             }
         }
+    }
+
+    pub fn has_unbound_required_textures(&self) -> bool {
+        if let Some(shaders) = &self.shaders {
+            for (i, sampler_config) in shaders.fragment_sampler_configs().iter().enumerate() {
+                if sampler_config.is_some() && self.bound_textures[i].is_none() {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn update_texture_at(&mut self, index: usize, texture: Option<BoundTextureData>) {
@@ -164,7 +234,7 @@ impl CurrentPipeline {
         }
     }
 
-    pub fn update_vertex_buffer_at(&mut self, _index: usize) {
+    pub fn update_vertex_buffer_at(&self, _index: usize) {
         // FIXME - check if it's the same, so we can skip rebuilding the pipeline
         self.dirty.set(true);
     }
@@ -207,16 +277,16 @@ impl CurrentPipeline {
 
     /// If the pipeline is dirty, recompiles it and returns `Some(freshly_compiled_pipeline`)
     /// Otherwise, returns `None`.
+    ///
+    /// If the shaders fail to compile, the pipeline stays dirty.
     pub fn rebuild_pipeline(
         &self,
         descriptors: &Descriptors,
         vertex_attributes: &[Option<VertexAttributeInfo>; MAX_VERTEX_ATTRIBUTES],
-    ) -> Option<(wgpu::RenderPipeline, wgpu::BindGroup)> {
+    ) -> Result<Option<(wgpu::RenderPipeline, wgpu::BindGroup)>, naga_agal::Error> {
         if !self.dirty.get() {
-            return None;
+            return Ok(None);
         }
-
-        self.dirty.set(false);
 
         let bind_group_label = create_debug_label!("Bind group");
 
@@ -333,10 +403,11 @@ impl CurrentPipeline {
             descriptors,
             ShaderCompileData {
                 vertex_attributes: agal_attributes,
-                sampler_configs: self.sampler_configs,
                 texture_infos,
             },
-        );
+        )?;
+
+        self.dirty.set(false);
 
         let pipeline_layout_label = create_debug_label!("Pipeline layout");
         let pipeline_layout =
@@ -344,8 +415,8 @@ impl CurrentPipeline {
                 .device
                 .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: pipeline_layout_label.as_deref(),
-                    bind_group_layouts: &[&compiled_shaders.bind_group_layout],
-                    push_constant_ranges: &[],
+                    bind_group_layouts: &[Some(&compiled_shaders.bind_group_layout)],
+                    immediate_size: 0,
                 });
 
         let bind_group = descriptors
@@ -444,15 +515,9 @@ impl CurrentPipeline {
         let depth_stencil = if self.has_depth_texture {
             Some(DepthStencilState {
                 format: TextureFormat::Depth24PlusStencil8,
-                depth_write_enabled: self.depth_mask,
-                depth_compare: self.pass_compare_mode,
-                // FIXME - implement this
-                stencil: wgpu::StencilState {
-                    front: StencilFaceState::IGNORE,
-                    back: StencilFaceState::IGNORE,
-                    read_mask: !0,
-                    write_mask: !0,
-                },
+                depth_write_enabled: Some(self.depth_mask),
+                depth_compare: Some(self.pass_compare_mode),
+                stencil: self.stencil.clone(),
                 bias: Default::default(),
             })
         } else {
@@ -475,11 +540,11 @@ impl CurrentPipeline {
                 }
 
                 let attrs = &data.attrs;
-                wgpu::VertexBufferLayout {
+                Some(wgpu::VertexBufferLayout {
                     array_stride: data_bytes_per_vertex,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: attrs,
-                }
+                })
             })
             .collect::<Vec<_>>();
 
@@ -520,10 +585,10 @@ impl CurrentPipeline {
                     mask: !0,
                     alpha_to_coverage_enabled: false,
                 },
-                multiview: Default::default(),
+                multiview_mask: None,
                 cache: None,
             });
-        Some((compiled, bind_group))
+        Ok(Some((compiled, bind_group)))
     }
 
     pub fn set_culling(&mut self, face: Context3DTriangleFace) {
@@ -570,17 +635,63 @@ impl CurrentPipeline {
         self.dirty.set(true);
         self.sampler_configs[sampler] = sampler_config;
     }
+
+    pub fn update_stencil_actions(
+        &mut self,
+        triangle_face: Context3DTriangleFace,
+        compare_mode: Context3DCompareMode,
+        on_both_pass: Context3DStencilAction,
+        on_depth_fail: Context3DStencilAction,
+        on_depth_pass_stencil_fail: Context3DStencilAction,
+    ) {
+        let stencil_state = wgpu::StencilFaceState {
+            compare: compare_mode.into_wgpu(),
+            fail_op: on_depth_pass_stencil_fail.into_wgpu(),
+            depth_fail_op: on_depth_fail.into_wgpu(),
+            pass_op: on_both_pass.into_wgpu(),
+        };
+
+        let (front, back) = match triangle_face {
+            Context3DTriangleFace::None => (
+                wgpu::StencilFaceState::IGNORE,
+                wgpu::StencilFaceState::IGNORE,
+            ),
+            Context3DTriangleFace::Front => (stencil_state, wgpu::StencilFaceState::IGNORE),
+            Context3DTriangleFace::Back => (wgpu::StencilFaceState::IGNORE, stencil_state),
+            Context3DTriangleFace::FrontAndBack => (stencil_state, stencil_state),
+        };
+
+        self.stencil.front = front;
+        self.stencil.back = back;
+
+        self.dirty.set(true);
+    }
+
+    pub fn update_stencil_reference_value(
+        &mut self,
+        reference_value: u32,
+        read_mask: u32,
+        write_mask: u32,
+    ) {
+        if self.stencil.read_mask != read_mask || self.stencil.write_mask != write_mask {
+            self.dirty.set(true);
+            self.stencil.read_mask = read_mask;
+            self.stencil.write_mask = write_mask;
+        }
+
+        self.stencil_ref_value = reference_value;
+    }
 }
 
 // This is useful for debugging shader issues
-#[allow(dead_code)]
+#[expect(dead_code)]
 fn to_wgsl(module: &naga::Module) -> String {
     let mut out = String::new();
 
     let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
     let module_info = validator
         .validate(module)
-        .unwrap_or_else(|e| panic!("Validation failed: {:#?}", e));
+        .unwrap_or_else(|e| panic!("Validation failed: {e:#?}"));
 
     let mut writer =
         naga::back::wgsl::Writer::new(&mut out, naga::back::wgsl::WriterFlags::EXPLICIT_TYPES);

@@ -1,7 +1,8 @@
 use crate::avm2::activation::Activation;
-use crate::avm2::error::{make_error_1032, Error};
+use crate::avm2::error::{Error, make_error_1032};
 use crate::avm2::script::TranslationUnit;
 use crate::string::{AvmAtom, AvmString, StringContext};
+use enum_map::EnumMap;
 use gc_arena::{Collect, Gc};
 use num_traits::FromPrimitive;
 use ruffle_wstr::WStr;
@@ -18,13 +19,12 @@ pub struct Namespace<'gc>(
 );
 
 /// Represents the name of a namespace.
-#[allow(clippy::enum_variant_names)]
 #[derive(Copy, Clone, Collect, Debug, PartialEq, Eq)]
 #[collect(no_drop)]
 enum NamespaceData<'gc> {
-    // note: this is the default "public namespace", corresponding to both
-    // ABC Namespace and PackageNamespace
-    Namespace(AvmAtom<'gc>, #[collect(require_static)] ApiVersion),
+    /// A public namespace with any URI, corresponding to ABC's both
+    /// Namespace and PackageNamespace
+    Public(AvmAtom<'gc>, #[collect(require_static)] ApiVersion),
     PackageInternal(AvmAtom<'gc>),
     Protected(AvmAtom<'gc>),
     Explicit(AvmAtom<'gc>),
@@ -92,13 +92,11 @@ impl<'gc> Namespace<'gc> {
 
         let mc = activation.gc();
 
-        let actual_index = namespace_index.0 as usize - 1;
-        let abc = translation_unit.abc();
-        let abc_namespace = abc
-            .constant_pool
-            .namespaces
-            .get(actual_index)
-            .ok_or_else(|| make_error_1032(activation, namespace_index.0))?;
+        let idx = namespace_index.0 as usize;
+        let namespaces = &translation_unit.abc().constant_pool.namespaces;
+        let abc_namespace = namespaces
+            .get(idx - 1)
+            .ok_or_else(|| make_error_1032(activation, idx, namespaces.len()))?;
 
         let index = match abc_namespace {
             AbcNamespace::Namespace(idx)
@@ -110,7 +108,7 @@ impl<'gc> Namespace<'gc> {
             | AbcNamespace::Private(idx) => idx,
         };
 
-        let mut namespace_name = translation_unit.pool_string(index.0, activation.strings())?;
+        let mut namespace_name = translation_unit.pool_string(*index, activation)?;
 
         // Private namespaces don't get any of the namespace version checks
         if let AbcNamespace::Private(_) = abc_namespace {
@@ -206,7 +204,7 @@ impl<'gc> Namespace<'gc> {
 
         let ns = match abc_namespace {
             AbcNamespace::Namespace(_) | AbcNamespace::Package(_) => {
-                NamespaceData::Namespace(namespace_name, api_version)
+                NamespaceData::Public(namespace_name, api_version)
             }
             AbcNamespace::PackageInternal(_) => NamespaceData::PackageInternal(namespace_name),
             AbcNamespace::Protected(_) => NamespaceData::Protected(namespace_name),
@@ -230,7 +228,7 @@ impl<'gc> Namespace<'gc> {
         let atom = context.intern(package_name.into());
         Self(Some(Gc::new(
             context.gc(),
-            NamespaceData::Namespace(atom, api_version),
+            NamespaceData::Public(atom, api_version),
         )))
     }
 
@@ -246,29 +244,28 @@ impl<'gc> Namespace<'gc> {
         )))
     }
 
-    pub fn is_public(&self) -> bool {
-        matches!(self.0.as_deref(), Some(NamespaceData::Namespace(name, _)) if name.as_wstr().is_empty())
+    /// Whether this is a public namespace regardless of its URI.
+    pub fn is_public(self) -> bool {
+        matches!(self.0.as_deref(), Some(NamespaceData::Public(_, _)))
     }
 
-    pub fn is_public_ignoring_ns(&self) -> bool {
-        matches!(self.0.as_deref(), Some(NamespaceData::Namespace(_, _)))
+    /// Whether this is the unnamed public namespace, i.e. a public namespace
+    /// with an empty URI.
+    pub fn is_public_unnamed(self) -> bool {
+        matches!(self.0.as_deref(), Some(NamespaceData::Public(name, _)) if name.as_wstr().is_empty())
     }
 
-    pub fn is_any(&self) -> bool {
+    pub fn is_any(self) -> bool {
         self.0.is_none()
     }
 
-    pub fn is_private(&self) -> bool {
+    pub fn is_private(self) -> bool {
         matches!(self.0.as_deref(), Some(NamespaceData::Private(_)))
     }
 
-    pub fn is_namespace(&self) -> bool {
-        matches!(self.0.as_deref(), Some(NamespaceData::Namespace(_, _)))
-    }
-
-    pub fn as_uri_opt(&self) -> Option<AvmString<'gc>> {
+    pub fn as_uri_opt(self) -> Option<AvmString<'gc>> {
         self.0.map(|data| match *data {
-            NamespaceData::Namespace(a, _) => a.into(),
+            NamespaceData::Public(a, _) => a.into(),
             NamespaceData::PackageInternal(a) => a.into(),
             NamespaceData::Protected(a) => a.into(),
             NamespaceData::Explicit(a) => a.into(),
@@ -280,7 +277,7 @@ impl<'gc> Namespace<'gc> {
     /// Get the string value of this namespace, ignoring its type.
     ///
     /// TODO: Is this *actually* the namespace URI?
-    pub fn as_uri(&self, context: &mut StringContext<'gc>) -> AvmString<'gc> {
+    pub fn as_uri(self, context: &mut StringContext<'gc>) -> AvmString<'gc> {
         self.as_uri_opt().unwrap_or_else(|| context.empty())
     }
 
@@ -290,7 +287,7 @@ impl<'gc> Namespace<'gc> {
     ///
     /// Namespace does not implement `PartialEq`, so that each caller is required
     /// to explicitly choose either `exact_version_match` or `matches_ns`.
-    pub fn exact_version_match(&self, other: Self) -> bool {
+    pub fn exact_version_match(self, other: Self) -> bool {
         if self.0.map(Gc::as_ptr) == other.0.map(Gc::as_ptr) {
             true
         } else if self.is_private() || other.is_private() {
@@ -305,14 +302,14 @@ impl<'gc> Namespace<'gc> {
     /// seen by the other). This is used to implement `PropertyMap`, where we want to
     /// a definition with `ApiVersion::SWF_16` to be visible when queried from
     /// a SWF with `ApiVersion::SWF_16` or any higher version.
-    pub fn matches_ns(&self, other: Self) -> bool {
+    pub fn matches_ns(self, other: Self) -> bool {
         if self.exact_version_match(other) {
             return true;
         }
         match (self.0.as_deref(), other.0.as_deref()) {
             (
-                Some(NamespaceData::Namespace(name1, version1)),
-                Some(NamespaceData::Namespace(name2, version2)),
+                Some(NamespaceData::Public(name1, version1)),
+                Some(NamespaceData::Public(name2, version2)),
             ) => {
                 let name_matches = name1 == name2;
                 let version_matches = version1 <= version2;
@@ -322,9 +319,9 @@ impl<'gc> Namespace<'gc> {
             _ => false,
         }
     }
-    pub fn matches_api_version(&self, match_version: ApiVersion) -> bool {
+    pub fn matches_api_version(self, match_version: ApiVersion) -> bool {
         match self.0.as_deref() {
-            Some(NamespaceData::Namespace(_, version)) => version <= &match_version,
+            Some(NamespaceData::Public(_, version)) => version <= &match_version,
             _ => true,
         }
     }
@@ -334,15 +331,13 @@ impl<'gc> Namespace<'gc> {
 #[derive(Collect)]
 #[collect(no_drop)]
 pub struct CommonNamespaces<'gc> {
-    public_namespaces: [Namespace<'gc>; CommonNamespaces::PUBLIC_LEN],
+    public_namespaces: EnumMap<ApiVersion, Namespace<'gc>>,
 
     pub(super) as3: Namespace<'gc>,
     pub(super) vector_internal: Namespace<'gc>,
 }
 
 impl<'gc> CommonNamespaces<'gc> {
-    const PUBLIC_LEN: usize = ApiVersion::VM_INTERNAL as usize + 1;
-
     pub fn new(context: &mut StringContext<'gc>) -> Self {
         let empty_string = context.empty();
 
@@ -351,8 +346,8 @@ impl<'gc> CommonNamespaces<'gc> {
         let vector_namespace_string = AvmString::new_ascii_static(context.gc(), b"__AS3__.vec");
 
         Self {
-            public_namespaces: std::array::from_fn(|val| {
-                Namespace::package(empty_string, ApiVersion::from_usize(val).unwrap(), context)
+            public_namespaces: EnumMap::from_fn(|version| {
+                Namespace::package(empty_string, version, context)
             }),
             as3: Namespace::package(as3_namespace_string, ApiVersion::AllVersions, context),
             vector_internal: Namespace::internal(vector_namespace_string, context),
@@ -364,16 +359,16 @@ impl<'gc> CommonNamespaces<'gc> {
     /// instead, as it will return the correct version for the current call stack.
     #[inline]
     pub fn public_all(&self) -> Namespace<'gc> {
-        self.public_namespaces[ApiVersion::AllVersions as usize]
+        self.public_namespaces[ApiVersion::AllVersions]
     }
 
     #[inline]
     pub fn public_vm_internal(&self) -> Namespace<'gc> {
-        self.public_namespaces[ApiVersion::VM_INTERNAL as usize]
+        self.public_namespaces[ApiVersion::VM_INTERNAL]
     }
 
     #[inline]
     pub fn public_for(&self, version: ApiVersion) -> Namespace<'gc> {
-        self.public_namespaces[version as usize]
+        self.public_namespaces[version]
     }
 }

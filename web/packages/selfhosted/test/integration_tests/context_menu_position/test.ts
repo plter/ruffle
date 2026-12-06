@@ -1,4 +1,9 @@
-import { injectRuffleAndWait, openTest, playAndMonitor } from "../../utils.js";
+import {
+    assertNoMoreTraceOutput,
+    injectRuffleAndWait,
+    openTest,
+    playAndMonitor,
+} from "../../utils.js";
 import { expect, use } from "chai";
 import chaiHtml from "chai-html";
 
@@ -10,14 +15,10 @@ async function getViewportWidth(): Promise<number> {
     });
 }
 
-async function setDirection(
-    element: ChainablePromiseElement,
-    direction: string,
-) {
+async function setDirection(element: WebdriverIO.Element, direction: string) {
     await browser.execute(
-        (element, direction) => {
-            const el = element as unknown as HTMLElement;
-            el.dir = direction;
+        (el, dir) => {
+            el.dir = dir;
         },
         element,
         direction,
@@ -28,15 +29,15 @@ describe("Context Menu", () => {
     it("load the test", async () => {
         await openTest(browser, "integration_tests/context_menu_position");
         await injectRuffleAndWait(browser);
-        const player = await browser.$("<ruffle-object>");
-        await playAndMonitor(browser, player, "Loaded!\n");
+        const player = await browser.$("<ruffle-object>").getElement();
+        await playAndMonitor(browser, player, ["Loaded!"]);
 
         // Dismiss hardware acceleration modal in Chrome
         await player.click();
         await player.click();
 
         // Make the window large enough to accommodate a protruding context menu
-        await browser.setWindowSize(1000, 1000);
+        await browser.setWindowSize(1500, 1500);
     });
 
     it("open context menu in the middle LTR", async () => {
@@ -110,7 +111,7 @@ describe("Context Menu", () => {
 
         const player = await browser.$("#objectElement");
         const menu = await player.$("#context-menu");
-        await setDirection(menu, "rtl");
+        await setDirection(await menu.getElement(), "rtl");
     });
 
     it("open RTL context menu in the middle RTL", async () => {
@@ -149,5 +150,10 @@ describe("Context Menu", () => {
 
         // Dismiss the menu
         await player.click({ x: -10, y: -10 });
+    });
+
+    it("no more traces", async function () {
+        const player = await browser.$("#objectElement").getElement();
+        assertNoMoreTraceOutput(browser, player);
     });
 });

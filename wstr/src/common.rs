@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 use core::ops::{Bound, Index, IndexMut, Range, RangeBounds};
 
-use super::{ptr, FromWStr, Pattern, WString};
+use super::{FromWStr, Pattern, WString, ptr};
 
 /// A UCS2 string slice, analogous to `&'a str`.
 #[repr(transparent)]
@@ -177,7 +177,7 @@ impl WStr {
     #[inline]
     pub fn get(&self, i: usize) -> Option<u16> {
         if i < self.len() {
-            // SAFETY: `self` is a valid `WStr` and `i` is a valid index.
+            // SAFETY: `self` is valid for reads and `i` is a valid index.
             Some(unsafe { ptr::read_at(self, i) })
         } else {
             None
@@ -190,7 +190,8 @@ impl WStr {
     /// `i` must be less than `self.len()`.
     #[inline]
     pub unsafe fn get_unchecked(&self, i: usize) -> u16 {
-        ptr::read_at(self, i)
+        // SAFETY: `self` is valid for reads and `i` is guaranteed in-bounds.
+        unsafe { ptr::read_at(self, i) }
     }
 
     #[inline(always)]
@@ -243,8 +244,9 @@ impl WStr {
     /// The range indices must be less than or equal to `self.len()`.
     #[inline]
     pub unsafe fn slice_unchecked<R: RangeBounds<usize>>(&self, range: R) -> &Self {
+        // SAFETY: delegated to the caller
         self.slice(range)
-            .unwrap_or_else(|| core::hint::unreachable_unchecked())
+            .unwrap_or_else(|| unsafe { core::hint::unreachable_unchecked() })
     }
 
     /// Returns a mutable subslice of `self` without doing bound checks.
@@ -253,8 +255,9 @@ impl WStr {
     /// The range indices must be less than or equal to `self.len()`.
     #[inline]
     pub unsafe fn slice_unchecked_mut<R: RangeBounds<usize>>(&mut self, range: R) -> &Self {
+        // SAFETY: delegated to the caller
         self.slice_mut(range)
-            .unwrap_or_else(|| core::hint::unreachable_unchecked())
+            .unwrap_or_else(|| unsafe { core::hint::unreachable_unchecked() })
     }
 
     /// Iterates over the code units of `self`.
@@ -388,10 +391,25 @@ impl WStr {
         super::ops::str_split(self, separator)
     }
 
+    /// Like [`Self::split`], but yields index ranges into `self` rather than substrings.
+    #[inline]
+    pub fn split_indices<'a, P: Pattern<'a>>(
+        &'a self,
+        separator: P,
+    ) -> super::ops::SplitIndices<'a, P> {
+        super::ops::str_split_indices(self, separator)
+    }
+
     /// Analogue of [`str::split_at`].
     #[inline]
     pub fn split_at(&self, index: usize) -> (&WStr, &WStr) {
         (&self[..index], &self[index..])
+    }
+
+    /// Analogue of [`str::split_at_checked`].
+    #[inline]
+    pub fn split_at_checked(&self, index: usize) -> Option<(&WStr, &WStr)> {
+        (index <= self.len()).then(|| self.split_at(index))
     }
 
     /// Analogue of [`str::split_once`].
@@ -460,6 +478,14 @@ impl WStr {
         super::ops::strip_prefix(self, pattern)
     }
 
+    /// Like [`Self::strip_prefix`], but matches the prefix case-insensitively
+    #[inline]
+    pub fn strip_prefix_ignore_case(&self, prefix: &WStr) -> Option<&WStr> {
+        let (head, rest) = self.split_at_checked(prefix.len())?;
+
+        head.eq_ignore_case(prefix).then_some(rest)
+    }
+
     /// Analogue of [`str::strip_suffix`].
     #[inline]
     pub fn strip_suffix<'a, P: Pattern<'a>>(&'a self, pattern: P) -> Option<&'a WStr> {
@@ -500,6 +526,13 @@ impl<R: RangeBounds<usize>> IndexMut<R> for WStr {
     #[inline]
     fn index_mut(&mut self, idx: R) -> &mut Self::Output {
         self.slice_mut(idx).expect("string indices out of bounds")
+    }
+}
+
+impl AsRef<WStr> for WStr {
+    #[inline]
+    fn as_ref(&self) -> &WStr {
+        self
     }
 }
 

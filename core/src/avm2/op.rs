@@ -1,16 +1,21 @@
 use crate::avm2::class::Class;
+use crate::avm2::method::{Method, NativeMethodImpl};
 use crate::avm2::multiname::Multiname;
 use crate::avm2::namespace::Namespace;
 use crate::avm2::script::Script;
 use crate::string::AvmAtom;
 
 use gc_arena::{Collect, Gc};
-use swf::avm2::types::{Index, Method};
+use std::cell::Cell;
 
 #[derive(Clone, Collect, Copy, Debug)]
 #[collect(no_drop)]
 pub enum Op<'gc> {
-    Add,
+    Add {
+        /// Whether the two inputs to this op are both guaranteed to be
+        /// integers. This field is used in the optimizer.
+        inputs_integral: bool,
+    },
     AddI,
     ApplyType {
         num_types: u32,
@@ -31,7 +36,13 @@ pub enum Op<'gc> {
         num_args: u32,
     },
     CallMethod {
-        index: u32,
+        index: usize,
+        num_args: u32,
+        push_return_value: bool,
+    },
+    CallNative {
+        #[collect(require_static)]
+        method: NativeMethodImpl,
         num_args: u32,
         push_return_value: bool,
     },
@@ -51,8 +62,7 @@ pub enum Op<'gc> {
         num_args: u32,
     },
     CallStatic {
-        #[collect(require_static)]
-        index: Index<Method>,
+        method: Method<'gc>,
 
         num_args: u32,
     },
@@ -86,7 +96,7 @@ pub enum Op<'gc> {
         num_args: u32,
     },
     ConstructSlot {
-        index: u32,
+        index: usize,
         num_args: u32,
     },
     ConstructSuper {
@@ -143,7 +153,21 @@ pub enum Op<'gc> {
     GetOuterScope {
         index: usize,
     },
-    GetProperty {
+
+    // The GetProperty op is specialized into three different ops depending on the multiname.
+    //  - If the multiname is fully static, the verifier emits GetPropertyStatic.
+    //  - If the multiname has a lazy name, a static namespace, contains the
+    //    the public namespace, and is not an attribute multiname, the verifier
+    //    emits GetPropertyFast.
+    //  - If neither condition is met (i.e. the multiname has a lazy namespace),
+    //    the verifier emits GetPropertySlow.
+    GetPropertyStatic {
+        multiname: Gc<'gc, Multiname<'gc>>,
+    },
+    GetPropertyFast {
+        multiname: Gc<'gc, Multiname<'gc>>,
+    },
+    GetPropertySlow {
         multiname: Gc<'gc, Multiname<'gc>>,
     },
     GetScopeObject {
@@ -154,7 +178,7 @@ pub enum Op<'gc> {
     },
     GetSlot {
         // note: 0-indexed, as opposed to FP.
-        index: u32,
+        index: usize,
     },
     GetSuper {
         multiname: Gc<'gc, Multiname<'gc>>,
@@ -222,8 +246,7 @@ pub enum Op<'gc> {
         class: Class<'gc>,
     },
     NewFunction {
-        #[collect(require_static)]
-        index: Index<Method>,
+        method: Method<'gc>,
     },
     NewObject {
         num_args: u32,
@@ -233,6 +256,9 @@ pub enum Op<'gc> {
     Nop,
     Not,
     Pop,
+    PopJump {
+        offset: usize,
+    },
     PopScope,
     PushDouble {
         value: f64,
@@ -245,9 +271,10 @@ pub enum Op<'gc> {
         namespace: Namespace<'gc>,
     },
     PushNull,
-    PushScope,
-    PushShort {
-        value: i16,
+    PushScope {
+        // Whether the input to this op is guaranteed to be not-null. This field
+        // is used in the optimizer.
+        input_not_null: bool,
     },
     PushString {
         string: AvmAtom<'gc>,
@@ -267,21 +294,33 @@ pub enum Op<'gc> {
     RShift,
     SetGlobalSlot {
         // note: 0-indexed, as opposed to FP.
-        index: u32,
+        index: usize,
     },
     SetLocal {
         index: u32,
     },
-    SetProperty {
+
+    // See the comments on the GetProperty op
+    SetPropertyStatic {
+        multiname: Gc<'gc, Multiname<'gc>>,
+    },
+    SetPropertyFast {
+        multiname: Gc<'gc, Multiname<'gc>>,
+    },
+    SetPropertySlow {
         multiname: Gc<'gc, Multiname<'gc>>,
     },
     SetSlot {
         // note: 0-indexed, as opposed to FP.
-        index: u32,
+        index: usize,
+    },
+    SetSlotCoerceI {
+        // note: 0-indexed, as opposed to FP.
+        index: usize,
     },
     SetSlotNoCoerce {
         // note: 0-indexed, as opposed to FP.
-        index: u32,
+        index: usize,
     },
     SetSuper {
         multiname: Gc<'gc, Multiname<'gc>>,
@@ -292,7 +331,13 @@ pub enum Op<'gc> {
     Si32,
     Si8,
     StrictEquals,
-    Subtract,
+    StoreLocal {
+        index: u32,
+    },
+    Subtract {
+        /// See comment on `Op::Add`
+        inputs_integral: bool,
+    },
     SubtractI,
     Swap,
     Sxi1,
@@ -325,32 +370,60 @@ impl Op<'_> {
                 | Op::Nop
                 | Op::Not
                 | Op::Pop
+                | Op::PopJump { .. }
                 | Op::PopScope
                 | Op::PushDouble { .. }
                 | Op::PushFalse
                 | Op::PushInt { .. }
                 | Op::PushNamespace { .. }
                 | Op::PushNull
-                | Op::PushShort { .. }
                 | Op::PushString { .. }
                 | Op::PushTrue
                 | Op::PushUint { .. }
                 | Op::PushUndefined
                 | Op::SetLocal { .. }
                 | Op::StrictEquals
+                | Op::StoreLocal { .. }
                 | Op::Swap
                 | Op::Timestamp
                 | Op::TypeOf
                 | Op::ReturnVoid { .. }
         )
     }
+
+    pub fn is_nop(&self) -> bool {
+        matches!(
+            self,
+            Op::Nop | Op::CoerceA | Op::Debug { .. } | Op::DebugFile { .. } | Op::DebugLine { .. }
+        )
+    }
+
+    /// Whether all this op does is push a single value to the stack, possibly
+    /// reading from stack or locals, but never, e.g., throwing an error or
+    /// calling a method.
+    pub fn is_pure_push(&self) -> bool {
+        matches!(
+            self,
+            Op::PushTrue
+                | Op::PushFalse
+                | Op::PushUndefined
+                | Op::PushNull
+                | Op::PushDouble { .. }
+                | Op::PushInt { .. }
+                | Op::PushUint { .. }
+                | Op::GetLocal { .. }
+                | Op::Dup
+        )
+    }
 }
 
+// This has interior mutability so that we can rewrite switch offsets from the
+// optimizer when we need to
 #[derive(Collect, Debug)]
 #[collect(require_static)]
 pub struct LookupSwitch {
-    pub default_offset: usize,
-    pub case_offsets: Box<[usize]>,
+    pub default_offset: Cell<usize>,
+    pub case_offsets: Box<[Cell<usize>]>,
 }
 
 #[cfg(target_pointer_width = "64")]

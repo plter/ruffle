@@ -4,43 +4,52 @@ use ruffle_macros::istr;
 
 use crate::avm1::activation::Activation;
 use crate::avm1::error::Error;
-use crate::avm1::property_decl::{define_properties_on, Declaration};
+use crate::avm1::property_decl::{DeclContext, PropertyOrder, StaticDeclarations, SystemClass};
+use crate::avm1::xml::{TEXT_NODE, XmlNode};
 use crate::avm1::{NativeObject, Object, Value};
-use crate::string::{AvmString, StringContext, WStr};
-use crate::xml::{XmlNode, TEXT_NODE};
+use crate::string::{AvmString, WStr};
 
-const PROTO_DECLS: &[Declaration] = declare_properties! {
-    "localName" => property(local_name);
-    "nodeName" => property(node_name, set_node_value);
-    "nodeType" => property(node_type);
-    "nodeValue" => property(node_value, set_node_value);
-    "prefix" => property(prefix);
+const PROTO_DECLS: StaticDeclarations = declare_static_properties! {
+    "cloneNode" => method(clone_node);
+    "removeNode" => method(remove_node);
+    "insertBefore" => method(insert_before);
+    "appendChild" => method(append_child);
+    "hasChildNodes" => method(has_child_nodes);
+    "toString" => method(to_string);
+    "getNamespaceForPrefix" => method(get_namespace_for_prefix);
+    "getPrefixForNamespace" => method(get_prefix_for_namespace);
+    "attributes" => property(attributes);
     "childNodes" => property(child_nodes);
     "firstChild" => property(first_child);
     "lastChild" => property(last_child);
+    "nextSibling" => property(next_sibling);
+    "nodeName" => property(node_name, set_node_value);
+    "nodeType" => property(node_type);
+    "nodeValue" => property(node_value, set_node_value);
     "parentNode" => property(parent_node);
     "previousSibling" => property(previous_sibling);
-    "nextSibling" => property(next_sibling);
-    "attributes" => property(attributes);
+    "prefix" => property(prefix);
+    "localName" => property(local_name);
     "namespaceURI" => property(namespace_uri);
-    "appendChild" => method(append_child);
-    "insertBefore" => method(insert_before);
-    "cloneNode" => method(clone_node);
-    "getNamespaceForPrefix" => method(get_namespace_for_prefix);
-    "getPrefixForNamespace" => method(get_prefix_for_namespace);
-    "hasChildNodes" => method(has_child_nodes);
-    "removeNode" => method(remove_node);
-    "toString" => method(to_string);
 };
 
+pub fn create_class<'gc>(
+    context: &mut DeclContext<'_, 'gc>,
+    super_proto: Object<'gc>,
+) -> SystemClass<'gc> {
+    let class = context.class(constructor, super_proto, PropertyOrder::PrototypeFirst);
+    context.define_properties_on(class.proto, PROTO_DECLS(context));
+    class
+}
+
 /// XMLNode constructor
-pub fn constructor<'gc>(
+fn constructor<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Object<'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
     let mc = activation.gc();
-    let mut node = if let [node_type, value, ..] = args {
+    let node = if let [node_type, value, ..] = args {
         let node_type = node_type.coerce_to_u8(activation)?;
         let node_value = value.coerce_to_string(activation)?;
         XmlNode::new(mc, node_type, Some(node_value))
@@ -58,16 +67,13 @@ fn append_child<'gc>(
     this: Object<'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    if let (Some(mut xmlnode), Some(child_xmlnode)) = (
-        this.as_xml_node(),
-        args.get(0)
-            .and_then(|n| n.coerce_to_object(activation).as_xml_node()),
-    ) {
-        if !xmlnode.has_child(child_xmlnode) {
-            let position = xmlnode.children_len();
-            xmlnode.insert_child(activation.gc(), position, child_xmlnode);
-            xmlnode.refresh_cached_child_nodes(activation)?;
-        }
+    if let Some(xmlnode) = this.as_xml_node()
+        && let Some(child_xmlnode) = args.get(0).and_then(|n| n.as_xml_node())
+        && !xmlnode.has_child(child_xmlnode)
+    {
+        let position = xmlnode.children_len();
+        xmlnode.insert_child(activation.gc(), position, child_xmlnode);
+        xmlnode.refresh_cached_child_nodes(activation)?;
     }
 
     Ok(Value::Undefined)
@@ -78,19 +84,14 @@ fn insert_before<'gc>(
     this: Object<'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    if let (Some(mut xmlnode), Some(child_xmlnode), Some(insertpoint_xmlnode)) = (
-        this.as_xml_node(),
-        args.get(0)
-            .and_then(|n| n.coerce_to_object(activation).as_xml_node()),
-        args.get(1)
-            .and_then(|n| n.coerce_to_object(activation).as_xml_node()),
-    ) {
-        if !xmlnode.has_child(child_xmlnode) {
-            if let Some(position) = xmlnode.child_position(insertpoint_xmlnode) {
-                xmlnode.insert_child(activation.gc(), position, child_xmlnode);
-                xmlnode.refresh_cached_child_nodes(activation)?;
-            }
-        }
+    if let Some(xmlnode) = this.as_xml_node()
+        && let Some(child_xmlnode) = args.get(0).and_then(|n| n.as_xml_node())
+        && let Some(insertpoint_xmlnode) = args.get(1).and_then(|n| n.as_xml_node())
+        && !xmlnode.has_child(child_xmlnode)
+        && let Some(position) = xmlnode.child_position(insertpoint_xmlnode)
+    {
+        xmlnode.insert_child(activation.gc(), position, child_xmlnode);
+        xmlnode.refresh_cached_child_nodes(activation)?;
     }
 
     Ok(Value::Undefined)
@@ -107,7 +108,7 @@ fn clone_node<'gc>(
             .map(|v| v.as_bool(activation.swf_version()))
             .unwrap_or(false),
     ) {
-        let mut clone_node = xmlnode.duplicate(activation.gc(), deep);
+        let clone_node = xmlnode.duplicate(activation.gc(), deep);
         return Ok(clone_node.script_object(activation).into());
     }
 
@@ -143,13 +144,13 @@ fn get_prefix_for_namespace<'gc>(
             // is returned.
             for (key, value) in ancestor.attributes().own_properties() {
                 let value = value.coerce_to_string(activation)?;
-                if value == uri {
-                    if let Some(prefix) = key.strip_prefix(WStr::from_units(b"xmlns")) {
-                        if let Some(prefix) = prefix.strip_prefix(b':') {
-                            return Ok(AvmString::new(activation.gc(), prefix).into());
-                        } else {
-                            return Ok(istr!("").into());
-                        }
+                if value == uri
+                    && let Some(prefix) = key.strip_prefix(WStr::from_units(b"xmlns"))
+                {
+                    if let Some(prefix) = prefix.strip_prefix(b':') {
+                        return Ok(AvmString::new(activation.gc(), prefix).into());
+                    } else {
+                        return Ok(istr!("").into());
                     }
                 }
             }
@@ -176,7 +177,7 @@ fn remove_node<'gc>(
     this: Object<'gc>,
     _args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    if let Some(mut node) = this.as_xml_node() {
+    if let Some(node) = this.as_xml_node() {
         let old_parent = node.parent();
         node.remove_node(activation.gc());
         if let Some(old_parent) = old_parent {
@@ -295,7 +296,7 @@ fn first_child<'gc>(
         return Ok(node
             .children()
             .next()
-            .map(|mut child| child.script_object(activation).into())
+            .map(|child| child.script_object(activation).into())
             .unwrap_or_else(|| Value::Null));
     }
 
@@ -311,7 +312,7 @@ fn last_child<'gc>(
         return Ok(node
             .children()
             .next_back()
-            .map(|mut child| child.script_object(activation).into())
+            .map(|child| child.script_object(activation).into())
             .unwrap_or_else(|| Value::Null));
     }
 
@@ -326,7 +327,7 @@ fn parent_node<'gc>(
     if let Some(node) = this.as_xml_node() {
         return Ok(node
             .parent()
-            .map(|mut parent| parent.script_object(activation).into())
+            .map(|parent| parent.script_object(activation).into())
             .unwrap_or_else(|| Value::Null));
     }
 
@@ -341,7 +342,7 @@ fn previous_sibling<'gc>(
     if let Some(node) = this.as_xml_node() {
         return Ok(node
             .prev_sibling()
-            .map(|mut prev| prev.script_object(activation).into())
+            .map(|prev| prev.script_object(activation).into())
             .unwrap_or_else(|| Value::Null));
     }
 
@@ -356,7 +357,7 @@ fn next_sibling<'gc>(
     if let Some(node) = this.as_xml_node() {
         return Ok(node
             .next_sibling()
-            .map(|mut next| next.script_object(activation).into())
+            .map(|next| next.script_object(activation).into())
             .unwrap_or_else(|| Value::Null));
     }
 
@@ -391,15 +392,4 @@ fn namespace_uri<'gc>(
     }
 
     Ok(Value::Undefined)
-}
-
-/// Construct the prototype for `XMLNode`.
-pub fn create_proto<'gc>(
-    context: &mut StringContext<'gc>,
-    proto: Object<'gc>,
-    fn_proto: Object<'gc>,
-) -> Object<'gc> {
-    let xml_node_proto = Object::new(context, Some(proto));
-    define_properties_on(PROTO_DECLS, context, xml_node_proto, fn_proto);
-    xml_node_proto
 }

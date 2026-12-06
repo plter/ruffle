@@ -1,19 +1,21 @@
 //! `Namespace` impl
 
+use crate::avm2::function::FunctionArgs;
 use ruffle_macros::istr;
 
+use crate::avm2::Error;
+use crate::avm2::Namespace;
 use crate::avm2::activation::Activation;
 use crate::avm2::e4x::is_xml_name;
 use crate::avm2::error::make_error_1098;
-use crate::avm2::object::{NamespaceObject, Object, TObject};
+use crate::avm2::object::NamespaceObject;
+use crate::avm2::parameters::ParametersExt;
 use crate::avm2::value::Value;
-use crate::avm2::Error;
-use crate::avm2::Namespace;
 
 /// Implements a custom constructor for `Namespace`.
 pub fn namespace_constructor<'gc>(
     activation: &mut Activation<'_, 'gc>,
-    args: &[Value<'gc>],
+    args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let api_version = activation.avm2().root_api_version;
     let namespaces = activation.avm2().namespaces;
@@ -22,8 +24,8 @@ pub fn namespace_constructor<'gc>(
         0 => (Some(istr!("")), namespaces.public_all()),
         1 => {
             // These cases only activate with exactly one argument passed
-            match args[0] {
-                Value::Object(Object::QNameObject(qname)) => {
+            match args.get_value(0) {
+                Value::Object(o) if let Some(qname) = o.as_qname_object() => {
                     let uri = qname.uri(activation.strings());
                     let ns = uri.map_or_else(Namespace::any, |uri| {
                         Namespace::package(uri, api_version, activation.strings())
@@ -34,7 +36,9 @@ pub fn namespace_constructor<'gc>(
                     };
                     (prefix, ns)
                 }
-                Value::Object(Object::NamespaceObject(ns)) => (ns.prefix(), ns.namespace()),
+                Value::Object(o) if let Some(ns) = o.as_namespace_object() => {
+                    (ns.prefix(), ns.namespace())
+                }
                 val => {
                     let name = val.coerce_to_string(activation)?;
                     let ns = Namespace::package(name, api_version, activation.strings());
@@ -44,14 +48,15 @@ pub fn namespace_constructor<'gc>(
             }
         }
         2.. => {
-            let prefix = args[0];
-            let uri = args[1];
+            let prefix = args.get_value(0);
+            let uri = args.get_value(1);
 
-            let namespace_uri = if let Value::Object(Object::QNameObject(qname)) = uri {
-                qname.uri(activation.strings()).unwrap_or_else(|| istr!(""))
-            } else {
-                uri.coerce_to_string(activation)?
-            };
+            let namespace_uri =
+                if let Some(qname) = uri.as_object().and_then(|o| o.as_qname_object()) {
+                    qname.uri(activation.strings()).unwrap_or_else(|| istr!(""))
+                } else {
+                    uri.coerce_to_string(activation)?
+                };
             let namespace = Namespace::package(namespace_uri, api_version, activation.strings());
             let prefix_str = prefix.coerce_to_string(activation)?;
 
@@ -63,7 +68,7 @@ pub fn namespace_constructor<'gc>(
             };
             // The only allowed prefix if the uri is empty is the literal empty string
             if namespace_uri.is_empty() && !resulting_prefix.is_some_and(|s| s.is_empty()) {
-                return Err(make_error_1098(activation, &prefix_str));
+                return Err(make_error_1098(activation, prefix_str));
             }
             if !prefix_str.is_empty() && !is_xml_name(prefix_str) {
                 resulting_prefix = None;
@@ -75,23 +80,11 @@ pub fn namespace_constructor<'gc>(
     Ok(NamespaceObject::from_ns_and_prefix(activation, namespace, prefix).into())
 }
 
-pub fn call_handler<'gc>(
-    activation: &mut Activation<'_, 'gc>,
-    _this: Value<'gc>,
-    args: &[Value<'gc>],
-) -> Result<Value<'gc>, Error<'gc>> {
-    activation
-        .avm2()
-        .classes()
-        .namespace
-        .construct(activation, args)
-}
-
 /// Implements `Namespace.prefix`'s getter
 pub fn get_prefix<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
@@ -108,7 +101,7 @@ pub fn get_prefix<'gc>(
 pub fn get_uri<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
-    _args: &[Value<'gc>],
+    _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 

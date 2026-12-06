@@ -1,29 +1,31 @@
+use naga_agal::AgalError;
 use ruffle_render::backend::{
-    Context3D, Context3DBlendFactor, Context3DCommand, Context3DCompareMode, Context3DProfile,
-    Context3DTextureFormat, Context3DVertexBufferFormat, IndexBuffer, ProgramType, VertexBuffer,
+    Context3D, Context3DBlendFactor, Context3DCommand, Context3DProfile, Context3DTextureFormat,
+    Context3DVertexBufferFormat, IndexBuffer, ProgramType, ShaderModule, VertexBuffer,
 };
 use ruffle_render::bitmap::BitmapHandle;
 use ruffle_render::error::Error;
 use std::any::Any;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use swf::{Rectangle, Twips};
 
 use wgpu::util::StagingBelt;
 use wgpu::{
-    BindGroup, BufferDescriptor, BufferUsages, TextureDescriptor, TextureDimension, TextureFormat,
-    TextureUsages, TextureView, TextureViewDescriptor, COPY_BUFFER_ALIGNMENT,
-    COPY_BYTES_PER_ROW_ALIGNMENT,
+    BindGroup, BufferDescriptor, BufferUsages, COPY_BUFFER_ALIGNMENT, COPY_BYTES_PER_ROW_ALIGNMENT,
+    TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureView,
+    TextureViewDescriptor,
 };
 use wgpu::{CommandEncoder, Extent3d, RenderPass};
 
-use crate::context3d::current_pipeline::{BoundTextureData, AGAL_FLOATS_PER_REGISTER};
+use crate::Texture;
+use crate::context3d::current_pipeline::{AGAL_FLOATS_PER_REGISTER, BoundTextureData, IntoWgpu};
 use crate::descriptors::Descriptors;
 use crate::utils::supported_sample_count;
-use crate::Texture;
 
 use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::Arc;
+use tracing::instrument;
 
 mod current_pipeline;
 mod shader_pair;
@@ -36,19 +38,7 @@ const COLOR_MASK: u32 = 1 << 0;
 const DEPTH_MASK: u32 = 1 << 1;
 const STENCIL_MASK: u32 = 1 << 2;
 
-/// A wgpu-based implemented of `Context3D`.
-/// Many of the WGPU methods have very strict lifetime requirements
-/// (e.g. taking in a reference that lives as long as the `RenderPass`).
-/// As a result, most methods buffer a `Context3DCommand` without actually
-/// calling any WGPU methods. The commands are then executed in `present`
-///
-/// The main exception to this are `create_vertex_buffer` and `create_index_buffer`.
-/// These methods immediately create a `wgpu::Buffer`. This greatly simplifies
-/// lifetime management - we can store an `Rc<dyn VertexBuffer>` or `Rc<dyn IndexBuffer>`
-/// in the `VertexBuffer3DObject` or `IndexBuffer3DObject`. If we delayed creating them,
-/// we would need to store a `GcCell<Option<Rc<dyn VertexBuffer>>>`, which prevents
-/// us from obtaining a long-lived reference to the `wgpu:Buffer` (it would instead be
-/// tied to the `Ref` returned by `GcCell::read`).
+/// A wgpu-based implementation of `Context3D`.
 pub struct WgpuContext3D {
     // We only use some of the fields from `Descriptors`, but we
     // store an entire `Arc<Descriptors>` rather than wrapping the fields
@@ -121,8 +111,11 @@ impl WgpuContext3D {
             });
 
             BitmapHandle(Arc::new(Texture {
-                bind_linear: Default::default(),
-                bind_nearest: Default::default(),
+                repeating_linear: Default::default(),
+                repeating_nearest: Default::default(),
+                clamped_linear: Default::default(),
+                clamped_nearest: Default::default(),
+                view: dummy_texture.create_view(&Default::default()),
                 texture: dummy_texture,
                 copy_count: Cell::new(0),
             }))
@@ -132,7 +125,7 @@ impl WgpuContext3D {
         let front_buffer_raw_texture_handle = make_dummy_handle();
 
         // FIXME - determine the best chunk size for this
-        let buffer_staging_belt = StagingBelt::new(1024);
+        let buffer_staging_belt = StagingBelt::new(descriptors.device.clone(), 1024);
         let current_pipeline = CurrentPipeline::new(&descriptors);
 
         let buffer_command_encoder =
@@ -175,7 +168,7 @@ impl WgpuContext3D {
         }
     }
 
-    fn create_depth_texture(&mut self, width: u32, height: u32, sample_count: u32) -> TextureView {
+    fn create_depth_texture(&self, width: u32, height: u32, sample_count: u32) -> TextureView {
         self.descriptors
             .device
             .create_texture(&wgpu::TextureDescriptor {
@@ -209,29 +202,6 @@ impl WgpuContext3D {
             .update_sample_count(self.back_buffer_sample_count);
         self.current_pipeline
             .update_target_format(TextureFormat::Rgba8Unorm);
-    }
-
-    pub(crate) fn present(&mut self) {
-        std::mem::swap(
-            &mut self.back_buffer_raw_texture_handle,
-            &mut self.front_buffer_raw_texture_handle,
-        );
-        std::mem::swap(
-            &mut self.back_buffer_texture_view,
-            &mut self.front_buffer_texture_view,
-        );
-        std::mem::swap(
-            &mut self.back_buffer_resolve_texture_view,
-            &mut self.front_buffer_resolve_texture_view,
-        );
-        std::mem::swap(
-            &mut self.back_buffer_depth_texture_view,
-            &mut self.front_buffer_depth_texture_view,
-        );
-
-        self.set_render_to_back_buffer();
-        self.seen_clear_command = false;
-        self.clear_color = None;
     }
 
     fn make_render_pass<'a>(
@@ -282,16 +252,17 @@ impl WgpuContext3D {
                     load: color_load,
                     store: wgpu::StoreOp::Store,
                 },
+                depth_slice: None,
             })],
             depth_stencil_attachment,
             ..Default::default()
         });
-        pass.set_bind_group(0, self.bind_group.as_ref().unwrap(), &[]);
-        pass.set_pipeline(
-            self.compiled_pipeline
-                .as_ref()
-                .expect("Missing compiled pipeline"),
-        );
+        if let Some(bind_group) = self.bind_group.as_ref() {
+            pass.set_bind_group(0, bind_group, &[]);
+        }
+        if let Some(compiled_pipeline) = self.compiled_pipeline.as_ref() {
+            pass.set_pipeline(compiled_pipeline);
+        }
         if let Some(rect) = &self.scissor_rectangle {
             let current_size = self.current_texture_size.unwrap();
             if rect.x_min.to_pixels() < 0.0
@@ -317,6 +288,8 @@ impl WgpuContext3D {
                 );
             }
         }
+
+        pass.set_stencil_reference(self.current_pipeline.stencil_ref_value());
 
         let mut seen = Vec::new();
 
@@ -380,6 +353,16 @@ impl Context3D for WgpuContext3D {
     }
     fn bitmap_handle(&self) -> BitmapHandle {
         self.front_buffer_raw_texture_handle.clone()
+    }
+    fn back_buffer_handle(&self) -> Option<BitmapHandle> {
+        self.back_buffer_size
+            .map(|_| self.back_buffer_raw_texture_handle.clone())
+    }
+    fn back_buffer_size(&self) -> Option<(u32, u32)> {
+        self.back_buffer_size.map(|size| (size.width, size.height))
+    }
+    fn buffers_cleared(&self) -> bool {
+        self.seen_clear_command
     }
     fn should_render(&self) -> bool {
         // If this is None, we haven't called configureBackBuffer yet.
@@ -508,6 +491,19 @@ impl Context3D for WgpuContext3D {
                 | TextureUsages::RENDER_ATTACHMENT,
         });
         Ok(Rc::new(TextureWrapper { texture }))
+    }
+
+    fn upload_shaders(
+        &mut self,
+        module: &RefCell<Option<Rc<dyn ShaderModule>>>,
+        vertex_shader_agal: Vec<u8>,
+        fragment_shader_agal: Vec<u8>,
+    ) -> Result<(), AgalError> {
+        let shader_pair = ShaderPairAgal::new(vertex_shader_agal, fragment_shader_agal)?;
+
+        *module.borrow_mut() = Some(Rc::new(shader_pair));
+
+        Ok(())
     }
 
     fn process_command(&mut self, command: Context3DCommand<'_>) {
@@ -661,15 +657,21 @@ impl Context3D for WgpuContext3D {
                     // which is what the Stage rendering code expects. In multisample mode,
                     // this is our resolve texture.
                     self.back_buffer_raw_texture_handle = BitmapHandle(Arc::new(Texture {
+                        view: self.back_buffer_resolve_texture_view.clone().unwrap(),
                         texture: back_buffer_resolve_texture.unwrap(),
-                        bind_linear: Default::default(),
-                        bind_nearest: Default::default(),
+                        repeating_linear: Default::default(),
+                        repeating_nearest: Default::default(),
+                        clamped_linear: Default::default(),
+                        clamped_nearest: Default::default(),
                         copy_count: Cell::new(0),
                     }));
                     self.front_buffer_raw_texture_handle = BitmapHandle(Arc::new(Texture {
+                        view: self.front_buffer_resolve_texture_view.clone().unwrap(),
                         texture: front_buffer_resolve_texture.unwrap(),
-                        bind_linear: Default::default(),
-                        bind_nearest: Default::default(),
+                        repeating_linear: Default::default(),
+                        repeating_nearest: Default::default(),
+                        clamped_linear: Default::default(),
+                        clamped_nearest: Default::default(),
                         copy_count: Cell::new(0),
                     }));
                 } else {
@@ -677,15 +679,21 @@ impl Context3D for WgpuContext3D {
                     // so our main texture gets used as the raw texture handle.
 
                     self.back_buffer_raw_texture_handle = BitmapHandle(Arc::new(Texture {
+                        view: self.back_buffer_texture_view.clone().unwrap(),
                         texture: back_buffer_texture,
-                        bind_linear: Default::default(),
-                        bind_nearest: Default::default(),
+                        repeating_linear: Default::default(),
+                        repeating_nearest: Default::default(),
+                        clamped_linear: Default::default(),
+                        clamped_nearest: Default::default(),
                         copy_count: Cell::new(0),
                     }));
                     self.front_buffer_raw_texture_handle = BitmapHandle(Arc::new(Texture {
+                        view: self.front_buffer_texture_view.clone().unwrap(),
                         texture: front_buffer_texture,
-                        bind_linear: Default::default(),
-                        bind_nearest: Default::default(),
+                        repeating_linear: Default::default(),
+                        repeating_nearest: Default::default(),
+                        clamped_linear: Default::default(),
+                        clamped_nearest: Default::default(),
                         copy_count: Cell::new(0),
                     }));
                     self.current_texture_resolve_view = None;
@@ -694,6 +702,9 @@ impl Context3D for WgpuContext3D {
                 self.current_pipeline
                     .update_has_depth_texture(depth_and_stencil);
                 self.current_pipeline.update_sample_count(sample_count);
+
+                // The new buffers have to be cleared before they're used.
+                self.seen_clear_command = false;
             }
             Context3DCommand::UploadToIndexBuffer {
                 buffer,
@@ -718,14 +729,13 @@ impl Context3D for WgpuContext3D {
                     offset_bytes - (offset_bytes % COPY_BUFFER_ALIGNMENT as usize);
                 let rounded_up_length = align_copy_buffer_size(data.len());
 
-                buffer.data[offset_bytes..(offset_bytes + data.len())].copy_from_slice(&data);
+                buffer.data[offset_bytes..(offset_bytes + data.len())].copy_from_slice(data);
                 self.buffer_staging_belt
                     .write_buffer(
                         &mut self.buffer_command_encoder,
                         &buffer.buffer,
                         rounded_down_offset as u64,
                         NonZeroU64::new(rounded_up_length as u64).unwrap(),
-                        &self.descriptors.device,
                     )
                     .copy_from_slice(
                         &buffer.data
@@ -748,15 +758,16 @@ impl Context3D for WgpuContext3D {
 
                 // ActionScript can only work with 32-bit chunks of data, so our `write_buffer`
                 // offset and size will always be a multiple of `COPY_BUFFER_ALIGNMENT` (4 bytes)
-                self.buffer_staging_belt.write_buffer(
-                    &mut self.buffer_command_encoder,
-                    &buffer.buffer,
-                    (start_vertex * (data32_per_vertex as usize) * std::mem::size_of::<f32>())
-                        as u64,
-                    NonZeroU64::new(data.len() as u64).unwrap(),
-                    &self.descriptors.device,
-                )[..data.len()]
-                    .copy_from_slice(&data);
+                self.buffer_staging_belt
+                    .write_buffer(
+                        &mut self.buffer_command_encoder,
+                        &buffer.buffer,
+                        (start_vertex * (data32_per_vertex as usize) * std::mem::size_of::<f32>())
+                            as u64,
+                        NonZeroU64::new(data.len() as u64).unwrap(),
+                    )
+                    .slice(..data.len())
+                    .copy_from_slice(data);
             }
 
             Context3DCommand::SetRenderToTexture {
@@ -777,7 +788,9 @@ impl Context3D for WgpuContext3D {
                             wgpu::Backend::Gl
                         )
                     {
-                        tracing::warn!("Context.setRenderToTexture with antiAlias > 1 is not yet supported on WebGL");
+                        tracing::warn!(
+                            "Context.setRenderToTexture with antiAlias > 1 is not yet supported on WebGL"
+                        );
                         sample_count = 1;
                     }
                 }
@@ -864,9 +877,25 @@ impl Context3D for WgpuContext3D {
                 let indices =
                     (first_index as u32)..((first_index as u32) + (num_triangles as u32 * 3));
 
-                let new_pipeline = self
-                    .current_pipeline
-                    .rebuild_pipeline(&self.descriptors, &self.vertex_attributes);
+                let (can_draw, new_pipeline) =
+                    if self.current_pipeline.has_unbound_required_textures() {
+                        (false, None)
+                    } else {
+                        match self
+                            .current_pipeline
+                            .rebuild_pipeline(&self.descriptors, &self.vertex_attributes)
+                        {
+                            Ok(new_pipeline) => (true, new_pipeline),
+                            // Flash skips the draw when the vertex shader reads
+                            // an attribute that has no vertex buffer bound.
+                            // TODO throw Error #3611 when Context3D.enableErrorChecking is set
+                            Err(naga_agal::Error::MissingVertexAttributeData) => (false, None),
+                            Err(e) => {
+                                tracing::error!("Failed to compile AGAL shaders: {e:?}");
+                                (false, None)
+                            }
+                        }
+                    };
 
                 if !self.seen_clear_command {
                     tracing::warn!(
@@ -901,7 +930,10 @@ impl Context3D for WgpuContext3D {
 
                 render_pass
                     .set_index_buffer(index_buffer.buffer.slice(..), wgpu::IndexFormat::Uint16);
-                render_pass.draw_indexed(indices, 0, 0..1);
+
+                if can_draw {
+                    render_pass.draw_indexed(indices, 0, 0..1);
+                }
 
                 // A `RenderPass` needs to hold references to several fields in `self`, so we can't
                 // easily re-use it across multiple `DrawTriangles` calls.
@@ -937,23 +969,12 @@ impl Context3D for WgpuContext3D {
                     .update_vertex_buffer_at(index as usize);
             }
 
-            Context3DCommand::UploadShaders {
-                module,
-                vertex_shader_agal,
-                fragment_shader_agal,
-            } => {
-                *module.borrow_mut() = Some(Rc::new(ShaderPairAgal::new(
-                    vertex_shader_agal,
-                    fragment_shader_agal,
-                )));
-            }
-
             Context3DCommand::SetShaders { module } => {
                 let shaders = module.map(|shader| Rc::<dyn Any>::downcast(shader).unwrap());
 
                 self.current_pipeline.set_shaders(shaders)
             }
-            Context3DCommand::SetProgramConstantsFromVector {
+            Context3DCommand::SetProgramConstants {
                 program_type,
                 first_register,
                 matrix_raw_data_column_major,
@@ -974,25 +995,20 @@ impl Context3D for WgpuContext3D {
                     &mut self.buffer_command_encoder,
                     buffer,
                     offset,
-                    NonZeroU64::new(
-                        (matrix_raw_data_column_major.len() * std::mem::size_of::<f32>()) as u64,
-                    )
-                    .unwrap(),
-                    &self.descriptors.device,
+                    NonZeroU64::new(std::mem::size_of_val(matrix_raw_data_column_major) as u64)
+                        .unwrap(),
                 );
                 // Despite what the docs claim, we copy in *column* major order, rather than *row* major order.
                 // See this code in OpenFL: https://github.com/openfl/openfl/blob/971a4c9e43b5472fd84d73920a2b7c1b3d8d9257/src/openfl/display3D/Context3D.hx#L1532-L1550
                 // When the 'transposedMatrix' flag is false, it copies data *directly* from matrix.rawData,
                 // which is stored in column-major order
-                buffer_view.copy_from_slice(bytemuck::cast_slice::<f32, u8>(
-                    &matrix_raw_data_column_major,
-                ));
+                buffer_view.copy_from_slice(matrix_raw_data_column_major.as_flattened());
             }
             Context3DCommand::SetCulling { face } => {
                 self.current_pipeline.set_culling(face);
             }
             Context3DCommand::CopyBitmapToTexture {
-                mut source,
+                source,
                 source_width,
                 source_height,
                 dest,
@@ -1006,37 +1022,48 @@ impl Context3D for WgpuContext3D {
                 // BitmapData's gpu texture might be modified before we actually submit
                 // `buffer_command_encoder` to the device.
                 let dest_format = dest.texture.format();
-                let mut bytes_per_row = dest_format.block_copy_size(None).unwrap()
+                let src_bytes_per_row = dest_format.block_copy_size(None).unwrap()
                     * (source_width / dest_format.block_dimensions().0);
 
                 let rows_per_image = source_height / dest_format.block_dimensions().1;
 
                 // Wgpu requires us to pad the image rows to a multiple of COPY_BYTES_PER_ROW_ALIGNMENT
-                if (source_width * 4) % COPY_BYTES_PER_ROW_ALIGNMENT != 0
-                    && matches!(dest.texture.format(), wgpu::TextureFormat::Rgba8Unorm)
-                {
-                    source = source
-                        .chunks_exact(source_width as usize * 4)
-                        .flat_map(|row| {
-                            let padding_len = COPY_BYTES_PER_ROW_ALIGNMENT as usize
-                                - (row.len() % COPY_BYTES_PER_ROW_ALIGNMENT as usize);
-                            let padding = vec![0; padding_len];
-                            row.iter().copied().chain(padding)
-                        })
-                        .collect();
-
-                    bytes_per_row = source.len() as u32 / source_height;
-                }
+                let dest_bytes_per_row =
+                    if matches!(dest.texture.format(), wgpu::TextureFormat::Rgba8Unorm) {
+                        (source_width * 4).next_multiple_of(COPY_BYTES_PER_ROW_ALIGNMENT)
+                    } else {
+                        src_bytes_per_row
+                    };
+                let dest_size = dest_bytes_per_row as u64 * rows_per_image as u64;
+                assert!(
+                    dest_bytes_per_row >= src_bytes_per_row && dest_size >= source.len() as u64
+                );
 
                 let texture_buffer = self.descriptors.device.create_buffer(&BufferDescriptor {
                     label: None,
-                    size: source.len() as u64,
+                    size: dest_size,
                     usage: BufferUsages::COPY_SRC,
                     mapped_at_creation: true,
                 });
 
-                let mut texture_buffer_view = texture_buffer.slice(..).get_mapped_range_mut();
-                texture_buffer_view.copy_from_slice(&source);
+                let mut texture_buffer_view = texture_buffer
+                    .slice(..)
+                    .get_mapped_range_mut()
+                    .expect("Texture buffer must be mappable");
+                if dest_bytes_per_row == src_bytes_per_row {
+                    // No padding, we can copy everything in one go.
+                    texture_buffer_view.copy_from_slice(source);
+                } else {
+                    // Copy row by row.
+                    for (row, src) in source.chunks_exact(src_bytes_per_row as usize).enumerate() {
+                        let row_start = row * dest_bytes_per_row as usize;
+                        let (mut dest, mut padding) = texture_buffer_view
+                            .slice(row_start..row_start + dest_bytes_per_row as usize)
+                            .split_at(src_bytes_per_row as usize);
+                        dest.copy_from_slice(src);
+                        padding.fill(0);
+                    }
+                }
                 drop(texture_buffer_view);
                 texture_buffer.unmap();
 
@@ -1046,7 +1073,7 @@ impl Context3D for WgpuContext3D {
                         // The copy source uses the padded image data, with larger rows
                         layout: wgpu::TexelCopyBufferLayout {
                             offset: 0,
-                            bytes_per_row: Some(bytes_per_row),
+                            bytes_per_row: Some(dest_bytes_per_row),
                             rows_per_image: Some(rows_per_image),
                         },
                     },
@@ -1112,17 +1139,8 @@ impl Context3D for WgpuContext3D {
                 depth_mask,
                 pass_compare_mode,
             } => {
-                let function = match pass_compare_mode {
-                    Context3DCompareMode::Always => wgpu::CompareFunction::Always,
-                    Context3DCompareMode::Equal => wgpu::CompareFunction::Equal,
-                    Context3DCompareMode::Greater => wgpu::CompareFunction::Greater,
-                    Context3DCompareMode::GreaterEqual => wgpu::CompareFunction::GreaterEqual,
-                    Context3DCompareMode::Less => wgpu::CompareFunction::Less,
-                    Context3DCompareMode::LessEqual => wgpu::CompareFunction::LessEqual,
-                    Context3DCompareMode::Never => wgpu::CompareFunction::Never,
-                    Context3DCompareMode::NotEqual => wgpu::CompareFunction::NotEqual,
-                };
-                self.current_pipeline.update_depth(depth_mask, function);
+                self.current_pipeline
+                    .update_depth(depth_mask, pass_compare_mode.into_wgpu());
             }
             Context3DCommand::SetBlendFactors {
                 source_factor,
@@ -1198,7 +1216,57 @@ impl Context3D for WgpuContext3D {
             Context3DCommand::SetScissorRectangle { rect } => {
                 self.scissor_rectangle = rect;
             }
+            Context3DCommand::SetStencilActions {
+                triangle_face,
+                compare_mode,
+                on_both_pass,
+                on_depth_fail,
+                on_depth_pass_stencil_fail,
+            } => {
+                self.current_pipeline.update_stencil_actions(
+                    triangle_face,
+                    compare_mode,
+                    on_both_pass,
+                    on_depth_fail,
+                    on_depth_pass_stencil_fail,
+                );
+            }
+            Context3DCommand::SetStencilReferenceValue {
+                reference_value,
+                read_mask,
+                write_mask,
+            } => {
+                self.current_pipeline.update_stencil_reference_value(
+                    reference_value,
+                    read_mask,
+                    write_mask,
+                );
+            }
         }
+    }
+
+    #[instrument(level = "debug", skip_all)]
+    fn present(&mut self) {
+        std::mem::swap(
+            &mut self.back_buffer_raw_texture_handle,
+            &mut self.front_buffer_raw_texture_handle,
+        );
+        std::mem::swap(
+            &mut self.back_buffer_texture_view,
+            &mut self.front_buffer_texture_view,
+        );
+        std::mem::swap(
+            &mut self.back_buffer_resolve_texture_view,
+            &mut self.front_buffer_resolve_texture_view,
+        );
+        std::mem::swap(
+            &mut self.back_buffer_depth_texture_view,
+            &mut self.front_buffer_depth_texture_view,
+        );
+
+        self.set_render_to_back_buffer();
+        self.seen_clear_command = false;
+        self.clear_color = None;
     }
 }
 

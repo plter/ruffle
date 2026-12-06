@@ -1,17 +1,17 @@
-use crate::avm1::NativeObject;
 use crate::avm1::Value as Avm1Value;
 use crate::avm1::{Activation as Avm1Activation, ActivationIdentifier as Avm1ActivationIdentifier};
 use crate::avm1::{ArrayBuilder as Avm1ArrayBuilder, Error as Avm1Error, Object as Avm1Object};
 use crate::avm2::activation::Activation as Avm2Activation;
 use crate::avm2::error::Error as Avm2Error;
 use crate::avm2::object::{
-    ArrayObject as Avm2ArrayObject, Object as Avm2Object, ScriptObject as Avm2ScriptObject,
-    TObject as _,
+    ArrayObject as Avm2ArrayObject, FunctionObject as Avm2FunctionObject,
+    ScriptObject as Avm2ScriptObject, TObject as _,
 };
-use crate::avm2::Value as Avm2Value;
+use crate::avm2::{Avm2, FunctionArgs, Value as Avm2Value};
 use crate::context::UpdateContext;
 use crate::string::AvmString;
 use gc_arena::Collect;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -132,7 +132,7 @@ impl Value {
             Avm1Value::Number(value) => value.into(),
             Avm1Value::String(value) => Value::String(value.to_string()),
             Avm1Value::MovieClip(_) => Value::Null,
-            Avm1Value::Object(object) if matches!(object.native(), NativeObject::Array(_)) => {
+            Avm1Value::Object(object) if object.is_native_array() => {
                 let length = object.length(activation)?;
                 let values: Result<Vec<_>, Avm1Error<'gc>> = (0..length)
                     .map(|i| {
@@ -162,16 +162,17 @@ impl Value {
             Value::Number(value) => Avm1Value::Number(value),
             Value::String(value) => {
                 let value = if activation.swf_version() < 9 && value.trim().is_empty() {
-                    "null"
+                    Cow::Borrowed("null")
                 } else {
-                    &value
+                    Cow::Owned(value)
                 };
+
                 Avm1Value::String(AvmString::new_utf8(activation.gc(), value))
             }
             Value::Object(values) => {
                 let object = Avm1Object::new(
                     &activation.context.strings,
-                    Some(activation.context.avm1.prototypes().object),
+                    Some(activation.prototypes().object),
                 );
                 for (key, value) in values {
                     let key = AvmString::new_utf8(activation.gc(), key);
@@ -211,7 +212,7 @@ impl Value {
                         })
                         .collect::<Result<Vec<Value>, Avm2Error>>()?;
                     Value::List(values)
-                } else if matches!(obj, Avm2Object::ScriptObject(_)) {
+                } else if obj.as_script_object().is_some() {
                     let mut values = BTreeMap::new();
 
                     let mut last_index = obj.get_next_enumerant(0, activation)?;
@@ -235,31 +236,30 @@ impl Value {
         })
     }
 
-    pub fn into_avm2<'gc>(self, activation: &mut Avm2Activation<'_, 'gc>) -> Avm2Value<'gc> {
+    pub fn into_avm2<'gc>(self, context: &mut UpdateContext<'gc>) -> Avm2Value<'gc> {
         match self {
             Value::Undefined => Avm2Value::Undefined,
             Value::Null => Avm2Value::Null,
             Value::Bool(value) => Avm2Value::Bool(value),
             Value::Number(value) => Avm2Value::Number(value),
-            Value::String(value) => Avm2Value::String(AvmString::new_utf8(activation.gc(), value)),
+            Value::String(value) => Avm2Value::String(AvmString::new_utf8(context.gc(), value)),
             Value::Object(values) => {
-                let obj = Avm2ScriptObject::new_object(activation);
+                let obj = Avm2ScriptObject::new_object(context);
 
                 for (key, value) in values.into_iter() {
-                    let key = AvmString::new_utf8(activation.gc(), key);
-                    let value = value.into_avm2(activation);
-                    obj.set_string_property_local(key, value, activation)
-                        .unwrap();
+                    let key = AvmString::new_utf8(context.gc(), key);
+                    let value = value.into_avm2(context);
+                    obj.set_dynamic_property(key, value, context.gc());
                 }
                 Avm2Value::Object(obj)
             }
             Value::List(values) => {
                 let storage = values
                     .iter()
-                    .map(|value| value.to_owned().into_avm2(activation))
+                    .map(|value| value.to_owned().into_avm2(context))
                     .collect();
 
-                Avm2ArrayObject::from_storage(activation, storage).into()
+                Avm2ArrayObject::from_storage(context, storage).into()
             }
         }
     }
@@ -273,7 +273,7 @@ pub enum Callback<'gc> {
         method: Avm1Object<'gc>,
     },
     Avm2 {
-        method: Avm2Object<'gc>,
+        method: Avm2FunctionObject<'gc>,
     },
 }
 
@@ -292,14 +292,13 @@ impl<'gc> Callback<'gc> {
                         Avm1ActivationIdentifier::root("[ExternalInterface]"),
                         base_clip,
                     );
-                    let this = this.coerce_to_object(&mut activation);
                     let args: Vec<Avm1Value> = args
                         .into_iter()
                         .map(|v| v.into_avm1(&mut activation))
                         .collect();
                     let name = AvmString::new_utf8(activation.gc(), name);
                     if let Ok(result) = method
-                        .call(name, &mut activation, this.into(), &args)
+                        .call(name, &mut activation, *this, &args)
                         .and_then(|value| Value::from_avm1(&mut activation, value))
                     {
                         return result;
@@ -308,27 +307,30 @@ impl<'gc> Callback<'gc> {
                 Value::Null
             }
             Callback::Avm2 { method } => {
-                let method = Avm2Value::from(*method);
-
                 let domain = context
                     .library
-                    .library_for_movie(context.swf.clone())
+                    .library_for_movie(*context.root_swf)
                     .unwrap()
                     .avm2_domain();
                 let mut activation = Avm2Activation::from_domain(context, domain);
                 let args: Vec<Avm2Value> = args
                     .into_iter()
-                    .map(|v| v.into_avm2(&mut activation))
+                    .map(|v| v.into_avm2(activation.context))
                     .collect();
-                match method
-                    .call(&mut activation, Avm2Value::Null, &args)
-                    .and_then(|value| Value::from_avm2(&mut activation, value))
-                {
+
+                let result = method.call(
+                    &mut activation,
+                    Avm2Value::Null,
+                    FunctionArgs::from_slice(&args),
+                );
+                match result.and_then(|value| Value::from_avm2(&mut activation, value)) {
                     Ok(result) => result,
-                    Err(e) => {
-                        tracing::error!(
-                            "Unhandled error in External Interface callback {name}: {:?}",
-                            e
+                    Err(err) => {
+                        Avm2::uncaught_error(
+                            &mut activation,
+                            None, // TODO do we need to set this?
+                            err,
+                            "Error in AVM2 external interface callback",
                         );
                         Value::Null
                     }
@@ -364,7 +366,7 @@ pub struct NullExternalInterfaceProvider;
 #[collect(no_drop)]
 pub struct ExternalInterface<'gc> {
     #[collect(require_static)]
-    provider: Option<Rc<Box<dyn ExternalInterfaceProvider>>>,
+    provider: Option<Rc<dyn ExternalInterfaceProvider>>,
     callbacks: BTreeMap<String, Callback<'gc>>,
     #[collect(require_static)]
     fs_commands: Box<dyn FsCommandProvider>,
@@ -376,14 +378,14 @@ impl<'gc> ExternalInterface<'gc> {
         fs_commands: Box<dyn FsCommandProvider>,
     ) -> Self {
         Self {
-            provider: provider.map(Rc::new),
+            provider: provider.map(Rc::from),
             callbacks: Default::default(),
             fs_commands,
         }
     }
 
     pub fn set_provider(&mut self, provider: Option<Box<dyn ExternalInterfaceProvider>>) {
-        self.provider = provider.map(Rc::new);
+        self.provider = provider.map(Rc::from);
     }
 
     pub fn add_callback(&mut self, name: String, callback: Callback<'gc>) {
@@ -391,6 +393,10 @@ impl<'gc> ExternalInterface<'gc> {
         if let Some(provider) = &self.provider {
             provider.on_callback_available(&name);
         }
+    }
+
+    pub fn remove_callback(&mut self, name: String) {
+        self.callbacks.remove(&name);
     }
 
     pub fn get_callback(&self, name: &str) -> Option<Callback<'gc>> {

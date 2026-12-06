@@ -3,20 +3,21 @@ use std::any::Any;
 use crate::{
     avm1::{NativeObject, Object as Avm1Object},
     avm2::{Avm2, EventObject as Avm2EventObject, SoundChannelObject},
-    buffer::Substream,
     context::UpdateContext,
     display_object::{self, DisplayObject, MovieClip, TDisplayObject},
     string::AvmString,
 };
 use gc_arena::Collect;
-use slotmap::{new_key_type, Key, SlotMap};
+pub use ruffle_common::buffer::Substream;
+use ruffle_common::duration::FloatDuration;
+use slotmap::{Key, SlotMap, new_key_type};
 
 #[cfg(feature = "audio")]
 pub mod decoders;
 pub mod swf {
     pub use swf::{
-        read, AudioCompression, CharacterId, Sound, SoundEnvelope, SoundEnvelopePoint, SoundEvent,
-        SoundFormat, SoundInfo, SoundStreamHead,
+        AudioCompression, CharacterId, Sound, SoundEnvelope, SoundEnvelopePoint, SoundEvent,
+        SoundFormat, SoundInfo, SoundStreamHead, read,
     };
 }
 
@@ -66,6 +67,13 @@ pub struct SoundStreamInfo {
     pub stream_format: swf::SoundFormat,
     pub num_samples_per_block: u16,
     pub latency_seek: i16,
+
+    /// Codec-specific configuration data ("decoder specific info"), demuxed out
+    /// of the container ahead of the audio data itself, if any.
+    ///
+    /// For AAC this holds the `AudioSpecificConfig` (from an FLV AAC sequence
+    /// header, or an MP4 `esds` box). Codecs that don't need it leave it `None`.
+    pub extra_data: Option<Box<[u8]>>,
 }
 
 impl From<swf::SoundStreamHead> for SoundStreamInfo {
@@ -75,6 +83,7 @@ impl From<swf::SoundStreamHead> for SoundStreamInfo {
             stream_format: swfhead.stream_format,
             num_samples_per_block: swfhead.num_samples_per_block,
             latency_seek: swfhead.latency_seek,
+            extra_data: None,
         }
     }
 }
@@ -143,9 +152,9 @@ pub trait AudioBackend: Any {
     /// Returns `None` if the sound is not/no longer playing
     fn get_sound_position(&self, instance: SoundInstanceHandle) -> Option<f64>;
 
-    /// Get the duration of a sound in milliseconds.
+    /// Get the duration of a sound.
     /// Returns `None` if the sound is not registered.
-    fn get_sound_duration(&self, sound: SoundHandle) -> Option<f64>;
+    fn get_sound_duration(&self, sound: SoundHandle) -> Option<FloatDuration>;
 
     /// Get the size of the data stored within a given sound.
     ///
@@ -197,8 +206,8 @@ pub trait AudioBackend: Any {
 
 /// Information about a sound provided to `NullAudioBackend`.
 struct NullSound {
-    /// The duration of the sound in milliseconds.
-    duration: f64,
+    /// The duration of the sound.
+    duration: FloatDuration,
 
     /// The compressed size of the sound data, excluding MP3 latency seek data.
     size: u32,
@@ -236,7 +245,7 @@ impl AudioBackend for NullAudioBackend {
         // AS duration does not subtract `skip_sample_frames`.
         let num_sample_frames: f64 = sound.num_samples.into();
         let sample_rate: f64 = sound.format.sample_rate.into();
-        let duration = num_sample_frames * 1000.0 / sample_rate;
+        let duration = FloatDuration::from_millis(num_sample_frames * 1000.0 / sample_rate);
 
         Ok(self.sounds.insert(NullSound {
             duration,
@@ -248,7 +257,7 @@ impl AudioBackend for NullAudioBackend {
     fn register_mp3(&mut self, _data: &[u8]) -> Result<SoundHandle, DecodeError> {
         Ok(self.sounds.insert(NullSound {
             size: 0,
-            duration: 0.0,
+            duration: FloatDuration::ZERO,
             format: swf::SoundFormat {
                 compression: swf::AudioCompression::Mp3,
                 sample_rate: 44100,
@@ -288,7 +297,7 @@ impl AudioBackend for NullAudioBackend {
     fn get_sound_position(&self, _instance: SoundInstanceHandle) -> Option<f64> {
         Some(0.0)
     }
-    fn get_sound_duration(&self, sound: SoundHandle) -> Option<f64> {
+    fn get_sound_duration(&self, sound: SoundHandle) -> Option<FloatDuration> {
         if let Some(sound) = self.sounds.get(sound) {
             Some(sound.duration)
         } else {
@@ -392,10 +401,10 @@ impl<'gc> AudioManager<'gc> {
                 // Sounds still playing; update position for AVM1 sounds.
                 // AVM2 sounds do not update position and instead grab the position on demand.
 
-                if let Some(object) = sound.avm1_object {
-                    if let NativeObject::Sound(sound) = object.native() {
-                        sound.set_position(pos.round() as u32);
-                    }
+                if let Some(object) = sound.avm1_object
+                    && let NativeObject::Sound(sound) = object.native()
+                {
+                    sound.set_position(pos.round() as u32);
                 }
                 true
             } else {
@@ -406,7 +415,7 @@ impl<'gc> AudioManager<'gc> {
                     .unwrap_or_default();
                 if let Some(object) = sound.avm1_object {
                     if let NativeObject::Sound(sound) = object.native() {
-                        sound.set_position(duration.round() as u32);
+                        sound.set_position(duration.as_millis().round() as u32);
                     }
 
                     // Fire soundComplete event.
@@ -426,6 +435,8 @@ impl<'gc> AudioManager<'gc> {
                 }
 
                 if let Some(object) = sound.avm2_object {
+                    object.set_position(duration.as_millis());
+
                     event_targets.push(object);
                 }
 
@@ -449,12 +460,16 @@ impl<'gc> AudioManager<'gc> {
         audio: &mut dyn AudioBackend,
         sound: SoundHandle,
         settings: &swf::SoundInfo,
+        transform: Option<display_object::SoundTransform>,
         display_object: Option<DisplayObject<'gc>>,
         avm1_object: Option<Avm1Object<'gc>>,
     ) -> Option<SoundInstanceHandle> {
         if self.sounds.len() < Self::MAX_SOUNDS {
-            let handle = audio.start_sound(sound, settings).ok()?;
-            let instance = SoundInstance {
+            let handle = audio
+                .start_sound(sound, settings)
+                .map_err(|e| tracing::warn!("Cannot start sound: {e}"))
+                .ok()?;
+            let mut instance = SoundInstance {
                 sound: Some(sound),
                 instance: handle,
                 display_object,
@@ -463,6 +478,11 @@ impl<'gc> AudioManager<'gc> {
                 avm2_object: None,
                 stream_start_frame: None,
             };
+
+            if let Some(transform) = transform {
+                instance.transform = transform;
+            }
+
             audio.set_sound_transform(handle, self.transform_for_sound(&instance));
             self.sounds.push(instance);
             Some(handle)
@@ -714,6 +734,25 @@ impl<'gc> AudioManager<'gc> {
         }
     }
 
+    pub fn set_sound_transform_with_handle(
+        &mut self,
+        sound: SoundHandle,
+        sound_transform: display_object::SoundTransform,
+    ) {
+        let mut changed = false;
+
+        for other in &mut self.sounds {
+            if other.sound == Some(sound) {
+                other.transform = sound_transform;
+                changed = true;
+            }
+        }
+
+        if changed {
+            self.transforms_dirty = true;
+        }
+    }
+
     /// Returns the number of seconds that a timeline audio stream should buffer before playing.
     ///
     /// Currently unused by Ruffle.
@@ -733,14 +772,13 @@ impl<'gc> AudioManager<'gc> {
     }
 
     fn transform_for_sound(&self, sound: &SoundInstance<'gc>) -> SoundTransform {
-        let mut transform = sound.transform.clone();
+        let mut transform = sound.transform;
         let mut parent = sound.display_object;
         while let Some(display_object) = parent {
-            transform.concat(display_object.base().sound_transform());
+            transform = transform.concat(display_object.base().sound_transform());
             parent = display_object.parent();
         }
-        transform.concat(&self.global_sound_transform);
-        transform.into()
+        transform.concat(self.global_sound_transform).into()
     }
 
     /// Update the sound transforms for all sounds.
@@ -774,13 +812,20 @@ impl<'gc> AudioManager<'gc> {
             match sound_info.event {
                 // "Event" sounds always play, independent of the timeline.
                 SoundEvent::Event => {
-                    let _ = context.start_sound(handle, sound_info, Some(display_object), None);
+                    let _ =
+                        context.start_sound(handle, sound_info, None, Some(display_object), None);
                 }
 
                 // "Start" sounds only play if an instance of the same sound is not already playing.
                 SoundEvent::Start => {
                     if !context.is_sound_playing_with_handle(handle) {
-                        let _ = context.start_sound(handle, sound_info, Some(display_object), None);
+                        let _ = context.start_sound(
+                            handle,
+                            sound_info,
+                            None,
+                            Some(display_object),
+                            None,
+                        );
                     }
                 }
 
@@ -815,9 +860,10 @@ pub struct SoundInstance<'gc> {
 
     /// The local sound transform of this sound.
     ///
-    /// Only AVM2 sounds have a local sound transform. In AVM1, sound instances
-    /// instead get the sound transform of the display object they're
-    /// associated with.
+    /// AVM2 sounds only have a local sound transform. In AVM1, sound instances
+    /// have a local transform if they have loaded a sound with `loadSound()`,
+    /// otherwise they get the sound transform of the display object
+    /// they're associated with.
     #[collect(require_static)]
     transform: display_object::SoundTransform,
 

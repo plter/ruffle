@@ -2,62 +2,33 @@ use crate::avm1::{PropertyMap as Avm1PropertyMap, PropertyMap};
 use crate::avm2::{Class as Avm2Class, Domain as Avm2Domain};
 use crate::backend::audio::SoundHandle;
 use crate::character::Character;
-use std::borrow::Cow;
-
-use crate::display_object::{Bitmap, Graphic, MorphShape, Text};
-use crate::font::{Font, FontDescriptor, FontType};
-use crate::prelude::*;
+use crate::display_object::{Bitmap, DisplayObject, Graphic, MorphShape, Text};
+use crate::font::{Font, FontDescriptor, FontLike, FontQuery, FontType};
 use crate::string::AvmString;
-use crate::tag_utils::SwfMovie;
-use gc_arena::collect::Trace;
+use crate::tag_utils::{SwfMovie, SwfSlice};
 use gc_arena::{Collect, Mutation};
 use ruffle_render::backend::RenderBackend;
 use ruffle_render::bitmap::BitmapHandle;
-use ruffle_render::utils::remove_invalid_jpeg_data;
+use ruffle_wstr::{WStr, WString};
+use swf::CharacterId;
 
 use crate::backend::ui::{FontDefinition, UiBackend};
-use crate::DefaultFont;
+use crate::font::DefaultFont;
 use fnv::{FnvHashMap, FnvHashSet};
 use std::collections::HashMap;
-use std::sync::{Arc, Weak};
-use weak_table::{traits::WeakElement, PtrWeakKeyHashMap, WeakValueHashMap};
 
-#[derive(Clone)]
-struct MovieSymbol(Arc<SwfMovie>, CharacterId);
-
-#[derive(Clone)]
-struct WeakMovieSymbol(Weak<SwfMovie>, CharacterId);
-
-impl WeakElement for WeakMovieSymbol {
-    type Strong = MovieSymbol;
-
-    fn new(view: &Self::Strong) -> Self {
-        Self(Arc::downgrade(&view.0), view.1)
-    }
-
-    fn view(&self) -> Option<Self::Strong> {
-        if let Some(strong) = self.0.upgrade() {
-            Some(MovieSymbol(strong, self.1))
-        } else {
-            None
-        }
-    }
-}
+#[derive(Clone, Collect)]
+#[collect(no_drop)]
+struct MovieSymbol<'gc>(SwfMovie<'gc>, CharacterId);
 
 /// The mappings between class objects and library characters defined by
 /// `SymbolClass`.
+#[derive(Collect)]
+#[collect(no_drop)]
 pub struct Avm2ClassRegistry<'gc> {
     /// A list of AVM2 class objects and the character IDs they are expected to
     /// instantiate.
-    class_map: WeakValueHashMap<Avm2Class<'gc>, WeakMovieSymbol>,
-}
-
-unsafe impl<'gc> Collect<'gc> for Avm2ClassRegistry<'gc> {
-    fn trace<C: Trace<'gc>>(&self, cc: &mut C) {
-        for (k, _) in self.class_map.iter() {
-            cc.trace(k);
-        }
-    }
+    class_map: HashMap<Avm2Class<'gc>, MovieSymbol<'gc>>,
 }
 
 impl Default for Avm2ClassRegistry<'_> {
@@ -69,7 +40,7 @@ impl Default for Avm2ClassRegistry<'_> {
 impl<'gc> Avm2ClassRegistry<'gc> {
     pub fn new() -> Self {
         Self {
-            class_map: WeakValueHashMap::new(),
+            class_map: HashMap::new(),
         }
     }
 
@@ -77,9 +48,9 @@ impl<'gc> Avm2ClassRegistry<'gc> {
     ///
     /// A value of `None` indicates that this AVM2 class is not associated with
     /// a library symbol.
-    pub fn class_symbol(&self, class_def: Avm2Class<'gc>) -> Option<(Arc<SwfMovie>, CharacterId)> {
+    pub fn class_symbol(&self, class_def: Avm2Class<'gc>) -> Option<(SwfMovie<'gc>, CharacterId)> {
         match self.class_map.get(&class_def) {
-            Some(MovieSymbol(movie, symbol)) => Some((movie, symbol)),
+            Some(MovieSymbol(movie, symbol)) => Some((*movie, *symbol)),
             None => None,
         }
     }
@@ -88,11 +59,11 @@ impl<'gc> Avm2ClassRegistry<'gc> {
     pub fn set_class_symbol(
         &mut self,
         class_def: Avm2Class<'gc>,
-        movie: Arc<SwfMovie>,
+        movie: SwfMovie<'gc>,
         symbol: CharacterId,
     ) {
         if let Some(old) = self.class_map.get(&class_def) {
-            if Arc::ptr_eq(&movie, &old.0) && symbol != old.1 {
+            if SwfMovie::ptr_eq(&movie, &old.0) && symbol != old.1 {
                 // Flash player actually allows using the same class in multiple SymbolClass
                 // entries in the same swf, with *different* symbol ids. Whichever one
                 // is processed first will *win*, and the second one will be ignored.
@@ -120,17 +91,17 @@ impl<'gc> Avm2ClassRegistry<'gc> {
 #[derive(Collect)]
 #[collect(no_drop)]
 pub struct MovieLibrary<'gc> {
-    swf: Arc<SwfMovie>,
+    swf: SwfMovie<'gc>,
     characters: HashMap<CharacterId, Character<'gc>>,
     export_characters: Avm1PropertyMap<'gc, CharacterId>,
     imported_assets: HashMap<AvmString<'gc>, CharacterId>,
-    jpeg_tables: Option<Vec<u8>>,
+    jpeg_tables: Option<SwfSlice>,
     fonts: FontMap<'gc>,
     avm2_domain: Option<Avm2Domain<'gc>>,
 }
 
 impl<'gc> MovieLibrary<'gc> {
-    pub fn new(swf: Arc<SwfMovie>) -> Self {
+    pub fn new(swf: SwfMovie<'gc>) -> Self {
         Self {
             swf,
             characters: HashMap::new(),
@@ -142,31 +113,57 @@ impl<'gc> MovieLibrary<'gc> {
         }
     }
 
-    pub fn register_character(&mut self, id: CharacterId, character: Character<'gc>) {
-        // TODO(Herschel): What is the behavior if id already exists?
-        if !self.contains_character(id) {
-            if let Character::Font(font) = character {
-                self.fonts.register(font);
+    /// Registers a character; returns `true` if successful, or `false` if a character with
+    /// the given ID already exists.
+    pub fn register_character(&mut self, id: CharacterId, character: Character<'gc>) -> bool {
+        use std::collections::hash_map::Entry;
+        match self.characters.entry(id) {
+            Entry::Vacant(e) => {
+                if let Character::Font(font) = character {
+                    self.fonts.register(font);
+                }
+                e.insert(character);
+                true
             }
-
-            self.characters.insert(id, character);
-        } else {
-            tracing::error!("Character ID collision: Tried to register ID {} twice", id);
+            Entry::Occupied(_) => {
+                tracing::error!("Character ID collision: Tried to register ID {} twice", id);
+                false
+            }
         }
     }
 
     /// Registers an export name for a given character ID.
     /// This character will then be instantiable from AVM1.
     pub fn register_export(&mut self, id: CharacterId, export_name: AvmString<'gc>) {
+        let character_exists = self.contains_character(id);
+        debug_assert!(character_exists);
+        if !character_exists {
+            tracing::error!(
+                "Tried to register export '{export_name}' for a non-existent character {id}"
+            );
+            return;
+        }
+
         self.export_characters.insert(export_name, id, false);
     }
 
-    #[allow(dead_code)]
+    pub fn register_font_name(&mut self, character_id: u16, font_name: &str) {
+        let Some(Character::Font(font)) = self.character_by_id(character_id) else {
+            return;
+        };
+
+        let descriptor = FontDescriptor::from_parts(
+            font_name,
+            font.descriptor().bold(),
+            font.descriptor().italic(),
+        );
+        self.fonts.register_with_descriptor(font, &descriptor);
+    }
+
     pub fn characters(&self) -> &HashMap<CharacterId, Character<'gc>> {
         &self.characters
     }
 
-    #[allow(dead_code)]
     pub fn export_characters(&self) -> &PropertyMap<'gc, CharacterId> {
         &self.export_characters
     }
@@ -175,22 +172,21 @@ impl<'gc> MovieLibrary<'gc> {
         self.characters.contains_key(&id)
     }
 
-    pub fn character_by_id(&self, id: CharacterId) -> Option<&Character<'gc>> {
-        self.characters.get(&id)
+    pub fn character_by_id(&self, id: CharacterId) -> Option<Character<'gc>> {
+        self.characters.get(&id).copied()
     }
 
-    pub fn character_by_export_name(
-        &self,
-        name: AvmString<'gc>,
-    ) -> Option<(CharacterId, &Character<'gc>)> {
-        if let Some(id) = self.export_characters.get(name, false) {
-            return Some((*id, self.characters.get(id).unwrap()));
+    pub fn character_by_export_name(&self, name: &WStr) -> Option<(CharacterId, Character<'gc>)> {
+        if let Some(id) = self.export_characters.get(name, false)
+            && let Some(character) = self.characters.get(id)
+        {
+            return Some((*id, *character));
         }
         None
     }
 
-    pub fn character_id_by_import_name(&self, name: AvmString<'gc>) -> Option<CharacterId> {
-        self.imported_assets.get(&name).copied()
+    pub fn character_id_by_import_name(&self, name: &WStr) -> Option<CharacterId> {
+        self.imported_assets.get(name).copied()
     }
 
     pub fn register_import(&mut self, name: AvmString<'gc>, id: CharacterId) {
@@ -204,10 +200,10 @@ impl<'gc> MovieLibrary<'gc> {
         id: CharacterId,
         mc: &Mutation<'gc>,
     ) -> Option<DisplayObject<'gc>> {
-        if let Some(character) = self.characters.get(&id) {
+        if let Some(&character) = self.characters.get(&id) {
             self.instantiate_display_object(id, character, mc)
         } else {
-            tracing::error!("Tried to instantiate non-registered character ID {}", id);
+            tracing::error!("Tried to instantiate a non-registered character ID {id}");
             None
         }
     }
@@ -216,16 +212,13 @@ impl<'gc> MovieLibrary<'gc> {
     /// The object must then be post-instantiated before being used.
     pub fn instantiate_by_export_name(
         &self,
-        export_name: AvmString<'gc>,
+        export_name: &WStr,
         mc: &Mutation<'gc>,
     ) -> Option<DisplayObject<'gc>> {
         if let Some((id, character)) = self.character_by_export_name(export_name) {
             self.instantiate_display_object(id, character, mc)
         } else {
-            tracing::error!(
-                "Tried to instantiate non-registered character {}",
-                export_name
-            );
+            tracing::error!("Tried to instantiate a non-registered character {export_name}");
             None
         }
     }
@@ -235,28 +228,25 @@ impl<'gc> MovieLibrary<'gc> {
     fn instantiate_display_object(
         &self,
         id: CharacterId,
-        character: &Character<'gc>,
+        character: Character<'gc>,
         mc: &Mutation<'gc>,
     ) -> Option<DisplayObject<'gc>> {
         match character {
-            Character::Bitmap {
-                compressed,
-                avm2_bitmapdata_class,
-                handle: _,
-            } => {
-                let bitmap = compressed.decode().unwrap();
-                let bitmap = Bitmap::new(mc, id, bitmap, self.swf.clone());
-                bitmap.set_avm2_bitmapdata_class(mc, *avm2_bitmapdata_class.read());
-                Some(bitmap.instantiate(mc))
+            Character::Bitmap(bitmap) => {
+                let avm2_class = bitmap.avm2_class();
+                let bitmap = bitmap.compressed().decode().unwrap();
+                let bitmap = Bitmap::new(mc, id, bitmap, self.swf);
+                bitmap.set_avm2_bitmapdata_class(mc, avm2_class);
+                Some(bitmap.instantiate(mc).into())
             }
-            Character::EditText(edit_text) => Some(edit_text.instantiate(mc)),
-            Character::Graphic(graphic) => Some(graphic.instantiate(mc)),
-            Character::MorphShape(morph_shape) => Some(morph_shape.instantiate(mc)),
-            Character::MovieClip(movie_clip) => Some(movie_clip.instantiate(mc)),
-            Character::Avm1Button(button) => Some(button.instantiate(mc)),
-            Character::Avm2Button(button) => Some(button.instantiate(mc)),
-            Character::Text(text) => Some(text.instantiate(mc)),
-            Character::Video(video) => Some(video.instantiate(mc)),
+            Character::EditText(edit_text) => Some(edit_text.instantiate(mc).into()),
+            Character::Graphic(graphic) => Some(graphic.instantiate(mc).into()),
+            Character::MorphShape(morph_shape) => Some(morph_shape.instantiate(mc).into()),
+            Character::MovieClip(movie_clip) => Some(movie_clip.instantiate(mc).into()),
+            Character::Avm1Button(button) => Some(button.instantiate(mc).into()),
+            Character::Avm2Button(button) => Some(button.instantiate(mc).into()),
+            Character::Text(text) => Some(text.instantiate(mc).into()),
+            Character::Video(video) => Some(video.instantiate(mc).into()),
             _ => {
                 // Cannot instantiate non-display object
                 None
@@ -314,7 +304,7 @@ impl<'gc> MovieLibrary<'gc> {
         }
     }
 
-    pub fn set_jpeg_tables(&mut self, data: &[u8]) {
+    pub fn set_jpeg_tables(&mut self, data: SwfSlice) {
         if self.jpeg_tables.is_some() {
             // SWF spec says there should only be one JPEGTables tag.
             // TODO: What is the behavior when there are multiples?
@@ -323,15 +313,11 @@ impl<'gc> MovieLibrary<'gc> {
         }
         // Some SWFs have a JPEGTables tag with 0 length; ignore these.
         // (Does this happen when there is only a single DefineBits tag?)
-        self.jpeg_tables = if data.is_empty() {
-            None
-        } else {
-            Some(remove_invalid_jpeg_data(data).to_vec())
-        }
+        self.jpeg_tables = if data.is_empty() { None } else { Some(data) }
     }
 
-    pub fn jpeg_tables(&self) -> Option<&[u8]> {
-        self.jpeg_tables.as_ref().map(|data| &data[..])
+    pub fn jpeg_tables(&self) -> Option<SwfSlice> {
+        self.jpeg_tables.clone()
     }
 
     pub fn set_avm2_domain(&mut self, avm2_domain: Avm2Domain<'gc>) {
@@ -359,50 +345,58 @@ pub struct MovieLibrarySource<'a, 'gc> {
 
 impl ruffle_render::bitmap::BitmapSource for MovieLibrarySource<'_, '_> {
     fn bitmap_size(&self, id: u16) -> Option<ruffle_render::bitmap::BitmapSize> {
-        if let Some(Character::Bitmap { compressed, .. }) = self.library.characters.get(&id) {
-            Some(compressed.size())
+        if let Some(Character::Bitmap(bitmap)) = self.library.characters.get(&id) {
+            Some(bitmap.compressed().size())
         } else {
             None
         }
     }
 
     fn bitmap_handle(&self, id: u16, backend: &mut dyn RenderBackend) -> Option<BitmapHandle> {
-        let Some(Character::Bitmap {
-            compressed,
-            handle,
-            avm2_bitmapdata_class: _,
-        }) = self.library.characters.get(&id)
-        else {
+        let Some(Character::Bitmap(bitmap)) = self.library.characters.get(&id) else {
             return None;
         };
-        let mut handle = handle.borrow_mut();
-        if let Some(handle) = &*handle {
-            return Some(handle.clone());
+
+        match bitmap.bitmap_handle(backend) {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                tracing::error!("Failed to register bitmap character {id}: {e}");
+                None
+            }
         }
-        let decoded = match compressed.decode() {
-            Ok(decoded) => decoded,
-            Err(e) => {
-                tracing::error!("Failed to decode bitmap character {id:?}: {e:?}");
-                return None;
-            }
-        };
-        let new_handle = match backend.register_bitmap(decoded) {
-            Ok(handle) => handle,
-            Err(e) => {
-                tracing::error!("Failed to register bitmap character {id:?}: {e:?}");
-                return None;
-            }
-        };
-        // FIXME - do we ever want to release this handle, to avoid taking up GPU memory?
-        *handle = Some(new_handle.clone());
-        Some(new_handle)
+    }
+}
+
+#[derive(Collect)]
+#[collect(no_drop)]
+struct MovieLibraries<'gc>(HashMap<SwfMovie<'gc>, MovieLibrary<'gc>>);
+
+impl<'gc> MovieLibraries<'gc> {
+    fn new() -> Self {
+        Self(HashMap::new())
+    }
+
+    fn get(&self, key: SwfMovie<'gc>) -> Option<&MovieLibrary<'gc>> {
+        self.0.get(&key)
+    }
+
+    fn get_or_insert_mut(&mut self, movie: SwfMovie<'gc>) -> &mut MovieLibrary<'gc> {
+        self.0
+            .entry(movie)
+            .or_insert_with(|| MovieLibrary::new(movie))
+    }
+
+    fn known_movies(&self) -> impl Iterator<Item = SwfMovie<'gc>> {
+        self.0.keys().copied()
     }
 }
 
 /// Symbol library for multiple movies.
+#[derive(Collect)]
+#[collect(no_drop)]
 pub struct Library<'gc> {
     /// All the movie libraries.
-    movie_libraries: PtrWeakKeyHashMap<Weak<SwfMovie>, MovieLibrary<'gc>>,
+    movie_libraries: MovieLibraries<'gc>,
 
     /// A cache of seen device fonts.
     // TODO: Descriptors shouldn't be stored in fonts. Fonts should be a list that we iterate and ask "do you match". A font can have zero or many names.
@@ -414,7 +408,10 @@ pub struct Library<'gc> {
 
     /// A set of which fonts we've asked from the backend already, to help with negative caching.
     /// If we've asked for a specific font, record it here and don't ask again.
-    font_lookup_cache: FnvHashSet<(String, bool, bool)>,
+    font_lookup_cache: FnvHashSet<FontQuery>,
+
+    /// Cached font sort queries.
+    font_sort_cache: FnvHashMap<FontQuery, Vec<Font<'gc>>>,
 
     /// The implementation names of each default font.
     default_font_names: FnvHashMap<DefaultFont, Vec<String>>,
@@ -427,49 +424,30 @@ pub struct Library<'gc> {
     avm2_class_registry: Avm2ClassRegistry<'gc>,
 }
 
-// TODO(moulins): use gc_arena::Static to avoid unsafe impl?
-unsafe impl<'gc> Collect<'gc> for Library<'gc> {
-    #[inline]
-    fn trace<C: Trace<'gc>>(&self, cc: &mut C) {
-        for (_, val) in self.movie_libraries.iter() {
-            cc.trace(val);
-        }
-        for (_, val) in self.default_font_cache.iter() {
-            cc.trace(val);
-        }
-        cc.trace(&self.device_fonts);
-        cc.trace(&self.global_fonts);
-        cc.trace(&self.avm2_class_registry);
-    }
-}
-
 impl<'gc> Library<'gc> {
     pub fn empty() -> Self {
         Self {
-            movie_libraries: PtrWeakKeyHashMap::new(),
+            movie_libraries: MovieLibraries::new(),
             device_fonts: Default::default(),
             global_fonts: Default::default(),
             font_lookup_cache: Default::default(),
+            font_sort_cache: Default::default(),
             default_font_names: Default::default(),
             default_font_cache: Default::default(),
             avm2_class_registry: Default::default(),
         }
     }
 
-    pub fn library_for_movie(&self, movie: Arc<SwfMovie>) -> Option<&MovieLibrary<'gc>> {
-        self.movie_libraries.get(&movie)
+    pub fn library_for_movie(&self, movie: SwfMovie<'gc>) -> Option<&MovieLibrary<'gc>> {
+        self.movie_libraries.get(movie)
     }
 
-    pub fn library_for_movie_mut(&mut self, movie: Arc<SwfMovie>) -> &mut MovieLibrary<'gc> {
-        // NOTE(Clippy): Cannot use or_default() here as PtrWeakKeyHashMap does not have such a method on its Entry API
-        #[allow(clippy::unwrap_or_default)]
-        self.movie_libraries
-            .entry(movie.clone())
-            .or_insert_with(|| MovieLibrary::new(movie))
+    pub fn library_for_movie_mut(&mut self, movie: SwfMovie<'gc>) -> &mut MovieLibrary<'gc> {
+        self.movie_libraries.get_or_insert_mut(movie)
     }
 
-    pub fn known_movies(&self) -> Vec<Arc<SwfMovie>> {
-        self.movie_libraries.keys().collect()
+    pub fn known_movies(&self) -> impl Iterator<Item = SwfMovie<'gc>> {
+        self.movie_libraries.known_movies()
     }
 
     /// Returns the default Font implementations behind the built in names (ie `_sans`)
@@ -491,8 +469,8 @@ impl<'gc> Library<'gc> {
         let mut result = vec![];
         // First try to find any exactly matching fonts.
         for name in self.default_font_names.entry(name).or_default().clone() {
-            if let Some(font) = self
-                .get_or_load_exact_device_font(&name, is_bold, is_italic, ui, renderer, gc_context)
+            let query = FontQuery::new(FontType::Device, name, is_bold, is_italic);
+            if let Some(font) = self.get_or_load_exact_device_font(&query, ui, renderer, gc_context)
             {
                 result.push(font);
                 break; // TODO: Return multiple fonts when it's needed.
@@ -502,10 +480,8 @@ impl<'gc> Library<'gc> {
         // Nothing found, try a compatible font.
         if result.is_empty() {
             for name in self.default_font_names.entry(name).or_default().clone() {
-                if let Some(font) =
-                    self.device_fonts
-                        .find(&name, FontType::Device, is_bold, is_italic)
-                {
+                let query = FontQuery::new(FontType::Device, name, is_bold, is_italic);
+                if let Some(font) = self.device_fonts.find(&query) {
                     result.push(font);
                     break; // TODO: Return multiple fonts when it's needed.
                 }
@@ -520,42 +496,35 @@ impl<'gc> Library<'gc> {
     /// Returns the device font exactly matching the requested options.
     fn get_or_load_exact_device_font(
         &mut self,
-        name: &str,
-        is_bold: bool,
-        is_italic: bool,
+        query: &FontQuery,
         ui: &dyn UiBackend,
         renderer: &mut dyn RenderBackend,
         gc_context: &Mutation<'gc>,
     ) -> Option<Font<'gc>> {
         // If we have the exact matching font already, use that
         // TODO: We should instead ask each font if it matches a given name. Partial matches are allowed, and fonts may have any amount of names.
-        if let Some(font) = self
-            .device_fonts
-            .get(name, FontType::Device, is_bold, is_italic)
-        {
-            return Some(*font);
+        if let Some(font) = self.device_fonts.get(query) {
+            return Some(font);
         }
 
         // We don't have this font already. Did we ask for it before?
-        let new_request = self
-            .font_lookup_cache
-            .insert((name.to_string(), is_bold, is_italic));
+        let new_request = self.font_lookup_cache.insert(query.clone());
         if new_request {
             // First time asking for this font, see if our backend can provide anything relevant
-            ui.load_device_font(name, is_bold, is_italic, &mut |definition| {
+            ui.load_device_font(query, &mut |definition| {
                 self.register_device_font(gc_context, renderer, definition)
             });
 
             // Check again. A backend may or may not have provided some new fonts,
             // and they may or may not be relevant to the one we're asking for.
-            if let Some(font) = self
-                .device_fonts
-                .get(name, FontType::Device, is_bold, is_italic)
-            {
-                return Some(*font);
+            if let Some(font) = self.device_fonts.get(query) {
+                return Some(font);
             }
 
-            warn!("Unknown device font \"{name}\" (bold: {is_bold}, italic: {is_italic})");
+            let name = &query.name;
+            let is_bold = query.is_bold;
+            let is_italic = query.is_italic;
+            tracing::warn!("Unknown device font \"{name}\" (bold: {is_bold}, italic: {is_italic})");
         }
 
         None
@@ -571,16 +540,72 @@ impl<'gc> Library<'gc> {
         renderer: &mut dyn RenderBackend,
         gc_context: &Mutation<'gc>,
     ) -> Option<Font<'gc>> {
+        let query = FontQuery::new(FontType::Device, name.to_owned(), is_bold, is_italic);
+
         // Try to find an exactly matching font.
-        if let Some(font) =
-            self.get_or_load_exact_device_font(name, is_bold, is_italic, ui, renderer, gc_context)
-        {
+        if let Some(font) = self.get_or_load_exact_device_font(&query, ui, renderer, gc_context) {
             return Some(font);
         }
 
         // Fallback: Try to find an existing font to re-use instead of giving up.
-        self.device_fonts
-            .find(name, FontType::Device, is_bold, is_italic)
+        self.device_fonts.find(&query)
+    }
+
+    fn sort_device_fonts(
+        &mut self,
+        query: &FontQuery,
+        ui: &dyn UiBackend,
+        renderer: &mut dyn RenderBackend,
+        gc_context: &Mutation<'gc>,
+    ) -> Vec<Font<'gc>> {
+        // First, ask the backend to sort the fonts for us.
+        let fonts = ui.sort_device_fonts(query, &mut |definition| {
+            self.register_device_font(gc_context, renderer, definition)
+        });
+
+        let fonts: Vec<Font<'gc>> = fonts
+            .iter()
+            .filter_map(|font_query| self.device_fonts.get(font_query))
+            .collect();
+
+        if !fonts.is_empty() {
+            return fonts;
+        }
+
+        // When the backend failed (or doesn't support sorting fonts), fall back
+        // to loading one font only without sorting.
+        let font = self.get_or_load_device_font(
+            &query.name,
+            query.is_bold,
+            query.is_italic,
+            ui,
+            renderer,
+            gc_context,
+        );
+        font.map(|font| vec![font]).unwrap_or_default()
+    }
+
+    pub fn get_or_sort_device_fonts(
+        &mut self,
+        name: &str,
+        is_bold: bool,
+        is_italic: bool,
+        ui: &dyn UiBackend,
+        renderer: &mut dyn RenderBackend,
+        gc_context: &Mutation<'gc>,
+    ) -> Vec<Font<'gc>> {
+        // TODO We should be able to return a &Vec here, but (1) the borrow
+        //   checker is too strict and doesn't allow if branching, and
+        //   (2) there's no way to insert a value and get a reference to
+        //   it at the same time.
+        let query = FontQuery::new(FontType::Device, name.to_owned(), is_bold, is_italic);
+        if let Some(fonts) = self.font_sort_cache.get(&query) {
+            return fonts.clone();
+        }
+
+        let fonts = self.sort_device_fonts(&query, ui, renderer, gc_context);
+        self.font_sort_cache.insert(query, fonts.clone());
+        fonts
     }
 
     pub fn set_default_font(&mut self, font: DefaultFont, names: Vec<String>) {
@@ -601,7 +626,9 @@ impl<'gc> Library<'gc> {
                 let name = font.descriptor().name().to_owned();
                 let is_bold = font.descriptor().bold();
                 let is_italic = font.descriptor().italic();
-                info!("Loaded new device font \"{name}\" (bold: {is_bold}, italic: {is_italic}) from swf tag");
+                tracing::debug!(
+                    "Loaded new device font \"{name}\" (bold: {is_bold}, italic: {is_italic}) from swf tag"
+                );
                 self.device_fonts.register(font);
             }
             FontDefinition::FontFile {
@@ -612,41 +639,61 @@ impl<'gc> Library<'gc> {
                 index,
             } => {
                 let descriptor = FontDescriptor::from_parts(&name, is_bold, is_italic);
-                if let Ok(font) = Font::from_font_file(
-                    gc_context,
-                    descriptor,
-                    Cow::Owned(data),
-                    index,
-                    FontType::Device,
-                ) {
+                if let Ok(font) =
+                    Font::from_font_file(gc_context, descriptor, data, index, FontType::Device)
+                {
                     let name = font.descriptor().name().to_owned();
-                    info!("Loaded new device font \"{name}\" (bold: {is_bold}, italic: {is_italic}) from file");
+                    tracing::debug!(
+                        "Loaded new device font \"{name}\" (bold: {is_bold}, italic: {is_italic}) from file"
+                    );
                     self.device_fonts.register(font);
                 } else {
-                    warn!("Failed to load device font from file");
+                    tracing::warn!("Failed to load device font from file");
                 }
+            }
+            FontDefinition::ExternalRenderer {
+                name,
+                is_bold,
+                is_italic,
+                font_renderer,
+            } => {
+                let descriptor = FontDescriptor::from_parts(&name, is_bold, is_italic);
+                let font = Font::from_renderer(gc_context, descriptor, font_renderer);
+                tracing::debug!(
+                    "Loaded new externally rendered font \"{name}\" (bold: {is_bold}, italic: {is_italic})"
+                );
+                self.device_fonts.register(font);
             }
         }
         self.default_font_cache.clear();
     }
 
-    /// Find a font by it's name and parameters.
+    /// Find a font by its name and parameters.
     pub fn get_embedded_font_by_name(
         &self,
         name: &str,
         font_type: FontType,
         is_bold: bool,
         is_italic: bool,
-        movie: Option<Arc<SwfMovie>>,
+        movie: Option<SwfMovie<'gc>>,
     ) -> Option<Font<'gc>> {
-        if let Some(font) = self.global_fonts.find(name, font_type, is_bold, is_italic) {
+        let query = FontQuery::new(font_type, name.to_owned(), is_bold, is_italic);
+        if let Some(font) = self.global_fonts.find(&query) {
             return Some(font);
         }
-        if let Some(movie) = movie {
-            if let Some(library) = self.library_for_movie(movie) {
-                if let Some(font) = library.fonts.find(name, font_type, is_bold, is_italic) {
-                    return Some(font);
-                }
+        if let Some(movie) = movie
+            && let Some(library) = self.library_for_movie(movie)
+        {
+            if let Some((_, font)) = library.character_by_export_name(&WString::from_utf8(name)) {
+                // Exporting a font seems to override font lookup completely.
+                return if let Character::Font(font) = font {
+                    Some(font)
+                } else {
+                    None
+                };
+            }
+            if let Some(font) = library.fonts.find(&query) {
+                return Some(font);
             }
         }
         None
@@ -669,89 +716,100 @@ impl<'gc> Library<'gc> {
     pub fn avm2_class_registry_mut(&mut self) -> &mut Avm2ClassRegistry<'gc> {
         &mut self.avm2_class_registry
     }
+
+    /// Evicts cached font resources that haven't been used, across all device
+    /// fonts. Meant to be called once per rendered frame.
+    pub fn sweep_font_caches(&self) {
+        for font in self.device_fonts.iter_all() {
+            font.sweep_caches();
+        }
+    }
 }
 
 #[derive(Collect, Default)]
 #[collect(no_drop)]
-struct FontMap<'gc>(FnvHashMap<(FontType, String, bool, bool), Font<'gc>>);
+struct FontMap<'gc>(FnvHashMap<FontQuery, Font<'gc>>);
 
 impl<'gc> FontMap<'gc> {
     pub fn register(&mut self, font: Font<'gc>) {
-        let descriptor = font.descriptor();
+        self.register_with_descriptor(font, font.descriptor());
+    }
+
+    pub fn register_with_descriptor(&mut self, font: Font<'gc>, descriptor: &FontDescriptor) {
         self.0
-            .entry((
-                font.font_type(),
-                descriptor.lowercase_name().to_owned(),
-                descriptor.bold(),
-                descriptor.italic(),
-            ))
+            .entry(FontQuery::from_descriptor(font.font_type(), descriptor))
             .or_insert(font);
     }
 
-    pub fn get(
-        &self,
-        name: &str,
-        font_type: FontType,
-        is_bold: bool,
-        is_italic: bool,
-    ) -> Option<&Font<'gc>> {
-        self.0
-            .get(&(font_type, name.to_lowercase(), is_bold, is_italic))
+    pub fn get(&self, font_query: &FontQuery) -> Option<Font<'gc>> {
+        self.0.get(font_query).copied()
     }
 
-    pub fn find(
-        &self,
-        name: &str,
-        font_type: FontType,
-        is_bold: bool,
-        is_italic: bool,
-    ) -> Option<Font<'gc>> {
+    pub fn find(&self, font_query: &FontQuery) -> Option<Font<'gc>> {
         // The order here is specific, and tested in `tests/swfs/fonts/embed_matching/fallback_preferences`
 
         // Exact match
-        if let Some(font) = self.get(name, font_type, is_bold, is_italic) {
-            return Some(*font);
+        if let Some(font) = self.get(font_query) {
+            return Some(font);
         }
 
+        let is_italic = font_query.is_italic;
+        let is_bold = font_query.is_bold;
+
+        let mut fallback_query = font_query.clone();
         if is_italic ^ is_bold {
             // If one is set (but not both), then try upgrading to bold italic...
-            if let Some(font) = self.get(name, font_type, true, true) {
-                return Some(*font);
+            fallback_query.is_bold = true;
+            fallback_query.is_italic = true;
+            if let Some(font) = self.get(&fallback_query) {
+                return Some(font);
             }
 
             // and then downgrading to regular
-            if let Some(font) = self.get(name, font_type, false, false) {
-                return Some(*font);
+            fallback_query.is_bold = false;
+            fallback_query.is_italic = false;
+            if let Some(font) = self.get(&fallback_query) {
+                return Some(font);
             }
 
             // and then finally whichever one we don't have set
-            if let Some(font) = self.get(name, font_type, !is_bold, !is_italic) {
-                return Some(*font);
+            fallback_query.is_bold = !is_bold;
+            fallback_query.is_italic = !is_italic;
+            if let Some(font) = self.get(&fallback_query) {
+                return Some(font);
             }
         } else {
             // We don't have an exact match and we were either looking for regular or bold-italic
 
             if is_italic && is_bold {
                 // Do we have regular? (unless we already looked for it)
-                if let Some(font) = self.get(name, font_type, false, false) {
-                    return Some(*font);
+                fallback_query.is_bold = false;
+                fallback_query.is_italic = false;
+                if let Some(font) = self.get(&fallback_query) {
+                    return Some(font);
                 }
             }
 
             // Do we have bold?
-            if let Some(font) = self.get(name, font_type, true, false) {
-                return Some(*font);
+            fallback_query.is_bold = true;
+            fallback_query.is_italic = false;
+            if let Some(font) = self.get(&fallback_query) {
+                return Some(font);
             }
 
             // Do we have italic?
-            if let Some(font) = self.get(name, font_type, false, true) {
-                return Some(*font);
+            fallback_query.is_bold = false;
+            fallback_query.is_italic = true;
+            if let Some(font) = self.get(&fallback_query) {
+                return Some(font);
             }
 
             if !is_bold && !is_italic {
                 // Do we have bold italic? (unless we already looked for it)
-                if let Some(font) = self.get(name, font_type, true, true) {
-                    return Some(*font);
+                fallback_query.is_bold = true;
+                fallback_query.is_italic = true;
+                if let Some(font) = self.get(&fallback_query) {
+                    return Some(font);
                 }
             }
         }
@@ -761,5 +819,9 @@ impl<'gc> FontMap<'gc> {
 
     pub fn all(&self) -> Vec<Font<'gc>> {
         self.0.values().copied().collect()
+    }
+
+    pub fn iter_all(&self) -> impl Iterator<Item = Font<'gc>> {
+        self.0.values().copied()
     }
 }
