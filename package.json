@@ -1,0 +1,30 @@
+{
+  "name": "ruffle",
+  "version": "1.0.0",
+  "description": "<p align=\"center\">   <a href=\"https://ruffle.rs\"><img alt=\"Ruffle\" src=\"https://ruffle.rs/logo.svg\" /></a> </p> <p align=\"center\">   <a href=\"https://github.com/ruffle-rs/ruffle/actions\"><img alt=\"Rust Build Status\" src=\"https://img.shields.io/github/actions/workflow/status/ruffle-rs/ruffle/test_rust.yml?label=Rust%20Build&logo=github&branch=master\" /></a>   <a href=\"https://github.com/ruffle-rs/ruffle/actions/workflows/test_web.yml\"><img alt=\"Web Build Status\" src=\"https://img.shields.io/github/actions/workflow/status/ruffle-rs/ruffle/test_web.yml?label=Web%20Build&logo=github&branch=master\" /></a>   <a href=\"https://discord.gg/ruffle\"><img alt=\"Ruffle Discord\" src=\"https://img.shields.io/discord/610531541889581066?label=&color=7389d8&labelColor=6a7ec2&logoColor=ffffff&logo=discord\" /></a>   <a href=\"https://crowdin.com/project/ruffle\"><img alt=\"Ruffle translations\" src=\"https://badges.crowdin.net/ruffle/localized.svg\" /></a>   <br />   <a href=\"https://addons.mozilla.org/en-US/firefox/addon/ruffle_rs/\"><img alt=\"Firefox Extension\" src=\"https://img.shields.io/amo/v/ruffle_rs?logo=firefoxbrowser&logoColor=white&label=firefox\" /></a>   <a href=\"https://chromewebstore.google.com/detail/ruffle-flash-emulator/donbcfbmhbcapadipfkeojnmajbakjdc\"><img alt=\"Chrome Extension\" src=\"https://img.shields.io/chrome-web-store/v/donbcfbmhbcapadipfkeojnmajbakjdc?logo=googlechrome&logoColor=white&label=chrome\" /></a>   <a href=\"https://flathub.org/apps/rs.ruffle.Ruffle\"><img alt=\"Ruffle Flathub\" src=\"https://img.shields.io/flathub/v/rs.ruffle.Ruffle?color=007acc&logo=flathub\" /></a>   <a href=\"https://www.npmjs.com/package/@ruffle-rs/ruffle\"><img alt=\"Ruffle npm\" src=\"https://img.shields.io/npm/v/@ruffle-rs/ruffle?color=007acc&logo=npm\" /></a>   <a href=\"https://aur.archlinux.org/packages/ruffle-nightly-bin\"><img alt=\"Ruffle AUR\" src=\"https://img.shields.io/aur/version/ruffle-nightly-bin?logo=archlinux\" /></a>   <br />   <strong><a href=\"https://ruffle.rs\">website</a> | <a href=\"https://ruffle.rs/demo\">demo</a> | <a href=\"https://github.com/ruffle-rs/ruffle/releases\">nightly builds</a> | <a href=\"https://github.com/ruffle-rs/ruffle/wiki\">wiki</a></strong> </p>",
+  "homepage": "https://github.com/plter/ruffle#readme",
+  "bugs": {
+    "url": "https://github.com/plter/ruffle/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/plter/ruffle.git"
+  },
+  "license": "ISC",
+  "author": "",
+  "type": "commonjs",
+  "main": "index.js",
+  "directories": {
+    "doc": "docs",
+    "test": "tests"
+  },
+  "scripts": {
+    "build": "asconfigc --sdk \"C:/Program Files (x86)/Adobe/Adobe Flash Builder 4.6/sdks/4.6.0\"",
+    "build:release": "asconfigc -p asconfig.release.json --sdk \"C:/Program Files (x86)/Adobe/Adobe Flash Builder 4.6/sdks/4.6.0\"",
+    "clean": "node -e \"const fs=require('fs');for(const d of ['bin-debug','bin-release'])fs.rmSync(d,{recursive:true,force:true})\"",
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "devDependencies": {
+    "asconfigc": "^1.9.0"
+  }
+}

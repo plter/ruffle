@@ -21,3 +21,11 @@ RECOVER_*.fla
 .flash_players.toml
 
 Cargo.lock
+node_modules
+package-lock.json
+.vscode
+
+# asconfigc build output
+/bin-debug/
+/bin-release/
+/desktop/src/embed/movie.swf

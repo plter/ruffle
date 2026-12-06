@@ -1,0 +1,12 @@
+{
+    "config": "flex",
+    "compilerOptions": {
+        "source-path": [
+            "src"
+        ],
+        "output": "desktop/src/embed/movie.swf",
+        "static-link-runtime-shared-libraries": true,
+        "swf-version": 26
+    },
+    "mainClass": "Main"
+}
