@@ -17,11 +17,21 @@ async fn movie() -> impl Responder {
 pub fn start_internal_server() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let _server = HttpServer::new(|| App::new().service(index).service(movie))
-        .listen(listener)
-        .unwrap()
-        .run();
+
+    // Actix needs a running Tokio runtime to drive the server future, so run
+    // it on a dedicated thread with its own runtime instead of spawning onto
+    // the (nonexistent) runtime of the caller.
+    std::thread::spawn(move || {
+        actix_web::rt::System::new().block_on(async move {
+            HttpServer::new(|| App::new().service(index).service(movie))
+                .listen(listener)
+                .unwrap()
+                .run()
+                .await
+                .unwrap();
+        });
+    });
+
     println!("Server is running on port {}", port);
-    let _server_handle = tokio::spawn(_server);
     port
 }

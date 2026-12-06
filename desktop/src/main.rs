@@ -6,6 +6,7 @@
 // See https://docs.microsoft.com/en-us/cpp/build/reference/subsystem?view=msvc-160 for details.
 #![windows_subsystem = "windows"]
 
+mod embed;
 mod app;
 mod backends;
 mod cli;
@@ -154,6 +155,13 @@ fn main() -> Result<(), Error> {
     let port = embed::internal_server::start_internal_server();
 
     let mut opt = Opt::parse();
+    // Vulkan is wgpu's preferred backend on Windows, but it currently crashes
+    // on some drivers during initialization. Default the embedded player to
+    // DX12; an explicit `--graphics` flag still wins.
+    #[cfg(windows)]
+    if opt.graphics.is_none() {
+        opt.graphics = Some(ruffle_render_wgpu::clap::GraphicsBackend::Dx12);
+    }
     opt.movie_url = Some(Url::parse(&format!("http://127.0.0.1:{port}/movie.swf"))?);
     opt.no_gui = true;
     let preferences = GlobalPreferences::load(opt.clone())?;
