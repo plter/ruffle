@@ -1,0 +1,122 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="900" viewBox="0 0 1200 900" fill="none">
+    <title>Ruffle × Flex — 内嵌 SWF 桌面模板</title>
+    <desc>4:3 项目封面：把 Flex（MXML）应用编译为 SWF 并内嵌进 Ruffle 桌面端。</desc>
+
+    <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stop-color="#080D19"/>
+            <stop offset="0.5" stop-color="#101B33"/>
+            <stop offset="1" stop-color="#0A1322"/>
+        </linearGradient>
+
+        <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0" stop-color="#62D9FF"/>
+            <stop offset="0.55" stop-color="#7FA9FF"/>
+            <stop offset="1" stop-color="#A98BFF"/>
+        </linearGradient>
+
+        <linearGradient id="titleBar" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#EDF1F8"/>
+            <stop offset="1" stop-color="#DFE5EF"/>
+        </linearGradient>
+
+        <linearGradient id="contentBg" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#FBFCFE"/>
+            <stop offset="1" stop-color="#F2F5FA"/>
+        </linearGradient>
+
+        <radialGradient id="glowBlue" cx="0.5" cy="0.5" r="0.5">
+            <stop offset="0" stop-color="#2E6BFF" stop-opacity="0.55"/>
+            <stop offset="1" stop-color="#2E6BFF" stop-opacity="0"/>
+        </radialGradient>
+
+        <radialGradient id="glowCyan" cx="0.5" cy="0.5" r="0.5">
+            <stop offset="0" stop-color="#22D3EE" stop-opacity="0.35"/>
+            <stop offset="1" stop-color="#22D3EE" stop-opacity="0"/>
+        </radialGradient>
+
+        <radialGradient id="windowGlow" cx="0.5" cy="0.5" r="0.5">
+            <stop offset="0" stop-color="#4D8BFF" stop-opacity="0.40"/>
+            <stop offset="1" stop-color="#4D8BFF" stop-opacity="0"/>
+        </radialGradient>
+
+        <pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse">
+            <path d="M 48 0 L 0 0 0 48" stroke="#8FB3FF" stroke-opacity="0.06" stroke-width="1"/>
+        </pattern>
+
+        <clipPath id="windowClip">
+            <rect x="270" y="392" width="660" height="332" rx="18"/>
+        </clipPath>
+    </defs>
+
+    <!-- 背景 -->
+    <rect width="1200" height="900" fill="url(#bg)"/>
+    <rect width="1200" height="900" fill="url(#grid)"/>
+    <circle cx="170" cy="90" r="360" fill="url(#glowBlue)"/>
+    <circle cx="1070" cy="800" r="380" fill="url(#glowCyan)"/>
+    <circle cx="600" cy="560" r="440" fill="url(#windowGlow)"/>
+
+    <!-- 四角装饰框线 -->
+    <g stroke="#5FA8FF" stroke-opacity="0.28" stroke-width="2" stroke-linecap="round">
+        <path d="M 60 116 L 60 60 L 116 60"/>
+        <path d="M 1084 60 L 1140 60 L 1140 116"/>
+        <path d="M 60 784 L 60 840 L 116 840"/>
+        <path d="M 1140 784 L 1140 840 L 1084 840"/>
+    </g>
+
+    <!-- 顶部标签 -->
+    <g>
+        <rect x="452" y="72" width="296" height="44" rx="22" fill="#FFFFFF" fill-opacity="0.05" stroke="#6EA8FF" stroke-opacity="0.28"/>
+        <text x="600" y="100" text-anchor="middle" font-family="'Segoe UI','Helvetica Neue',Arial,sans-serif"
+              font-size="15" font-weight="600" letter-spacing="3.5" fill="#9CC4FF">DESKTOP · EMBED · SWF</text>
+    </g>
+
+    <!-- 标题 -->
+    <text x="600" y="236" text-anchor="middle" font-family="'Segoe UI','Helvetica Neue',Arial,sans-serif"
+          font-size="96" font-weight="800" letter-spacing="-1.5" fill="#FFFFFF">Ruffle <tspan fill="url(#accent)">×</tspan> Flex</text>
+    <text x="600" y="302" text-anchor="middle"
+          font-family="'Microsoft YaHei','PingFang SC','Noto Sans CJK SC','Source Han Sans SC',sans-serif"
+          font-size="46" font-weight="600" letter-spacing="2" fill="url(#accent)">内嵌 SWF 桌面模板</text>
+    <text x="600" y="344" text-anchor="middle" font-family="'Cascadia Code',Consolas,Menlo,monospace"
+          font-size="19" letter-spacing="1.5" fill="#8FA3C4">MXML → SWF → Rust 可执行文件</text>
+
+    <!-- 应用窗口 -->
+    <rect x="276" y="402" width="660" height="332" rx="20" fill="#000000" fill-opacity="0.35"/>
+    <g clip-path="url(#windowClip)">
+        <rect x="270" y="392" width="660" height="332" fill="url(#contentBg)"/>
+        <rect x="270" y="392" width="660" height="50" fill="url(#titleBar)"/>
+        <circle cx="298" cy="417" r="6" fill="#FF5F57"/>
+        <circle cx="318" cy="417" r="6" fill="#FEBC2E"/>
+        <circle cx="338" cy="417" r="6" fill="#28C840"/>
+        <text x="600" y="423" text-anchor="middle" font-family="'Cascadia Code',Consolas,Menlo,monospace"
+              font-size="14" fill="#5A6478">movie.swf</text>
+        <text x="906" y="423" text-anchor="end" font-family="'Cascadia Code',Consolas,Menlo,monospace"
+              font-size="12" fill="#8A94A8">mx:Application</text>
+        <line x1="270" y1="442" x2="930" y2="442" stroke="#C9D2E0" stroke-opacity="0.8"/>
+        <text x="600" y="597" text-anchor="middle" font-family="'Segoe UI','Helvetica Neue',Arial,sans-serif"
+              font-size="40" font-weight="600" fill="#333333">Hello, World!</text>
+        <text x="906" y="704" text-anchor="end" font-family="'Cascadia Code',Consolas,Menlo,monospace"
+              font-size="12" fill="#A6B2C6">Halo · Flex 4.6</text>
+    </g>
+    <rect x="270" y="392" width="660" height="332" rx="18" fill="none" stroke="#FFFFFF" stroke-opacity="0.18"/>
+
+    <!-- 技术标签 -->
+    <g font-family="'Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="16" font-weight="600">
+        <rect x="276" y="776" width="170" height="42" rx="21" fill="#FFFFFF" fill-opacity="0.05" stroke="#FFFFFF" stroke-opacity="0.12"/>
+        <text x="361" y="803" text-anchor="middle" fill="#B9CBEA">Flex / MXML</text>
+
+        <rect x="462" y="776" width="150" height="42" rx="21" fill="#FFFFFF" fill-opacity="0.05" stroke="#FFFFFF" stroke-opacity="0.12"/>
+        <text x="537" y="803" text-anchor="middle" fill="#B9CBEA">asconfigc</text>
+
+        <rect x="628" y="776" width="150" height="42" rx="21" fill="#FFFFFF" fill-opacity="0.05" stroke="#FFFFFF" stroke-opacity="0.12"/>
+        <text x="703" y="803" text-anchor="middle" fill="#B9CBEA">actix-web</text>
+
+        <rect x="794" y="776" width="130" height="42" rx="21" fill="#FFFFFF" fill-opacity="0.05" stroke="#FFFFFF" stroke-opacity="0.12"/>
+        <text x="859" y="803" text-anchor="middle" fill="#B9CBEA">Ruffle</text>
+    </g>
+
+    <!-- 页脚 -->
+    <text x="600" y="862" text-anchor="middle" font-family="'Cascadia Code',Consolas,Menlo,monospace"
+          font-size="14" letter-spacing="0.5" fill="#61799E">github.com/plter/ruffle · desktop-embed-swf</text>
+</svg>
