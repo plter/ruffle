@@ -19,10 +19,8 @@
     "test": "tests"
   },
   "scripts": {
-    "build": "asconfigc --sdk \"C:/Program Files (x86)/Adobe/Adobe Flash Builder 4.6/sdks/4.6.0\"",
-    "build:release": "asconfigc -p asconfig.release.json --sdk \"C:/Program Files (x86)/Adobe/Adobe Flash Builder 4.6/sdks/4.6.0\"",
-    "clean": "node -e \"const fs=require('fs');for(const d of ['bin-debug','bin-release'])fs.rmSync(d,{recursive:true,force:true})\"",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "build": "asconfigc --debug=false&&cargo build",
+    "dev":"asconfigc --debug=true&&cargo run"
   },
   "devDependencies": {
     "asconfigc": "^1.9.0"
