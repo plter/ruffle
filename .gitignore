@@ -29,3 +29,5 @@ package-lock.json
 /bin-debug/
 /bin-release/
 /desktop/src/embed/movie.swf
+/tests/
+/web/
