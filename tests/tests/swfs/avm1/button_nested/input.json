@@ -1,5 +1,0 @@
-[
-  { "type": "MouseDown", "pos": [20, 20], "btn": "Left" },
-  { "type": "MouseUp", "pos": [20, 20], "btn": "Left" },
-  { "type": "Wait" }
-]
